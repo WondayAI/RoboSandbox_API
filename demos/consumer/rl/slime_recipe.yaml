@@ -1,0 +1,28 @@
+# Slime rollout, reward and filtering hooks for the robot harness.
+# Select a task and robot available on the target service.
+# In cluster-scale Slime `train.py` runs, pass this file via `--custom-config-path`
+# alongside the standard Slime / SGLang flags below.
+
+slime_hooks:
+  rollout_function_path: slime.rollout.fully_async_rollout.generate_rollout_fully_async
+  custom_generate_function_path: demos.consumer.rl.slime_hooks.generate_rollout
+  custom_rm_path: demos.consumer.rl.slime_hooks.compute_rm
+  dynamic_sampling_filter_path: demos.consumer.rl.slime_hooks.filter_group
+
+# Rollout & RoboSandbox_API settings (loaded onto `args` via --custom-config-path)
+provider: rpc
+task_name: manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170
+env_cfg_type: pi_x5_mobile
+action_type: ee
+image_encoding: jpeg
+max_steps: 20
+max_turns: 6
+reuse_session: true
+
+# Full-support TITO sampling + Slime Score Centering alignment
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_top_k: -1
+use_score_centering: true
+score_centering_top_k: 32
+filter_zero_variance_groups: false

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="532" viewBox="0 0 1120 532" role="img" aria-labelledby="title desc">
+  <title id="title">RoboSandbox_API architecture</title>
+  <desc id="desc">Inference, evaluation and reinforcement learning programs use a shared set of environment methods. Robot, environment and benchmark providers can expose their implementations through direct source access, Docker or RPC.</desc>
+  <defs>
+    <style>
+      svg { font-family: "Segoe UI", Helvetica, Arial, sans-serif; fill: #172f4c }
+      .heading { font-size: 29px; font-weight: 700; text-anchor: middle }
+      .label { font-size: 25px; font-weight: 600 }
+      .method, .entry { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 22px; text-anchor: middle }
+      .method { fill: #c5efff }
+      .entry { fill: #106750; font-size: 21px }
+    </style>
+    <g id="exchange" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M-11 0v26m-8-8 8 8 8-8M11 26V0m-8 8 8-8 8 8"/>
+    </g>
+  </defs>
+
+  <rect width="1120" height="532" rx="17" fill="#fff"/>
+
+  <!-- Consumer applications -->
+  <rect x="5" y="5" width="1110" height="134" rx="15" fill="#eff5ff" stroke="#b7cef7" stroke-width="2"/>
+  <text class="heading" x="560" y="50">Consumers</text>
+  <path d="M375 74v41m370-41v41" stroke="#c6d8f8" stroke-width="2"/>
+  <g fill="none" stroke="#2a60c6" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round">
+    <g transform="translate(125 94)">
+      <path d="M-14-13 0 0l-14 13m28-26L0 0l14 13M-14-13H14M-14 13H14" stroke-width="2.5"/>
+      <g fill="#eff5ff">
+        <circle cx="-14" cy="-13" r="4"/><circle cx="-14" cy="13" r="4"/>
+        <circle cx="14" cy="-13" r="4"/><circle cx="14" cy="13" r="4"/>
+      </g>
+      <circle r="5" fill="#2a60c6"/>
+    </g>
+    <g transform="translate(488 94)">
+      <rect x="-15" y="-16" width="30" height="35" rx="5"/>
+      <rect x="-7" y="-20" width="14" height="8" rx="3" fill="#eff5ff"/>
+      <path d="m-7 2 5 5L8-3"/>
+    </g>
+    <g transform="translate(853 94)">
+      <path d="M-17 16V-16M-17 16H18M-9 5l8-9 6 5 12-14M7-13h10v10"/>
+    </g>
+  </g>
+  <g class="label">
+    <text x="163" y="103">Inference</text>
+    <text x="524" y="103">Evaluation</text>
+    <text x="889" y="103">RL Training</text>
+  </g>
+  <use href="#exchange" x="560" y="147" stroke="#3869bd"/>
+
+  <!-- Shared environment interface -->
+  <rect x="4" y="181" width="1112" height="132" rx="15" fill="#122f50"/>
+  <text x="560" y="234" text-anchor="middle" font-size="36" font-weight="700" style="fill:#fff">RoboSandbox_API</text>
+  <g class="method">
+    <text x="145" y="282">create_session()</text>
+    <text x="368" y="282">reset()</text>
+    <text x="520" y="282">step()</text>
+    <text x="676" y="282">observe()</text>
+    <text x="840" y="282">score()</text>
+    <text x="1002" y="282">finish()</text>
+  </g>
+  <path d="M284 260v28m161-28v28m144-28v28m172-28v28m157-28v28" stroke="#486888" stroke-width="2"/>
+  <use href="#exchange" x="560" y="321" stroke="#14836c"/>
+
+  <!-- Providers and connection modes -->
+  <rect x="5" y="355" width="1110" height="172" rx="15" fill="#edfaf5" stroke="#a7dece" stroke-width="2"/>
+  <text class="heading" x="560" y="400">Robot, Environment &amp; Benchmark Providers</text>
+  <path d="M375 428v76m370-76v76" stroke="#b8e3d6" stroke-width="2"/>
+  <g fill="none" stroke="#0c8068" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m96 438-12 11 12 11m19-22 12 11-12 11m-5-27-10 32"/>
+    <g transform="translate(513 448)">
+      <path d="m0-19 17 9v20L0 19l-17-9v-20ZM-17-10 0 0l17-10M0 0v19M-8-15 9-5"/>
+    </g>
+    <g transform="translate(899 449)">
+      <rect x="-7" y="-19" width="14" height="11" rx="2"/>
+      <rect x="-20" y="8" width="13" height="10" rx="2"/>
+      <rect x="7" y="8" width="13" height="10" rx="2"/>
+      <path d="M0-8v8m-14 8V0h28v8"/>
+    </g>
+  </g>
+  <g class="label">
+    <text x="143" y="458">Local Source</text>
+    <text x="545" y="458">Docker</text>
+    <text x="934" y="458">RPC</text>
+  </g>
+  <g class="entry">
+    <text x="190" y="497">open_source()</text>
+    <text x="560" y="497">open_docker()</text>
+    <text x="930" y="497">connect_rpc()</text>
+  </g>
+</svg>

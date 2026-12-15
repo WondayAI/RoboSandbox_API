@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robosandbox-api"
+version = "0.1.0"
+description = "Stateless robot environment API unifying Source Adapters, Remote RPC Services, and Docker Sandboxes."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.23",
+]
+
+[project.optional-dependencies]
+rpc = [
+    "websockets>=14.0",
+    "msgpack>=1.0.8",
+    "pillow>=10.0",
+]
+adapters = [
+    "pyyaml>=6.0",
+]
+all = [
+    "robosandbox-api[rpc,adapters]",
+]
+dev = [
+    "robosandbox-api[rpc,adapters]",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

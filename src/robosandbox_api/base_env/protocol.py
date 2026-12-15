@@ -1,0 +1,285 @@
+"""Synchronous and asynchronous environment contracts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
+
+from robosandbox_api.base_env.errors import (
+    ERROR_CLASSIFICATION,
+    ErrorClassification,
+    ErrorCode,
+    SandboxError,
+    SandboxStartupError,
+    ServerRestartedError,
+    classify_error_code,
+    classify_exception,
+)
+from robosandbox_api.base_env.observations import SensorConfig
+from robosandbox_api.base_env.types import (
+    VALID_FAULT_OWNERS,
+    AbortResult,
+    ActionType,
+    CancelChunkResult,
+    Capabilities,
+    CloseSessionResult,
+    CreateSessionResult,
+    FaultOwner,
+    FinishResult,
+    HealthStatus,
+    ImageEncoding,
+    ObserveResult,
+    ResetResult,
+    RewardMode,
+    ScoreResult,
+    StepChunkResult,
+    StepResult,
+    TaskSpec,
+)
+
+PROTOCOL_VERSION = "2.0"
+
+
+@runtime_checkable
+class SandboxEnv(Protocol):
+    """Unified synchronous environment interface shared by Source, RPC, and Docker."""
+
+    def health(self) -> HealthStatus: ...
+
+    def capabilities(self) -> Capabilities: ...
+
+    def describe_task(
+        self,
+        task_name: str,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> TaskSpec: ...
+
+    def create_session(
+        self,
+        *,
+        tasks: str | Sequence[str] | Mapping[str, int] | None = None,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        num_envs: int | None = None,
+        sensors: SensorConfig | None = None,
+        action_type: ActionType = "joint",
+        reward_mode: RewardMode | None = None,
+        image_encoding: ImageEncoding = "raw",
+        jpeg_quality: int = 95,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        auto_reset: bool = False,
+        terminate_on_success: bool = False,
+        output_subdir: str | None = None,
+        force: bool = False,
+        extra: Mapping[str, Any] | None = None,
+    ) -> CreateSessionResult: ...
+
+    def close_session(self, session_id: str | None = None) -> CloseSessionResult: ...
+
+    def reset(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        seeds: Sequence[int] | None = None,
+        layout_ids: Sequence[str | int] | None = None,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        record_video: bool = False,
+        hard_reset: bool = False,
+        video_tag: str | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ResetResult: ...
+
+    def step(
+        self,
+        actions: Any,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> StepResult: ...
+
+    def step_chunk(
+        self,
+        action_chunks: Any,
+        *,
+        return_intermediate_obs: bool = False,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> StepChunkResult: ...
+
+    def cancel_chunk(
+        self,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> CancelChunkResult: ...
+
+    def observe(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ObserveResult: ...
+
+    def score(
+        self,
+        *,
+        final_check: bool = False,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ScoreResult: ...
+
+    def finish(
+        self,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> FinishResult: ...
+
+    def abort(
+        self,
+        *,
+        reason: str = "",
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> AbortResult: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> SandboxEnv: ...
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: ...
+
+
+@runtime_checkable
+class AsyncSandboxEnv(Protocol):
+    """Unified asynchronous environment interface for async RL/inference consumers."""
+
+    async def health(self) -> HealthStatus: ...
+
+    async def capabilities(self) -> Capabilities: ...
+
+    async def describe_task(
+        self,
+        task_name: str,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> TaskSpec: ...
+
+    async def create_session(
+        self,
+        *,
+        tasks: str | Sequence[str] | Mapping[str, int] | None = None,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        num_envs: int | None = None,
+        sensors: SensorConfig | None = None,
+        action_type: ActionType = "joint",
+        reward_mode: RewardMode | None = None,
+        image_encoding: ImageEncoding = "raw",
+        jpeg_quality: int = 95,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        auto_reset: bool = False,
+        terminate_on_success: bool = False,
+        output_subdir: str | None = None,
+        force: bool = False,
+        extra: Mapping[str, Any] | None = None,
+    ) -> CreateSessionResult: ...
+
+    async def close_session(self, session_id: str | None = None) -> CloseSessionResult: ...
+
+    async def reset(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        seeds: Sequence[int] | None = None,
+        layout_ids: Sequence[str | int] | None = None,
+        max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
+        record_video: bool = False,
+        hard_reset: bool = False,
+        video_tag: str | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ResetResult: ...
+
+    async def step(
+        self,
+        actions: Any,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> StepResult: ...
+
+    async def step_chunk(
+        self,
+        action_chunks: Any,
+        *,
+        return_intermediate_obs: bool = False,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> StepChunkResult: ...
+
+    async def cancel_chunk(
+        self,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> CancelChunkResult: ...
+
+    async def observe(
+        self,
+        *,
+        env_ids: Sequence[int] | None = None,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ObserveResult: ...
+
+    async def score(
+        self,
+        *,
+        final_check: bool = False,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> ScoreResult: ...
+
+    async def finish(
+        self,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> FinishResult: ...
+
+    async def abort(
+        self,
+        *,
+        reason: str = "",
+        session_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> AbortResult: ...
+
+    async def close(self) -> None: ...
+
+    async def __aenter__(self) -> AsyncSandboxEnv: ...
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None: ...
+
+
+__all__ = [
+    "AsyncSandboxEnv",
+    "ERROR_CLASSIFICATION",
+    "ErrorClassification",
+    "ErrorCode",
+    "FaultOwner",
+    "PROTOCOL_VERSION",
+    "SandboxEnv",
+    "SandboxError",
+    "SandboxStartupError",
+    "ServerRestartedError",
+    "VALID_FAULT_OWNERS",
+    "classify_error_code",
+    "classify_exception",
+]

@@ -1,0 +1,136 @@
+"""Run the entry points as documented, without a simulator, GPU or Docker daemon."""
+
+import asyncio
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from demos.provider.mock_robot import DemoSourceRobotEnv
+from demos.provider.reach_target import ReachTargetEnv
+from robosandbox_api import ErrorCode, RpcEnvServer, SandboxError, ServerConfig
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_demo(script, *args):
+    result = subprocess.run(
+        [sys.executable, "-B", f"demos/{script}", *args],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=40,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_first_episode_compares_reaching_and_holding():
+    moving = run_demo("consumer/first_episode.py")
+    assert moving.splitlines() == [
+        "Start 0 cm, target 3 cm",
+        "Move +1 cm -> position 1 cm",
+        "Move +1 cm -> position 2 cm",
+        "Move +1 cm -> position 3 cm",
+        "Target reached True",
+        "Score 1.0",
+    ]
+    holding = run_demo("consumer/first_episode.py", "--hold")
+    assert holding.count("Move +0 cm -> position 0 cm") == 5
+    assert "Target reached False\nScore 0.0" in holding
+
+
+def test_slider_keeps_success_until_reset_in_a_fixed_length_episode():
+    with ReachTargetEnv() as env:
+        env.create_session(tasks="reach_target", max_steps=4)
+        env.reset()
+        for move in [1, 1, 1]:
+            assert env.step([{"delta_cm": [move]}])["dones"] == [False]
+        assert env.score()["scores"] == [1.0]
+        final = env.step([{"delta_cm": [-1]}])
+        assert final["observations"][0]["state"]["position_cm"] == 2
+        assert final["dones"] == [True]
+        assert env.finish()["goal_success"] == [True]
+        env.reset()
+        assert env.score()["scores"] == [0.0]
+        with pytest.raises(SandboxError) as error:
+            env.step([{"delta_cm": [3]}])
+        assert error.value.code == ErrorCode.INVALID_ACTION
+
+
+def test_slime_recipe_points_to_importable_demo_hooks():
+    recipe = ROOT / "demos/consumer/rl/slime_recipe.yaml"
+    hooks = yaml.safe_load(recipe.read_text())["slime_hooks"]
+    for key in ("custom_generate_function_path", "custom_rm_path", "dynamic_sampling_filter_path"):
+        module_name, function_name = hooks[key].rsplit(".", 1)
+        assert callable(getattr(importlib.import_module(module_name), function_name))
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("consumer/basic/hold_joints.py", "Scores [1.0]"),
+        ("consumer/basic/inspect_task.py", "cover_blocks"),
+        ("consumer/basic/step_chunk.py", "Executed steps [3]"),
+        ("consumer/evaluation/local_exam.py", "Examiner scores [1.0]"),
+        ("consumer/evaluation/examiner.py", "Candidate steps [2]\nExaminer scores [0.5]"),
+        ("consumer/inference/run_inference.py", '"mode": "infer_eval"'),
+        ("consumer/rl/parallel_rollouts.py", "succeeded=6/6"),
+        ("consumer/rl/train_slime.py", '"backend": "mock_cpu_grpo"'),
+        ("consumer/deployment/rpc_sessions.py", "Examiner report"),
+        (
+            "consumer/inference/tool_calling.py",
+            "Stopped agent_finish\nExaminer scores [0.5]",
+        ),
+    ],
+)
+def test_offline_examples(script, expected):
+    assert expected in run_demo(script)
+
+
+async def test_rpc_example_with_control_token(tmp_path):
+    token = tmp_path / "secret"
+    token.write_text("demo-control-secret\n")
+    with DemoSourceRobotEnv() as env:
+        config = ServerConfig(port=0, auth_token="demo-control-secret")
+        server = RpcEnvServer(env, config)
+        await server.start()
+        try:
+            output = await asyncio.to_thread(
+                run_demo, "consumer/basic/connect_rpc.py", "--url", server.url, "--token-file", str(token)
+            )
+            assert "Scores [1.0]" in output
+            assert "demo-control-secret" not in output
+        finally:
+            await server.stop()
+
+
+def test_docker_and_replay_entry_points_without_external_services():
+    assert "--image" in run_demo("consumer/basic/inspect_docker.py", "--help")
+    preview = run_demo("consumer/deployment/docker_rollouts.py", "--dry-run")
+    assert "docker run" in preview
+    assert "<your-registry>/wondersim:<version>-ovrtx" in preview
+    assert "--renderer ovrtx" in preview
+    assert "/tmp:rw,noexec,nosuid,size=8g" in preview
+    assert "--env_cfg_type pi_x5_mobile" in preview
+    assert "--verify-nop" in run_demo("consumer/expert_replay/replay.py", "--help")
+
+
+def test_wondersim_preview_mounts_external_robots_read_only(tmp_path):
+    robots = tmp_path / "Robots"
+    robots.mkdir()
+    preview = run_demo(
+        "consumer/deployment/docker_rollouts.py",
+        "--dry-run", "--image", "registry/wondersim:sample-ovrtx",
+        "--wspkg-dir", str(tmp_path), "--robots-dir", str(robots),
+        "--renderer", "ovrtx", "--env-cfg-type", "dual_yam",
+    )
+    assert f"{tmp_path.resolve()}:/wondersim:ro" in preview
+    assert f"{robots.resolve()}:/opt/wondersim/builtin_shared_assets/Robots:ro" in preview
+    assert "--renderer ovrtx" in preview
+    assert "/tmp:rw,noexec,nosuid,size=8g" in preview
+    assert "--env_cfg_type dual_yam" in preview

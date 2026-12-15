@@ -1,0 +1,34 @@
+# Provide an environment
+
+Building your own adapter? The [`BaseEnv` provider guide](../../docs/provider-guide.md) explains the six required methods, optional hooks, data formats and session lifecycle.
+
+A provider defines the task, applies each action and computes the score. Start with [ReachTargetEnv](reach_target.py). It implements one sliding joint in Python, so you can read every state change without installing a simulator.
+
+## Follow one move
+
+Run `python demos/consumer/first_episode.py` from the repository root after `python -m pip install -e .`. Keep [the consumer](../consumer/first_episode.py) and [the provider](reach_target.py) open side by side.
+
+| Consumer call | Method to implement on `BaseEnv` | What the slider does |
+| --- | --- | --- |
+| `env.capabilities()` | `capabilities` | Advertises one task, `reach_target`, and one slot. |
+| `env.describe_task(...)` | `describe_task` | Describes the goal and one joint action, `delta_cm`. |
+| `env.create_session(...)` | `_on_create_session` | Selects the task, step limit and whether to stop on success. |
+| `env.reset()` | `_on_reset` | Starts at 0 cm with a target of 3 cm. |
+| `env.step([{"delta_cm": [1]}])` | `_on_step` | Moves one centimeter and returns the new position. |
+| `env.score()` or `env.finish()` | `_on_score` | Awards 1 if the slider reached the target, otherwise 0. |
+
+Try changing `target_cm` in the provider from `3` to `-2`. Run the consumer again. The same policy now moves left twice because it reads the target from the observation.
+
+## Connect a simulator
+
+1. Subclass [BaseEnv](../../src/robosandbox_api/base_env/source.py) and implement the six methods above. Describe the units, dimensions and names your robot uses.
+2. In the consumer, pass your environment class to `open_source`. Choose a task and adapt the policy to the action schema returned by `describe_task()`.
+3. To accept remote clients, pass an instance to `serve()` in the simulator process. See [serve.py](serve.py) and the [two-terminal walkthrough](../README.md#local-rpc-walkthrough).
+
+| Reference | Use it to learn about |
+| --- | --- |
+| [Mock robot](mock_robot.py) | Joint and end-effector control, camera frames, multiple slots and action chunks. It scores the fraction of steps executed. |
+| [RoboDojo](../../adapters/robodojo/env.py) · [server](../../adapters/robodojo/serve.py) | Running several copies of one task in Isaac Sim and resetting them together. |
+| [RoboTwin](../../adapters/robotwin/env.py) · [server](../../adapters/robotwin/serve.py) | Running a single task per SAPIEN instance. |
+
+See [adapter setup](../../adapters/README.md) for the upstream repositories, simulator dependencies and assets.

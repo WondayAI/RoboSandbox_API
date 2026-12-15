@@ -1,0 +1,517 @@
+"""Tests for Peer Provider 2 (Remote RPC Service) including security & wire compatibility."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import websockets
+
+from robosandbox_api import (
+    ErrorCode,
+    SandboxError,
+    ServerRestartedError,
+    connect_rpc,
+    connect_rpc_async,
+)
+from robosandbox_api.base_env.rpc import (
+    MainThreadDispatcher,
+    MessageType,
+    RpcEnvServer,
+    RpcFrame,
+    ServerConfig,
+    decode_frame,
+    encode_frame,
+    resolve_server_auth_token,
+)
+from robosandbox_api.access import exam_view, exam_view_async, issue_token_async
+from tests.fake_env import FakeRobotEnv
+
+
+def _http_get(url: str) -> tuple[int, dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(url, timeout=3.0) as resp:
+            body = resp.read().decode("utf-8")
+            return resp.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8")
+        return err.code, json.loads(body) if body else {}
+
+
+@pytest.mark.asyncio
+async def test_rpc_async_full_lifecycle_and_jpeg_decoding() -> None:
+    backend = FakeRobotEnv()
+    server = RpcEnvServer(
+        backend,
+        ServerConfig(host="127.0.0.1", port=0, auth_token="secret-train-token"),
+    )
+    await server.start()
+    try:
+        # HTTP probes work on the same port.
+        status, health = await asyncio.to_thread(_http_get, f"{server.http_base_url}/healthz")
+        assert status == 200 and health["ok"] is True
+        r_status, ready = await asyncio.to_thread(_http_get, f"{server.http_base_url}/readyz")
+        assert r_status == 200 and ready["ready"] is True
+
+        async with connect_rpc_async(server.url, auth_token="secret-train-token") as env:
+            caps = await env.capabilities()
+            assert caps["supports_observe"] is True
+            sess = await env.create_session(
+                tasks={"align_blocks": 1, "cover_blocks": 1},
+                terminate_on_success=True,
+                image_encoding="jpeg",
+                max_steps=3,
+            )
+            assert sess["num_envs"] == 2
+
+            rst = await env.reset(seeds=[1, 2])
+            # JPEG frames automatically decoded back to RGB uint8 ndarray.
+            img0 = rst["observations"][0]["vision"]["cam_head"]["color"]
+            assert isinstance(img0, np.ndarray) and img0.shape == (16, 16, 3)
+            assert img0[:, :4, 0].mean() > 170  # Red channel intact (no BGR swap)
+
+            step_res = await env.step([{"a": 1}, {"a": 1}])
+            assert step_res["step_counts"] == [1, 1]
+            assert "rewards" in step_res
+
+            fin = await env.finish()
+            assert fin["summary"]["num_envs"] == 2
+            await env.close_session()
+    finally:
+        await server.stop()
+        backend.close()
+
+
+@pytest.mark.asyncio
+async def test_rpc_lock_free_observe_during_slow_step_chunk() -> None:
+    backend = FakeRobotEnv(step_delay_s=0.12)
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
+    await server.start()
+    try:
+        async with (
+            connect_rpc_async(server.url) as trainer,
+            connect_rpc_async(server.url) as observer,
+        ):
+            sess = await trainer.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
+            rst = await trainer.reset(seeds=[1])
+
+            chunk_task = asyncio.create_task(
+                trainer.step_chunk([[{"a": 1}, {"a": 1}, {"a": 1}]])
+            )
+            await asyncio.sleep(0.05)
+            t0 = time.perf_counter()
+            snap = await observer.observe(session_id=sess["session_id"], batch_id=rst["batch_id"])
+            obs_elapsed = time.perf_counter() - t0
+
+            assert len(snap["observations"]) == 1
+            # observe() ran without waiting for all 3 steps (~0.36s) to finish.
+            assert obs_elapsed < 0.25
+            chunk_res = await chunk_task
+            assert chunk_res["step_counts"] == [3]
+    finally:
+        await server.stop()
+        backend.close()
+
+
+@pytest.mark.asyncio
+async def test_rpc_sanitizes_internal_exceptions_and_detects_restart() -> None:
+    backend = FakeRobotEnv()
+
+    def _exploding_describe(task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]:
+        raise RuntimeError(f"leaked secret={backend._secret_scoring_key}")
+
+    backend.describe_task = _exploding_describe  # type: ignore[method-assign]
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
+    await server.start()
+    port = int(server.url.rsplit(":", 1)[1])
+
+    client = connect_rpc_async(server.url, max_connect_attempts=5, connect_retry_delay_s=0.05)
+    try:
+        await client.connect()
+        with pytest.raises(SandboxError) as err:
+            await client.describe_task("align_blocks")
+        assert err.value.code is ErrorCode.INTERNAL
+        assert "SUPER_SECRET_SCORING_KEY" not in err.value.message
+
+        # Restart server on the same port -> client must raise ServerRestartedError.
+        await server.stop()
+        server2 = RpcEnvServer(FakeRobotEnv(), ServerConfig(host="127.0.0.1", port=port))
+        await server2.start()
+        try:
+            with pytest.raises(ServerRestartedError):
+                await client.health()
+        finally:
+            await server2.stop()
+    finally:
+        await client.close()
+        backend.close()
+
+
+def test_sync_rpc_and_main_thread_dispatcher() -> None:
+    backend = FakeRobotEnv()
+    dispatcher = MainThreadDispatcher()
+    server = RpcEnvServer(
+        backend,
+        ServerConfig(host="127.0.0.1", port=0, auth_token="sync-tok"),
+        dispatcher=dispatcher,
+    )
+    ready_url: list[str] = []
+    owner_tid: list[int] = []
+
+    def _run_owner() -> None:
+        owner_tid.append(threading.get_ident())
+        server.serve_forever_main_thread(
+            install_signal_handlers=False,
+            on_ready=lambda u: ready_url.append(u),
+        )
+
+    t = threading.Thread(target=_run_owner, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5.0
+    while not ready_url and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ready_url, "server did not start"
+
+    try:
+        with connect_rpc(ready_url[0], auth_token="sync-tok") as env:
+            env.create_session(tasks="align_blocks", num_envs=1, max_steps=2)
+            env.reset(seeds=[42])
+            view = exam_view(env=env)
+            res = view.step([{"a": 1}])
+            assert "rewards" not in res
+            assert backend.step_thread_ids == [owner_tid[0]]
+            fin = env.finish()
+            assert fin["step_counts"] == [1]
+    finally:
+        server.request_stop()
+        t.join(timeout=5.0)
+
+
+def test_wire_frame_matches_wondersim_schema() -> None:
+    frame = RpcFrame(
+        message_type=MessageType.STEP.value,
+        request_id="req-123",
+        session_id="sess-1",
+        batch_id="batch-1",
+        payload={"actions": [np.zeros(6, dtype=np.float32)]},
+    )
+    wire = frame.to_wire_dict()
+    assert set(wire.keys()) == {
+        "message_type",
+        "message_id",
+        "step",
+        "sent_at",
+        "payload",
+        "session_id",
+        "batch_id",
+    }
+    restored = decode_frame(encode_frame(frame))
+    assert restored.message_type == "step"
+    assert restored.request_id == "req-123"
+    assert np.allclose(restored.payload["actions"][0], np.zeros(6, dtype=np.float32))
+
+
+@pytest.mark.asyncio
+async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
+    import websockets
+
+    backend = FakeRobotEnv()
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
+    await server.start()
+    try:
+        async with websockets.connect(server.url) as ws:
+            async def _send(frame: RpcFrame) -> RpcFrame:
+                await ws.send(encode_frame(frame))
+                return decode_frame(await ws.recv())
+
+            await _send(RpcFrame(MessageType.HELLO.value, "h1"))
+            c = await _send(
+                RpcFrame(
+                    MessageType.CREATE_SESSION.value,
+                    "c1",
+                    payload={"tasks": "align_blocks", "num_envs": 1},
+                )
+            )
+            sid = c.payload["session_id"]
+            r = await _send(
+                RpcFrame(MessageType.RESET.value, "r1", session_id=sid, payload={"seeds": [1]})
+            )
+            bid = r.payload["batch_id"]
+
+            step_frame = RpcFrame(
+                MessageType.STEP.value,
+                "step-dup-1",
+                session_id=sid,
+                batch_id=bid,
+                payload={"actions": [{"a": 1}]},
+            )
+            res1 = await _send(step_frame)
+            res2 = await _send(step_frame)
+            # Duplicate request_id must replay cached response without stepping twice.
+            assert res1.payload["step_counts"] == [1]
+            assert res2.payload["step_counts"] == [1]
+            assert backend.step_call_count == 1
+
+            # Reusing same request_id with a different RPC method must error cleanly.
+            bad_reuse = await _send(
+                RpcFrame(MessageType.HEALTH.value, "step-dup-1")
+            )
+            assert bad_reuse.message_type == MessageType.ERROR.value
+            assert bad_reuse.payload["code"] == ErrorCode.INVALID_FRAME.value
+    finally:
+        await server.stop()
+        backend.close()
+
+
+@pytest.mark.asyncio
+async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
+    class LowLevelHandler:
+        def get_health(self) -> dict[str, Any]:
+            return {"ok": True, "ready": True, "status": "ready"}
+        def get_capabilities(self) -> dict[str, Any]:
+            return {"task_ids": ["demo"], "max_slots": 1}
+        def describe_task(self, task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]:
+            return {"task_name": task_name}
+        def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+            return {"session_id": "ll-1", "terminate_on_success": False}
+        def close_session(self, session_id: str) -> dict[str, Any]:
+            return {"ok": True, "session_id": session_id}
+        def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "batch_id": "b-1",
+                "observations": [
+                    {
+                        "step": 0,
+                        "vision": {
+                            "cam_head": {
+                                "color": np.zeros((4, 4, 3), dtype=np.uint8),
+                                "depth": np.ones((4, 4), dtype=np.float32),
+                                "intrinsics": np.eye(3, dtype=np.float32),
+                            }
+                        },
+                    }
+                ],
+            }
+        def step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+            return {
+                "observations": [
+                    {
+                        "step": 1,
+                        "vision": {
+                            "cam_head": {
+                                "color": np.zeros((4, 4, 3), dtype=np.uint8),
+                                "depth": np.ones((4, 4), dtype=np.float32),
+                                "extrinsics": np.eye(4, dtype=np.float32),
+                            }
+                        },
+                    }
+                ],
+                "rewards": [1.0],
+                "dones": [True],
+                "step_counts": [1],
+            }
+        def step_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None, return_intermediate_obs: bool = False) -> dict[str, Any]:
+            return self.step(session_id, action_chunks, batch_id=batch_id)
+        def score(self, session_id: str, *, batch_id: str | None = None, final_check: bool = False) -> dict[str, Any]:
+            return {"scores": [1.0]}
+        def finish(self, session_id: str, *, batch_id: str | None = None) -> dict[str, Any]:
+            return {"scores": [1.0]}
+        def abort(self, session_id: str, *, batch_id: str | None = None, reason: str = "") -> dict[str, Any]:
+            return {"ok": True}
+        def shutdown(self) -> None:
+            return None
+
+    server = RpcEnvServer(LowLevelHandler(), ServerConfig(port=0, auth_token="control"))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url, auth_token="control") as env:
+            await env.create_session(tasks="demo")
+            rst = await env.reset()
+            cam0 = rst["observations"][0]["vision"]["cam_head"]
+            assert cam0["depth"] is not None and "intrinsics" in cam0
+
+            res = await env.step([{"a": 0}])
+            assert res["rewards"] == [1.0]
+            cam1 = res["observations"][0]["vision"]["cam_head"]
+            assert cam1["depth"] is not None and "extrinsics" in cam1
+            await env.reset()
+            async with await exam_view_async(auth=await issue_token_async(env)) as exam:
+                assert set(exam.get_obs()[0]["vision"]["cam_head"]) == {"color"}
+                assert "rewards" not in await exam.step([{}])
+            # Even a handler without observe() can share its latest committed step.
+            async with await exam_view_async(env=env) as local:
+                assert local.step_counts == [1] and local.is_done
+                assert set(local.get_obs()[0]["vision"]["cam_head"]) == {"color"}
+            assert (await env.finish())["scores"] == [1.0]
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_rpc_action_schema_and_session_reuse_state_machine() -> None:
+    backend = FakeRobotEnv()
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0, auth_token="tok"))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url, auth_token="tok") as env:
+            ee_spec = await env.describe_task("align_blocks", action_type="ee")
+            assert ee_spec["action_schema"]["action_type"] == "ee"
+            assert ee_spec["action_schema"]["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+
+            sess = await env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="ee", max_steps=3)
+            assert sess["action_type"] == "ee"
+            assert env.action_schema is not None
+            assert env.action_schema["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+
+            rst1 = await env.reset(seeds=[1])
+            await env.step([{"left_ee_pose": [0.0] * 7}])
+            sc = await env.score(final_check=False)
+            assert sc["scores"] == [0.0]
+            assert sc["reward_breakdown"][0]["progress"] == 0.0
+
+            fin1 = await env.finish()
+            assert fin1["batch_id"] == rst1["batch_id"]
+            assert env.batch_id is None
+
+            # Stepping after finish() without reset() must fail with STALE_EPISODE.
+            with pytest.raises(SandboxError) as stale:
+                await env.step([{"left_ee_pose": [0.0] * 7}])
+            assert stale.value.code is ErrorCode.STALE_EPISODE
+
+            # Reusing the same session with a new reset() starts a fresh batch cleanly.
+            rst2 = await env.reset(seeds=[2])
+            assert rst2["batch_id"] != rst1["batch_id"]
+            await env.step([{"left_ee_pose": [0.0] * 7}])
+            fin2 = await env.finish()
+            assert fin2["batch_id"] == rst2["batch_id"]
+    finally:
+        await server.stop()
+        backend.close()
+
+
+_PUBLIC_HEALTH_KEYS = {"ok", "ready", "status", "protocol_version"}
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_and_exam_callers_see_only_liveness() -> None:
+    server = RpcEnvServer(
+        FakeRobotEnv(),
+        ServerConfig(host="127.0.0.1", port=0, auth_token="ctrl"),
+    )
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url, auth_token="ctrl") as ctrl:
+            sess = await ctrl.create_session(tasks="align_blocks", num_envs=1)
+            full = await ctrl.health()
+            assert full["active_session_id"] == sess["session_id"]
+            assert full["server_instance_id"] == server.instance_id
+
+            for path in ("/healthz", "/readyz"):
+                status, probe = await asyncio.to_thread(_http_get, f"{server.http_base_url}{path}")
+                assert status == 200 and set(probe) == _PUBLIC_HEALTH_KEYS
+            _, root = await asyncio.to_thread(_http_get, f"{server.http_base_url}/")
+            assert set(root["health"]) == _PUBLIC_HEALTH_KEYS
+
+            async with websockets.connect(server.url) as ws:
+                await ws.send(encode_frame(RpcFrame(message_type="health", request_id="h-1")))
+                reply = decode_frame(await ws.recv())
+                assert set(reply.payload) == _PUBLIC_HEALTH_KEYS
+
+            await ctrl.reset()
+            auth = await issue_token_async(ctrl)
+            async with websockets.connect(server.url) as ws:
+                await ws.send(encode_frame(RpcFrame("hello", "link", payload={"session_token": auth.token})))
+                assert "linked" in decode_frame(await ws.recv()).payload
+                await ws.send(encode_frame(RpcFrame("health", "h-2")))
+                assert set(decode_frame(await ws.recv()).payload) == _PUBLIC_HEALTH_KEYS
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_per_frame_auth_token_is_not_forwarded_to_backend() -> None:
+    captured: dict[str, Any] = {}
+
+    class _CapturingEnv(FakeRobotEnv):
+        def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+            captured.update(params)
+            return super()._on_create_session(params)
+
+    server = RpcEnvServer(_CapturingEnv(), ServerConfig(host="127.0.0.1", port=0, auth_token="ctrl"))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url, auth_token="ctrl") as ctrl:
+            await ctrl.create_session(
+                tasks="align_blocks", num_envs=1, extra={"auth_token": "ctrl", "note": "x"}
+            )
+        assert captured["note"] == "x"
+        assert "auth_token" not in captured
+    finally:
+        await server.stop()
+
+
+def test_resolve_server_auth_token_fails_closed(tmp_path: Path) -> None:
+    assert resolve_server_auth_token(host="127.0.0.1") is None
+    assert resolve_server_auth_token(host="0.0.0.0", require_auth=False) is None
+    for kwargs in ({"host": "0.0.0.0"}, {"host": "127.0.0.1", "require_auth": True}):
+        with pytest.raises(ValueError, match="requires an auth token"):
+            resolve_server_auth_token(**kwargs)
+
+    token_file = tmp_path / "token"
+    token_file.write_text("from-file\n", encoding="utf-8")
+    assert resolve_server_auth_token(host="0.0.0.0", auth_token_file=token_file) == "from-file"
+    assert resolve_server_auth_token(host="0.0.0.0", auth_token="explicit") == "explicit"
+    empty = tmp_path / "empty"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        resolve_server_auth_token(host="0.0.0.0", auth_token_file=empty)
+
+
+@pytest.mark.parametrize("adapter", ["robotwin", "robodojo"])
+def test_serve_scripts_refuse_to_start_without_required_token(adapter: str) -> None:
+    script = Path(__file__).resolve().parents[2] / "adapters" / adapter / "serve.py"
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ROBOSANDBOX_AUTH_TOKEN", "ROBOSANDBOX_AUTH_TOKEN_FILE"}
+    }
+    cases = [
+        (["--host", "0.0.0.0"], {}),
+        (["--host", "127.0.0.1"], {"ROBOSANDBOX_REQUIRE_AUTH": "1"}),
+    ]
+    for argv, extra_env in cases:
+        proc = subprocess.run(
+            [sys.executable, str(script), *argv, "--port", "0"],
+            env={**env, **extra_env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 2, proc.stderr
+        assert "requires an auth token" in proc.stderr
+
+
+def test_robodojo_serve_keeps_its_options_out_of_isaac_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Isaac Sim forwards leftover sys.argv entries to Kit, which logs its command line.
+    import adapters.robodojo.serve as robodojo_serve
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(robodojo_serve, "RoboDojoEnv", lambda **kwargs: object())
+    monkeypatch.setattr(
+        robodojo_serve,
+        "serve",
+        lambda env, **kwargs: seen.update(argv=list(sys.argv), auth_token=kwargs["auth_token"]),
+    )
+    monkeypatch.setattr(sys, "argv", ["serve.py", "--auth-token", "ctrl-secret", "--port", "0"])
+    robodojo_serve.main()
+    assert seen == {"argv": ["serve.py"], "auth_token": "ctrl-secret"}

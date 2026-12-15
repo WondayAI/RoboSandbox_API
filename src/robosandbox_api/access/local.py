@@ -1,0 +1,83 @@
+"""Same-process guard against accidental use of the control API."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import weakref
+from uuid import uuid4
+
+from ..base_env.errors import ErrorCode, SandboxError
+from ..base_env.session import expected_episode
+from .gateway import SessionGateway
+
+
+# A handle carries no backend, bound method, control connection or raw snapshot.
+_bindings: dict[str, tuple[weakref.ReferenceType, SessionGateway]] = {}
+
+
+class Local:
+    def __init__(self, env, sensors):
+        state = env._session
+        gateway = SessionGateway(state, state.require(), sensors)
+        self.key = uuid4().hex
+        _bindings[self.key] = (weakref.ref(env), gateway)
+        weakref.finalize(self, _bindings.pop, self.key, None)
+
+    def _binding(self):
+        ref, gate = _bindings[self.key]
+        env = ref()
+        if env is None:
+            raise SandboxError(ErrorCode.STALE_EPISODE, "environment released")
+        return env, gate
+
+    def connect(self):
+        env, gate = self._binding()
+        read = getattr(env, "_session_snapshot", None)
+        if inspect.iscoroutinefunction(read):
+            raise TypeError("use link_session_async with an asynchronous environment")
+        return gate.snapshot(read(gate.generation) if read else None)
+
+    async def open(self):
+        env, gate = self._binding()
+        read = getattr(env, "_session_snapshot", None)
+        if inspect.iscoroutinefunction(read):
+            return gate.snapshot(await read(gate.generation))
+        return await asyncio.to_thread(self.connect)
+
+    def _prepare(self, method, payload):
+        env, gate = self._binding()
+        gate.authorize(method, env_ids=payload.get("env_ids"))
+        return (
+            gate,
+            getattr(env, method),
+            dict(payload, session_id=gate.session_id, batch_id=gate.batch_id),
+        )
+
+    def call(self, method, payload):
+        gate, fn, params = self._prepare(method, payload)
+        token = expected_episode.set(gate.generation)
+        try:
+            return gate.project(fn(**params))
+        except SandboxError as exc:
+            raise SandboxError(exc.code, "operation failed") from None
+        finally:
+            expected_episode.reset(token)
+
+    async def call_async(self, method, payload):
+        gate, fn, params = self._prepare(method, payload)
+        if not inspect.iscoroutinefunction(fn):
+            return await asyncio.to_thread(self.call, method, payload)
+        token = expected_episode.set(gate.generation)
+        try:
+            return gate.project(await fn(**params))
+        except SandboxError as exc:
+            raise SandboxError(exc.code, "operation failed") from None
+        finally:
+            expected_episode.reset(token)
+
+    def close(self):
+        _bindings.pop(self.key, None)
+
+    async def close_async(self):
+        self.close()
