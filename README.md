@@ -1,52 +1,36 @@
-# RoboSandbox_API
+<h1 align="center">RoboSandbox_API</h1>
 
-**RoboSandbox_API connects robot policies to simulators and benchmarks.** Use its Python interface to send actions, read observations such as camera images and joint positions, and get a task score.
+<p align="center">
+  <strong>A standard protocol for robot environments</strong><br>
+  RoboSandbox_API defines how to reset an environment, send actions and read observations.
+</p>
 
-## WonderSim quick start
+<p align="center">
+  <a href="#run-your-first-episode">Quick start</a> ·
+  <a href="#how-it-works">Protocol</a> ·
+  <a href="docs/base-env-api.md">BaseEnv API</a> ·
+  <a href="#wondersim-quick-start">WonderSim</a> ·
+  <a href="docs/wondersim.md#choose-a-deployment">Deployment</a> ·
+  <a href="demos/README.md">Demos</a>
+</p>
 
-Run [wondersim.py](demos/consumer/wondersim.py) from the repository root. Install the client once with `python -m pip install -e '.[rpc]'`.
+| 🛠️ **Environment Provider** | 🤖 **Environment Consumer** |
+| :---: | :---: |
+| Write one adapter for your simulator or benchmark. Reuse it for inference, evaluation and training.<br>[**Provider guide →**](docs/provider-guide.md) | Use the same Python calls across environments, whether they run locally, over RPC or in Docker.<br>[**Consumer guide →**](docs/consumer-guide.md) |
 
-**Start WonderSim with Docker** on a GPU host. Set `SANDBOX_IMAGE` to your OVRTX image tag and replace the paths with your [task packages, robot models and writable local cache](docs/wondersim.md#start-a-local-container).
+![The environment provider sends observations and the environment consumer sends actions through the same protocol.](docs/images/robosandbox_api.svg)
 
-```bash
-python demos/consumer/wondersim.py --image "$SANDBOX_IMAGE" --renderer ovrtx \
-  --wspkg-dir /data/wondersim --robots-dir /data/wondersim/shared_assets/Robots \
-  --cache-dir /data/wondersim-cache --run
-```
+<a name="run-your-first-episode"></a>
 
-To check startup without loading the scene, omit `--run`. Look for `WonderSim ready` and the number of available tasks.
+## ⚡ Run your first episode
 
-**Connect to an existing sandbox** with its WebSocket address in `SANDBOX_URL` and control credential file path in `TOKEN_FILE`.
-
-```bash
-python demos/consumer/wondersim.py --run
-```
-
-Both commands replay [one recorded episode](docs/wondersim.md#run-the-bundled-episode) and print the step count, score and success flag. The Docker command removes its container on exit.
-
-[Try the CPU demo without a sandbox](#run-your-first-episode)
-
-## How it works
-
-![Three layers of RoboSandbox_API. Inference, evaluation and RL training use a shared environment interface backed by local source code, Docker or RPC.](docs/images/robosandbox_api.svg)
-
-| Your goal | Start here |
-| --- | --- |
-| Run a policy, evaluate a model or train an agent | [Consumers](#consumers) · [Consumer demos](demos/consumer/README.md) |
-| Make a robot, simulator or benchmark available to others | [Providers](#providers) · [Provider guide](docs/provider-guide.md) · [Provider demos](demos/provider/README.md) |
-
-## Consumers
-
-### Run your first episode
-
-Run these commands from the repository root with Python 3.10 or later. The built-in environment needs only NumPy and a CPU.
+Move a slider from **0 cm to 3 cm**. The [Benchmark Provider](demos/provider/reach_target.py) sets the goal and scores each attempt. The [Benchmark Consumer](demos/consumer/first_episode.py) chooses each move. Both run on your CPU with Python 3.10+.
 
 ```bash
+# From the repository root
 python -m pip install -e .
 python demos/consumer/first_episode.py
 ```
-
-Watch the slider move from 0 cm to 3 cm. The [consumer](demos/consumer/first_episode.py) reads the position and chooses a move. The [provider](demos/provider/reach_target.py) applies it and checks whether the slider reached the target.
 
 ```text
 Start 0 cm, target 3 cm
@@ -57,58 +41,122 @@ Target reached True
 Score 1.0
 ```
 
-Run `python demos/consumer/first_episode.py --hold` to try a different policy. The slider stays at 0 cm for five steps and scores `0.0`.
+**Follow the first move.** The consumer calls `env.step([{"delta_cm": [1]}])`. The provider moves the slider by 1 cm and returns the new position in `result["observations"][0]["state"]["position_cm"]`.
 
-### Connect your policy
+Try `python demos/consumer/first_episode.py --hold`. The same benchmark now scores **0.0** because the policy stays at 0 cm for all five steps.
 
-Choose the entry point that matches what the provider gave you. Each returns an environment with the same methods. For RPC or Docker, install `python -m pip install -e '.[rpc]'` first.
+<a name="how-it-works"></a>
 
-| What you have | Python entry point | Example |
+## 🧭 How the protocol works
+
+The [`SandboxEnv` protocol](src/robosandbox_api/base_env/protocol.py) defines the calls and their [input and output formats](docs/base-env-api.md). Providers implement those calls with a [`BaseEnv` adapter](docs/provider-guide.md). Consumers can [reuse the same episode loop](docs/consumer-guide.md#reuse-the-same-episode-loop) when they switch environments.
+
+For both the slider and the two-arm robot, call `result = env.step([action])` and read `result["observations"][0]`. The action itself depends on the task. The slider takes a distance in centimeters, while the robot can take joint angles in radians. Check `describe_task()` for field names, units and coordinate frames.
+
+A **session** reserves one or more copies of an environment. Each copy is a **slot**. An **episode** is one attempt in a slot.
+
+| Consumer call | Provider implementation | What comes back |
 | --- | --- | --- |
-| A Python environment class | `open_source(EnvClass)` | [Run in the current process](demos/consumer/first_episode.py) |
-| A running service and its address | `connect_rpc(url, auth_token=token)` | [Connect to a service](demos/README.md#local-rpc-walkthrough) |
-| A compatible Docker image | `open_docker(config)` | [Start and stop a container](demos/consumer/basic/inspect_docker.py) |
+| [`capabilities()`](docs/base-env-api.md#capabilities) | `capabilities` | Available tasks and features |
+| [`describe_task()`](docs/base-env-api.md#describe_task) | `describe_task` | Goal, action fields, units and observation format |
+| [`create_session()`](docs/base-env-api.md#create_session) | `_on_create_session` | Session ID and task assignments |
+| [`reset()`](docs/base-env-api.md#reset) | `_on_reset` | Initial observations |
+| [`step()`](docs/base-env-api.md#step) | `_on_step` | New observations, rewards and stop flags |
+| [`finish()`](docs/base-env-api.md#finish) | `_on_score` by default | Final scores and success flags |
 
-A **session** reserves the environment for a task. An **episode** is one attempt at that task.
+[**Full BaseEnv reference**](docs/base-env-api.md) · [Action and observation formats](docs/base-env-api.md#data-formats) · [Session lifecycle](docs/base-env-api.md#call-order) · [Common errors](docs/base-env-api.md#errors)
 
-1. Call `create_session()` to choose the task. Call `reset()` for the first observation.
-2. Use the observation to choose an action. Call `step()` and repeat until the episode ends.
-3. Call `finish()` to get the score. Use `reset()` to try again or `close_session()` to release the environment.
+<a name="providers"></a>
 
-When switching robots, [inspect the task](demos/consumer/basic/inspect_task.py) first. Action names, dimensions and units can differ. See the [environment guide](docs/environments.md) for observation formats and sensor options.
+## 🛠️ Providers · Connect your environment
 
-## Providers
+Follow the [Provider guide](docs/provider-guide.md) to build a one-button task, or [trace the slider example](demos/provider/README.md). Both implement the six methods in the table above.
 
-A provider defines the tasks, the actions a robot accepts, the observations it returns and how each attempt is scored. The Python adapter translates these calls into simulator operations.
+1. **Describe your task.** Subclass [`BaseEnv`](src/robosandbox_api/base_env/source.py). Declare the controls, units, coordinate frames and available sensors in [`TaskSpec`](docs/base-env-api.md#describe_task).
+2. **Connect your simulator.** Implement the session, reset, step and scoring hooks. Test a success and a failure with `open_source(YourEnv)`. The [mock robot](demos/provider/mock_robot.py) adds cameras, parallel slots and action sequences.
+3. **Share your environment.** Give Consumers the Python class, [serve it over RPC](demos/README.md#local-rpc-walkthrough) or [provide a Docker image](docs/wondersim.md#start-a-local-container). Only the host running the environment needs the simulator.
 
-Start with the **[`BaseEnv` provider guide](docs/provider-guide.md)**. Run a one-button example, then check the six required methods, optional hooks, input and output formats, and session lifecycle.
+### Start from an existing adapter
 
-The [slider walkthrough](demos/provider/README.md) pairs each consumer call with its implementation in [`ReachTargetEnv`](demos/provider/reach_target.py). For a robot with two arms and a camera, see [the mock robot](demos/provider/mock_robot.py).
-
-### Existing simulator adapters
-
-| Provider | Example task | What the adapter demonstrates |
+| Adapter | Example task | Use it to see how to… |
 | --- | --- | --- |
-| [RoboDojo](adapters/robodojo/env.py) · Isaac Sim / PhysX | `align_blocks` | Run multiple instances of one task in parallel and reset them together. |
-| [RoboTwin](adapters/robotwin/env.py) · SAPIEN | `beat_block_hammer` | Run one task per instance and control the robot using joint targets or end-effector poses. |
+| [RoboDojo](adapters/robodojo/env.py) · Isaac Sim / PhysX | `align_blocks` | Run several copies of one task and reset them together. |
+| [RoboTwin](adapters/robotwin/env.py) · SAPIEN | `beat_block_hammer` | Run one slot with joint targets or end-effector poses. |
 
-See [adapter setup](adapters/README.md) for dependencies, assets and service launch commands. Only the machine running the environment needs the simulator.
+[Adapter setup and assets](adapters/README.md) · [Optional hooks](docs/provider-guide.md#optional-methods) · [Provider demos](demos/provider/README.md)
 
-## Repository guide
+<a name="consumers"></a>
 
-| Directory | What lives here |
-| --- | --- |
-| [`src/robosandbox_api/base_env/`](src/robosandbox_api/base_env/) | The [`SandboxEnv` interface](src/robosandbox_api/base_env/protocol.py), the `BaseEnv` class and the RPC and Docker backends |
-| [`src/robosandbox_api/access/`](src/robosandbox_api/access/) | Optional [session access](docs/session-access.md) for evaluations where a candidate can act but the examiner controls scoring |
-| [`adapters/`](adapters/) | Integrations with RoboDojo and RoboTwin |
-| [`demos/`](demos/README.md) | Runnable examples for both roles, including [inference, RL training and expert replay](demos/consumer/README.md) |
+## 🤖 Consumers · Use an environment
 
-For remote deployments, the client and server must both support RPC protocol `2.0`. See [WonderSim deployment](docs/wondersim.md) for Docker images, task packages and multi-GPU training.
+Follow the [Consumer guide](docs/consumer-guide.md) to run a policy locally, then use the same loop with a second environment over RPC.
+
+### Choose a connection
+
+For RPC or Docker, install `python -m pip install -e '.[rpc]'` first.
+
+| What you have | Python entry point | Try it |
+| --- | --- | --- |
+| A Python environment class | `open_source(EnvClass)` | [Local example](demos/consumer/first_episode.py) |
+| A service URL and control credential | `connect_rpc(url, auth_token=token)` | [Two-terminal RPC walkthrough](demos/README.md#local-rpc-walkthrough) |
+| A compatible Docker image | `open_docker(config)` | [Start and inspect a container](demos/consumer/basic/inspect_docker.py) |
+| A candidate credential for an evaluation | `link_session(auth=auth)` | [Join the examiner's episode](docs/session-access.md#candidate) |
+
+### Plug in your policy
+
+1. [Inspect the robot](docs/consumer-guide.md#check-the-robots-inputs-and-outputs) to find its sensors, action names, units and dimensions.
+2. [Write a policy](docs/consumer-guide.md#write-a-policy) that takes one observation and returns one action. Call `env.step([action])` for a single robot.
+3. Check `dones[0]` to know when to stop. Call `finish()` for the final score. With a [candidate credential](docs/consumer-guide.md#join-an-evaluation), the examiner handles reset and scoring.
+
+<a name="wondersim-quick-start"></a>
+
+### WonderSim quick start
+
+Replay [one recorded episode](docs/wondersim.md#run-the-bundled-episode) without model weights. For a running service, set `SANDBOX_URL` to its WebSocket address and `TOKEN_FILE` to the **path** of your control credential file.
+
+```bash
+python -m pip install -e '.[rpc]'
+python demos/consumer/wondersim.py --run
+```
 
 <details>
-<summary>Installation options and tests</summary>
+<summary><strong>Start WonderSim with Docker on a GPU host</strong></summary>
 
-Run these commands from the repository root in the Python environment that will run the example.
+Set `SANDBOX_IMAGE` to your OVRTX image tag. Replace the sample paths with your [task packages, robot models and writable cache](docs/wondersim.md#start-a-local-container).
+
+```bash
+python demos/consumer/wondersim.py --image "$SANDBOX_IMAGE" --renderer ovrtx \
+  --wspkg-dir /data/wondersim --robots-dir /data/wondersim/shared_assets/Robots \
+  --cache-dir /data/wondersim-cache --run
+```
+
+The script removes its container on exit. Replace `--run` with `--dry-run` to preview the Docker command.
+
+</details>
+
+Both routes print the step count, score and success flag. Omit `--run` to check readiness and available tasks without loading the scene.
+
+## 📚 Guides and examples
+
+| I want to… | Go to |
+| --- | --- |
+| Read sensors or send an action sequence | [Environment guide](docs/environments.md) · [Basic API demos](demos/consumer/README.md#basic-api-calls) |
+| Run a model or replay recorded actions | [Inference](demos/consumer/README.md#run-inference) · [Expert replay](demos/consumer/README.md#expert-replay) |
+| Evaluate a policy while keeping scores private | [Session access](docs/session-access.md) · [Examiner and candidate demos](demos/consumer/README.md#evaluate-a-candidate) |
+| Train an agent or collect parallel rollouts | [RL training](demos/consumer/README.md#rl-training) · [Multi-GPU WonderSim](docs/wondersim.md#run-parallel-episodes) |
+| Connect over RPC or launch a container | [RPC and Docker demos](demos/consumer/README.md#connect-to-an-environment) · [WonderSim setup](docs/wondersim.md) |
+
+<details>
+<summary><strong>Repository layout, installation options and tests</strong></summary>
+
+| Directory | Contents |
+| --- | --- |
+| [`src/robosandbox_api/base_env/`](src/robosandbox_api/base_env/) | [`SandboxEnv` interface](src/robosandbox_api/base_env/protocol.py), `BaseEnv`, RPC and Docker |
+| [`src/robosandbox_api/access/`](src/robosandbox_api/access/) | Candidate views and session credentials |
+| [`adapters/`](adapters/) | RoboDojo and RoboTwin integrations |
+| [`demos/`](demos/README.md) | Runnable Consumer and Provider examples |
+
+Run these commands from the repository root. RPC clients and services must both support protocol `2.0`.
 
 | Use case | Install |
 | --- | --- |
@@ -116,7 +164,7 @@ Run these commands from the repository root in the Python environment that will 
 | RPC, Docker, JPEG images or the robot harness | `python -m pip install -e '.[rpc]'` |
 | Simulator adapters and their RPC servers | `python -m pip install -e '.[adapters,rpc]'` |
 
-The test suite uses the two simulator repositories for configuration files. It uses test doubles for the simulator runtimes and Docker CLI.
+The tests read configuration files from the simulator repositories and use test doubles for the simulator runtimes and Docker CLI.
 
 ```bash
 python -m pip install -e '.[dev]'

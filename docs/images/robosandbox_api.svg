@@ -1,89 +1,143 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="532" viewBox="0 0 1120 532" role="img" aria-labelledby="title desc">
-  <title id="title">RoboSandbox_API architecture</title>
-  <desc id="desc">Inference, evaluation and reinforcement learning programs use a shared set of environment methods. Robot, environment and benchmark providers can expose their implementations through direct source access, Docker or RPC.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="340" viewBox="0 0 1120 340"
+     role="img" aria-labelledby="title desc">
+  <title id="title">A standard protocol for robot environments</title>
+  <desc id="desc">Environment providers implement one adapter. Environment consumers use the same protocol to send actions and read observations across local Python, RPC and Docker.</desc>
   <defs>
     <style>
-      svg { font-family: "Segoe UI", Helvetica, Arial, sans-serif; fill: #172f4c }
-      .heading { font-size: 29px; font-weight: 700; text-anchor: middle }
-      .label { font-size: 25px; font-weight: 600 }
-      .method, .entry { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 22px; text-anchor: middle }
-      .method { fill: #c5efff }
-      .entry { fill: #106750; font-size: 21px }
+      text { font-family: "Segoe UI", Helvetica, Arial, sans-serif; text-anchor: middle; fill: #182644 }
+      .role { font-size: 31px; font-weight: 700 }
+      .flow { font-size: 25px; font-weight: 600 }
     </style>
-    <g id="exchange" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
-      <path d="M-11 0v26m-8-8 8 8 8-8M11 26V0m-8 8 8-8 8 8"/>
+    <linearGradient id="paper">
+      <stop stop-color="#e6f8f5"/>
+      <stop offset=".45" stop-color="#fafbff"/>
+      <stop offset=".55" stop-color="#fafbff"/>
+      <stop offset="1" stop-color="#eef0ff"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.15" fill="#a7b4d4" opacity=".38"/>
+    </pattern>
+    <linearGradient id="display" x2="1" y2="1">
+      <stop stop-color="#453c9a"/>
+      <stop offset=".7" stop-color="#28275f"/>
+      <stop offset="1" stop-color="#1a204b"/>
+    </linearGradient>
+    <linearGradient id="metal" x2=".25" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#bdc9ff"/>
+    </linearGradient>
+    <linearGradient id="enamel" x2=".25" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".5" stop-color="#f4fffe"/>
+      <stop offset="1" stop-color="#9edcd9"/>
+    </linearGradient>
+    <linearGradient id="motor">
+      <stop stop-color="#1d3b56"/>
+      <stop offset=".55" stop-color="#36607a"/>
+      <stop offset="1" stop-color="#19334b"/>
+    </linearGradient>
+    <filter id="shadow" x="-25%" y="-80%" width="150%" height="260%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <pattern id="keys" width="14" height="10" patternUnits="userSpaceOnUse">
+      <rect x="1" y="1" width="11.5" height="7.5" rx="1.6" fill="#505996"/>
+    </pattern>
+    <g id="hinge">
+      <circle r="24" fill="url(#motor)" stroke="#16334b" stroke-width="2"/>
+      <circle cx="-4" cy="-2" r="21" fill="#f2fffe" stroke="#2d586c" stroke-width="2"/>
+      <circle cx="-4" cy="-2" r="14" fill="#0b968a"/>
+      <circle cx="-4" cy="-2" r="8" fill="#136566"/>
+      <path d="M-13 -10a12 12 0 0 1 17 -1" fill="none" stroke="#5ae2c4" stroke-width="2.5" stroke-linecap="round"/>
     </g>
   </defs>
 
-  <rect width="1120" height="532" rx="17" fill="#fff"/>
+  <rect width="1120" height="340" rx="20" fill="url(#paper)"/>
+  <path d="M25 25h300v242H25zM795 25h300v242H795z" fill="url(#dots)"/>
 
-  <!-- Consumer applications -->
-  <rect x="5" y="5" width="1110" height="134" rx="15" fill="#eff5ff" stroke="#b7cef7" stroke-width="2"/>
-  <text class="heading" x="560" y="50">Consumers</text>
-  <path d="M375 74v41m370-41v41" stroke="#c6d8f8" stroke-width="2"/>
-  <g fill="none" stroke="#2a60c6" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round">
-    <g transform="translate(125 94)">
-      <path d="M-14-13 0 0l-14 13m28-26L0 0l14 13M-14-13H14M-14 13H14" stroke-width="2.5"/>
-      <g fill="#eff5ff">
-        <circle cx="-14" cy="-13" r="4"/><circle cx="-14" cy="13" r="4"/>
-        <circle cx="14" cy="-13" r="4"/><circle cx="14" cy="13" r="4"/>
+  <!-- Consumer: policy network on a laptop. -->
+  <g transform="translate(1120 0) scale(-1 1)" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M49 215 249 180 331 227 127 268Z" fill="#48519a" opacity=".25" filter="url(#shadow)"/>
+    <g transform="matrix(1 -.18 .79 .56 55 201)">
+      <rect x="-9" y="11" width="200" height="88" rx="9" fill="#6972b3" stroke="#2f376c" stroke-width="2.5"/>
+      <rect width="200" height="88" rx="9" fill="url(#metal)" stroke="#303969" stroke-width="2.5"/>
+      <rect x="15" y="10" width="167" height="40" rx="3" fill="url(#keys)"/>
+      <path d="M19 56H54M63 56H137M146 56H181" stroke="#505996" stroke-width="7"/>
+      <rect x="71" y="65" width="58" height="17" rx="3" fill="#dce3ff" stroke="#8c9bda" stroke-width="1.8"/>
+    </g>
+    <g transform="matrix(1 -.18 .085 1 43 65)">
+      <rect x="-6" y="-3" width="202" height="139" rx="11" fill="#8796e0" stroke="#303969" stroke-width="2.2"/>
+      <rect width="200" height="136" rx="10" fill="#202552" stroke="#303969" stroke-width="2"/>
+      <rect x="7" y="7" width="186" height="121" rx="5" fill="url(#display)"/>
+      <g fill="#c1c6ff">
+        <circle cx="18" cy="16" r="2.3"/><circle cx="26" cy="16" r="2.3"/><circle cx="34" cy="16" r="2.3"/>
       </g>
-      <circle r="5" fill="#2a60c6"/>
+      <path d="M155 16h26M13 24h174" stroke="#b8c2ff" stroke-opacity=".35" stroke-width="1.5"/>
+      <g fill="none" stroke="#a4b0ff" stroke-width="1.6" stroke-opacity=".68">
+        <path d="M32 47 78 38 124 48 78 63 32 47 78 88 32 75 78 38M32 75 78 63 124 75 78 38"/>
+        <path d="M32 75 78 113 124 102 78 88 32 103 78 113 124 75 78 88 124 48"/>
+        <path d="M32 103 78 63 124 102M124 48 169 60 124 75 169 91 124 102 169 60M124 48 169 91"/>
+      </g>
+      <path d="M32 75 78 88 124 75 169 60" stroke="#70e6df" stroke-width="3" fill="none"/>
+      <g fill="#e3e5ff" stroke="#403984" stroke-width="2">
+        <circle cx="32" cy="47" r="6"/><circle cx="32" cy="103" r="6"/>
+        <circle cx="78" cy="38" r="6"/><circle cx="78" cy="63" r="6"/><circle cx="78" cy="113" r="6"/>
+        <circle cx="124" cy="48" r="6"/><circle cx="124" cy="102" r="6"/><circle cx="169" cy="91" r="7"/>
+        <g fill="#70e6df">
+          <circle cx="32" cy="75" r="7"/><circle cx="78" cy="88" r="7"/><circle cx="124" cy="75" r="7"/>
+        </g>
+        <circle cx="169" cy="60" r="8" fill="#ffbd58"/>
+      </g>
     </g>
-    <g transform="translate(488 94)">
-      <rect x="-15" y="-16" width="30" height="35" rx="5"/>
-      <rect x="-7" y="-20" width="14" height="8" rx="3" fill="#eff5ff"/>
-      <path d="m-7 2 5 5L8-3"/>
-    </g>
-    <g transform="translate(853 94)">
-      <path d="M-17 16V-16M-17 16H18M-9 5l8-9 6 5 12-14M7-13h10v10"/>
-    </g>
+    <path d="m188 245 35-6" stroke="#323c75" stroke-width="3"/>
   </g>
-  <g class="label">
-    <text x="163" y="103">Inference</text>
-    <text x="524" y="103">Evaluation</text>
-    <text x="889" y="103">RL Training</text>
-  </g>
-  <use href="#exchange" x="560" y="147" stroke="#3869bd"/>
 
-  <!-- Shared environment interface -->
-  <rect x="4" y="181" width="1112" height="132" rx="15" fill="#122f50"/>
-  <text x="560" y="234" text-anchor="middle" font-size="36" font-weight="700" style="fill:#fff">RoboSandbox_API</text>
-  <g class="method">
-    <text x="145" y="282">create_session()</text>
-    <text x="368" y="282">reset()</text>
-    <text x="520" y="282">step()</text>
-    <text x="676" y="282">observe()</text>
-    <text x="840" y="282">score()</text>
-    <text x="1002" y="282">finish()</text>
+  <!-- Provider: a pick-and-place task on a gridded work surface. -->
+  <g transform="translate(1120 0) scale(-1 1)" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.2" stroke="#1b4156">
+    <path d="M786 204 932 142 1080 204 932 268Z" fill="#117970" stroke="none" opacity=".25" filter="url(#shadow)"/>
+    <path d="m789 189 145-61 145 61v12l-145 62-145-62Z" fill="#62b9b2"/>
+    <path d="m934 251 145-62v12l-145 62Z" fill="#36968f"/>
+    <path d="m789 189 145-62 145 62-145 62Z" fill="url(#enamel)"/>
+    <path d="m818 177 145 62m-116-75 145 62m-116-74 145 62m-116-75 145 62m-232 0 145-62m-116 75 145-62m-116 74 145-62m-116 75 145-62"
+          fill="none" stroke="#78bbb8" stroke-width="1.2" opacity=".7"/>
+    <ellipse cx="984" cy="189" rx="59" ry="17" fill="#387880" opacity=".22" stroke="none"/>
+    <!-- Base and shoulder -->
+    <path d="M944 175v8a46 15 0 0 0 92 0v-8Z" fill="url(#motor)"/>
+    <ellipse cx="990" cy="175" rx="46" ry="15" fill="#58cdbd"/>
+    <path d="M950 175 957 151H1023L1030 175a40 12 0 0 1-80 0Z" fill="url(#enamel)"/>
+    <ellipse cx="990" cy="151" rx="33" ry="10" fill="#314f64"/>
+    <path d="M964 147v-15a26 23 0 0 1 52 0v15a26 8 0 0 1-52 0Z" fill="url(#motor)"/>
+    <!-- Arm links and rotary joints -->
+    <path d="M970 126 1007 52Q1014 33 1033 40L1047 48Q1059 58 1050 75L1010 145Z" fill="#70bdb7"/>
+    <path d="M969 125 1004 53Q1010 42 1026 46L1038 54Q1047 63 1041 75L1004 143Z" fill="url(#enamel)"/>
+    <path d="m1005 88-12 24" stroke="#0e948a" stroke-width="6"/>
+    <use href="#hinge" x="987" y="135"/>
+    <path d="M1031 39Q1026 35 1016 37L891 73 899 108 1030 87Q1055 82 1049 59Z" fill="#70bdb7"/>
+    <path d="M1017 38 891 73 897 101 1027 79Z" fill="url(#enamel)"/>
+    <path d="m915 68 6 28M923 66l6 28" stroke="#248e88" stroke-width="4"/>
+    <use href="#hinge" transform="translate(1026 62) scale(1.12)"/>
+    <!-- Wrist, gripper and block -->
+    <path d="m875 82-18 34 25 12 28-33Z" fill="url(#enamel)"/>
+    <use href="#hinge" transform="translate(893 88) scale(.78)"/>
+    <rect x="856" y="112" width="30" height="19" rx="5" fill="url(#motor)"/>
+    <rect x="845" y="126" width="52" height="13" rx="4" fill="url(#enamel)"/>
+    <path d="M847 139v8l-10 10v21h7v-18l13-13v-8ZM895 139v8l10 10v21h-7v-18l-13-13v-8Z" fill="url(#motor)"/>
+    <path d="m849 191 23-10 29 11-23 12Z" stroke="none" fill="#346879" opacity=".28"/>
+    <g stroke="#89471c">
+      <path d="m850 165 21 9v27l-21-9Z" fill="#ffa73e"/>
+      <path d="m871 174 21-9v27l-21 9Z" fill="#ea742b"/>
+      <path d="m850 165 21-9 21 9-21 9Z" fill="#ffda78"/>
+    </g>
   </g>
-  <path d="M284 260v28m161-28v28m144-28v28m172-28v28m157-28v28" stroke="#486888" stroke-width="2"/>
-  <use href="#exchange" x="560" y="321" stroke="#14836c"/>
 
-  <!-- Providers and connection modes -->
-  <rect x="5" y="355" width="1110" height="172" rx="15" fill="#edfaf5" stroke="#a7dece" stroke-width="2"/>
-  <text class="heading" x="560" y="400">Robot, Environment &amp; Benchmark Providers</text>
-  <path d="M375 428v76m370-76v76" stroke="#b8e3d6" stroke-width="2"/>
-  <g fill="none" stroke="#0c8068" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m96 438-12 11 12 11m19-22 12 11-12 11m-5-27-10 32"/>
-    <g transform="translate(513 448)">
-      <path d="m0-19 17 9v20L0 19l-17-9v-20ZM-17-10 0 0l17-10M0 0v19M-8-15 9-5"/>
-    </g>
-    <g transform="translate(899 449)">
-      <rect x="-7" y="-19" width="14" height="11" rx="2"/>
-      <rect x="-20" y="8" width="13" height="10" rx="2"/>
-      <rect x="7" y="8" width="13" height="10" rx="2"/>
-      <path d="M0-8v8m-14 8V0h28v8"/>
-    </g>
+  <!-- One control step. The arrows are independent of the connection method. -->
+  <g stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M331 86H787l-15-10m15 10-15 10" stroke="#097f76"/>
+    <path d="M776 230H344l15-10m-15 10 15 10" stroke="#5852c7"/>
   </g>
-  <g class="label">
-    <text x="143" y="458">Local Source</text>
-    <text x="545" y="458">Docker</text>
-    <text x="934" y="458">RPC</text>
-  </g>
-  <g class="entry">
-    <text x="190" y="497">open_source()</text>
-    <text x="560" y="497">open_docker()</text>
-    <text x="930" y="497">connect_rpc()</text>
-  </g>
+  <text class="flow" x="560" y="65" style="fill:#076d65">Observations</text>
+  <text x="560" y="154" font-size="39" font-weight="700" letter-spacing="-1">RoboSandbox_API</text>
+  <text x="560" y="190" font-size="23" font-weight="500" style="fill:#465675">Environment protocol</text>
+  <text class="flow" x="560" y="270" style="fill:#4944b2">Actions</text>
+  <text class="role" x="186" y="310">Provider</text>
+  <text class="role" x="938" y="310">Consumer</text>
 </svg>

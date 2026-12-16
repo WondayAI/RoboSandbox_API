@@ -1,12 +1,14 @@
-# Build a provider with BaseEnv
+# Connect your environment with BaseEnv
 
-A **provider** connects a simulator, robot or benchmark to RoboSandbox_API. Your Python class describes the task, applies actions and computes scores. `BaseEnv` tracks the active session and checks when the consumer can call each method.
+As an **Environment Provider**, you write one adapter that translates the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) into calls to your simulator or robot. Policy, evaluation and training code can all use that adapter.
 
-[Run the example](#run-a-one-button-environment) · [Session lifecycle](#session-lifecycle) · [Inputs and outputs](#inputs-and-outputs) · [Optional methods](#optional-methods)
+For example, implement `_on_step` once. A local Python client and a remote RPC client can both call `env.step(actions)` to run it. `BaseEnv` checks the session and batch before passing the actions to your adapter.
+
+[Run the example](#run-a-one-button-environment) · [Session lifecycle](#session-lifecycle) · [Inputs and outputs](#inputs-and-outputs) · [Optional methods](#optional-methods) · [Full BaseEnv API reference](base-env-api.md)
 
 ## Six required methods
 
-Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` and `describe_task` directly. The other four methods are **hooks**. For example, when the consumer calls `env.step(actions)`, `BaseEnv` checks the session and calls your `_on_step` method. If your class defines `__init__`, call `super().__init__()` first.
+Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` and `describe_task` directly. The other four methods are **hooks** that `BaseEnv` calls for you. If your class defines `__init__`, call `super().__init__()` first.
 
 | The consumer calls | You implement | Your job |
 | --- | --- | --- |
@@ -143,7 +145,7 @@ close_session()
 
 ## Inputs and outputs
 
-The six required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The [result types](../src/robosandbox_api/base_env/types.py) describe the available fields. The sections below focus on what a typical consumer uses.
+The six required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The sections below cover the button example. Use the [BaseEnv API reference](base-env-api.md) for every parameter, return field and default, including [action and observation shapes](base-env-api.md#data-formats) and [how slots are ordered](base-env-api.md#slot-order).
 
 ### Describe the environment
 
@@ -152,7 +154,9 @@ The six required methods return dictionaries. Keep the keyword arguments after `
 | `capabilities` | No arguments beyond `self`. | A `Capabilities` dictionary with `task_ids` (list of strings), `max_slots` (integer) and `api_version` (`PROTOCOL_VERSION`). Advertise only features you support. |
 | `describe_task` | A task name, optional `env_cfg_type` (robot configuration) and optional `action_type` (`"joint"` or `"ee"` for end-effector control). | A `TaskSpec` with `task_name`, `instruction`, `action_schema` and a default `max_steps`. Include `cameras` and `observation_schema` when useful. |
 
-`build_action_schema("joint", {"press": 1})` says that `press` takes **one value**. The consumer sends `[{"press": [1]}]`. The outer list contains one action per slot. The inner list contains the values for that action field. For a two-joint arm the field might be `{"joint_position": [0.1, 0.2]}`. Document the units and coordinate frame in the schema so callers can construct valid actions.
+`build_action_schema("joint", {"press": 1})` says that `press` takes **one value**. The consumer sends `[{"press": [1]}]`. The outer list contains one action per slot. The inner list contains the values for that action field.
+
+For a new robot, use the [recommended schemas for future integrations](base-env-api.md#robot-schemas-for-future-integrations) to choose field names, units and coordinate frames. The [single-arm example](base-env-api.md#single-arm-provider-example) shows how to describe eight measured joints and seven policy outputs.
 
 ### Create a session
 

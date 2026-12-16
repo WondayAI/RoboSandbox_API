@@ -1,5 +1,7 @@
 # Use an environment
 
+Start with the [Consumer guide](../../docs/consumer-guide.md) to write a policy and compare its score with a baseline. The examples below cover specific tasks and deployments.
+
 **WonderSim** · With `SANDBOX_URL` and `TOKEN_FILE` set, run `python demos/consumer/wondersim.py --run`. See [the script](wondersim.py) for the control loop and [the walkthrough](../../docs/wondersim.md#run-the-bundled-episode) for setup, Docker and using your own policy.
 
 **Local CPU** · Run `python demos/consumer/first_episode.py` from the repository root to move a slider to its target. The [first run guide](../README.md#start-on-a-cpu-without-a-sandbox) shows how to install the package and compare two policies.

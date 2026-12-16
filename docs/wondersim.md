@@ -4,12 +4,12 @@ Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded
 
 ## Run the bundled episode
 
-Ask the service operator for the WebSocket address and a **control credential file**. Replace the two example paths below. Use an idle sandbox and keep the credential itself out of the command line.
+Ask the service operator for the WebSocket address and a **control credential file**. Set `SANDBOX_URL` and `TOKEN_FILE` for an idle sandbox. The example uses a local address and a placeholder file path. Keep the credential itself out of the command line.
 
 ```bash
 python -m pip install -e '.[rpc]'
 export SANDBOX_URL='ws://127.0.0.1:19100'
-export TOKEN_FILE='/run/secrets/sim_auth_token'
+export TOKEN_FILE='/path/to/control-token'
 python demos/consumer/wondersim.py --run
 ```
 
@@ -17,7 +17,7 @@ Omit `--run` to check service readiness, task availability and the robot configu
 
 | The [recording](../demos/consumer/expert_replay/assets/sample_211_pi_x5_ee_trace.json) specifies | Value |
 | --- | --- |
-| Task package | `manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170` |
+| Task package | The recording's `task_name` must appear in `env.capabilities()["task_ids"]`. |
 | Robot | `pi_x5_mobile` |
 | Control mode | `ee` (end-effector poses and gripper apertures) |
 | Reset seed | `42` |
@@ -126,15 +126,14 @@ The [inference and replay scripts](../demos/consumer/README.md) use `--provider 
 
 ## Run parallel episodes
 
-Use a StatefulSet and a headless Service to give each simulator a stable address. Replace the names, replica count and namespace below with your deployment settings. The pool assigns each rollout one Pod at a time.
+Use a StatefulSet and a headless Service to give each simulator a stable address. Pass your deployment's StatefulSet name, Service name, replica count and namespace to `run_episode`. The pool assigns each rollout one Pod at a time.
 
 ```python
 from robosandbox_api import AsyncPodPool
 
-async def run_episode(task_id, policy, token):
+async def run_episode(task_id, policy, token, *, statefulset, service, replicas, namespace):
     async with AsyncPodPool.from_statefulset(
-        "wondersim-server", "wondersim-headless",
-        replicas=4, namespace="default", auth_token=token,
+        statefulset, service, replicas=replicas, namespace=namespace, auth_token=token,
     ) as pool:
         return await pool.run_rollout(
             episode_idx=0, task_name=task_id, env_cfg_type="dual_yam",

@@ -47,6 +47,7 @@ python demos/consumer/first_episode.py --hold
 
 | I want to… | Start here |
 | --- | --- |
+| Write a policy and compare scores | [Consumer guide](../docs/consumer-guide.md) |
 | Inspect a robot or send several actions | [Basic API calls](consumer/README.md#basic-api-calls) |
 | Use a running service or Docker image | [Connect to an environment](consumer/README.md#connect-to-an-environment) |
 | Let a model choose actions | [Run inference](consumer/README.md#run-inference) |

@@ -1,5 +1,7 @@
 # Using RoboSandbox_API environments
 
+For a first policy, follow the [Consumer guide](consumer-guide.md). For exact argument and return types, see the [BaseEnv API reference](base-env-api.md).
+
 Run `python -m pip install -e .` from the repository root to try the Source examples on this page. For RPC or Docker, install `python -m pip install -e '.[rpc]'`. Docker also requires a working Docker CLI and an image that serves the RoboSandbox_API RPC protocol.
 
 ## Hold the joints of a mock robot
