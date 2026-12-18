@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -876,6 +879,29 @@ def test_robodojo_native_frame_converts_to_data_format_v2() -> None:
 
     without_sensors = robodojo_obs_to_v2(native, task_name="align_blocks")
     assert set(without_sensors["vision"]["cam_head"]) == {"timestamp_ns", "color"}
+
+
+def test_robodojo_serve_script_keeps_native_env_package_importable(tmp_path: Path) -> None:
+    # RoboDojo's ``env`` is a namespace package. Running serve.py puts the adapter
+    # directory first on sys.path, where adapters/robodojo/env.py would shadow it.
+    (tmp_path / "env").mkdir()
+    (tmp_path / "env" / "global_configs.py").write_text("ASSETS_PATH = 'native'\n")
+    serve = Path(__file__).resolve().parents[2] / "adapters" / "robodojo" / "serve.py"
+    code = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(serve.parent)!r})\n"
+        f"runpy.run_path({str(serve)!r}, run_name='serve')\n"
+        "import env.global_configs\n"
+        "print(env.global_configs.ASSETS_PATH)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.stdout.strip() == "native", result.stderr
 
 
 def test_robodojo_link_frames_keep_declared_state_and_drop_extensions() -> None:

@@ -229,7 +229,9 @@ def _native_env_cfg(bundle: dict[str, Any], task_name: str) -> Any:
 
     Per-task scene, camera and robot overrides, randomization switches and the
     camera capture frequency are resolved by RoboDojo itself, so the runtime
-    sees the same configuration as a native evaluation.
+    sees the same configuration as a native evaluation. The bundled camera
+    configs capture color only, so a depth request also attaches the
+    ``distance_to_image_plane`` annotator that ``ObsManager`` reads depth from.
     """
     from omegaconf import OmegaConf
     from utils.pipeline_utils import process_config, process_randomization
@@ -242,6 +244,14 @@ def _native_env_cfg(bundle: dict[str, Any], task_name: str) -> Any:
         env_cfg.eval_cfg.observation.get("collect_freq", 0),
         force_add=True,
     )
+    if env_cfg.eval_cfg.observation.vision.get("depth", False):
+        for camera in env_cfg.camera.get("annotator") or {}:
+            OmegaConf.update(
+                env_cfg,
+                f"camera.annotator.{camera}.distance_to_image_plane_capture",
+                {"type": "distance_to_image_plane", "device": "cpu"},
+                force_add=True,
+            )
     return env_cfg
 
 
