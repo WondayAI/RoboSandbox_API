@@ -60,7 +60,8 @@ _DOC_NOTES = """- One slot per process. Every reset restarts it.
   and pose targets are reached by motion planning. When planning fails, that arm
   stays in place and its gripper still moves.
 - `state/{arm}/joint_state` and `state/{ee}/joint_state` report the commanded
-  joint targets, and `state/{arm}/ee_pose` the measured end-effector pose.
+  joint targets. `state/{arm}/ee_pose` is the current end-effector pose,
+  declared `estimated` like forward kinematics on a real robot.
 - Poses and camera extrinsics use the `env` frame, which is the simulator's world
   frame. Extrinsics follow the OpenCV camera axes of `intrinsics`."""
 
