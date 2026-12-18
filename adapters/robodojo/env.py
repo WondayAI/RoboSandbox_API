@@ -704,7 +704,7 @@ class RoboDojoEnv(BaseEnv):
             if name == "common":
                 continue
             camera = (static.get(name) or {}).get("camera") or mounted.get(name) or {}
-            entry: dict[str, Any] = {"sensor_type": "camera", "extrinsics_frame": "env"}
+            entry: dict[str, Any] = {"sensor_type": "camera"}
             shape = self._camera_shapes.get(str(camera.get("type", "")).upper())
             if shape:
                 entry["shape"] = list(shape)

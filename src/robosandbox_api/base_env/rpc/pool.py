@@ -22,16 +22,14 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import numpy as np
-
 from robosandbox_api.base_env.errors import (
     ErrorClassification,
     ErrorCode,
     SandboxError,
     classify_exception,
 )
-from robosandbox_api.base_env.data_format import POSE_FIELDS, field_size, iter_fields
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
+from robosandbox_api.data_format import hold_action
 
 
 def statefulset_pod_urls(
@@ -454,26 +452,12 @@ async def _maybe_await(val: Any) -> Any:
 
 
 def _default_action(spec: dict[str, Any] | None, obs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Hold each absolute field at its reading, otherwise send zeros (identity for poses)."""
+    """Hold each absolute field at its reading, with zero targets where a reading is missing."""
     if not spec:
         raise SandboxError(
             ErrorCode.INVALID_ACTION, "the session declares no action_spec; pass policy_fn"
         )
-    state = (obs or {}).get("state") or {}
-    action: dict[str, Any] = {}
-    for part, name, field_spec in iter_fields(spec):
-        size = field_size(field_spec)
-        shape = [int(d) for d in field_spec.get("shape") or [size]]
-        absolute = field_spec.get("mode", "absolute") == "absolute"
-        reading = (state.get(part) or {}).get(name)
-        if absolute and reading is not None and np.size(reading) == size:
-            value = np.asarray(reading, dtype=np.float64).reshape(shape).copy()
-        else:
-            value = np.zeros(shape)
-            if absolute and name in POSE_FIELDS and size == 7:
-                value.reshape(-1)[3] = 1.0
-        action.setdefault(part, {})[name] = value
-    return action
+    return hold_action(obs or {}, spec, fill_missing=True)
 
 
 __all__ = [

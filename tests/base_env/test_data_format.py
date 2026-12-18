@@ -25,7 +25,7 @@ from robosandbox_api import (
     unflatten_action,
 )
 from robosandbox_api.access import exam_view
-from robosandbox_api.base_env.data_format import is_action_field, is_state_field
+from robosandbox_api.data_format import is_action_field, is_state_field
 from tests.fake_env import FakeRobotEnv
 
 JOINTS = [f"joint{i}" for i in range(1, 7)]
@@ -100,6 +100,9 @@ def test_flat_vectors_and_hold_actions_follow_spec_order():
     # A velocity command of zero stops the base instead of repeating its reading.
     np.testing.assert_allclose(hold["base"]["twist"], [0.0, 0.0, 0.0])
     check_action(hold, SPEC)
+    # A pose increment that changes nothing still carries a valid unit quaternion.
+    increment = hold_action(obs, {"base": {"pose": pose_spec("odom", mode="delta")}})
+    np.testing.assert_allclose(increment["base"]["pose"], [0, 0, 0, 1, 0, 0, 0])
     with pytest.raises(ValueError, match="state/left_ee/joint_state"):
         hold_action({"state": {"left_arm": obs["state"]["left_arm"]}}, SPEC)
     assert get_field(obs, "state/left_ee/joint_state") == [0.5]
@@ -111,7 +114,8 @@ def test_vocabulary_and_field_builders():
         "arm", "arm", "ee", "leg", None, "base", None,
     ]
     assert is_state_field("left_ee", "fingertip_pose") and not is_action_field("left_ee", "fingertip_pose")
-    assert is_action_field("locomotion", "velocity") and not is_state_field("object", "pose")
+    assert is_state_field("left_foot", "contact") and not is_action_field("left_foot", "contact")
+    assert not is_action_field("locomotion", "velocity") and not is_state_field("object", "pose")
 
     pose = pose_spec("odom", source="estimated")
     assert pose == {
@@ -190,7 +194,7 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
             assert "`get_obs(env_ids=None)`" in link_doc and "`step(actions)`" in link_doc
             assert "| `observe(env_ids=None)` | if supported |" in link_doc
         with exam_view(env=env, sensors=SensorConfig(calibration=True)) as view:
-            assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (camera pose in `env`)" in view.get_doc()
+            assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_env_cam`" in view.get_doc()
             robot = view.get_robot_description(slot=1)
             assert [row["path"] for row in robot["control_mapping"]] == [
                 "left_arm/ee_pose", "right_arm/ee_pose", "left_arm/joint_state",

@@ -11,8 +11,8 @@ import numpy as np
 
 from robosandbox_api.base_env.protocol import PROTOCOL_VERSION, ErrorCode, SandboxError
 from robosandbox_api.base_env.source import BaseEnv
-from robosandbox_api.base_env.data_format import joint_spec, pose_spec
-from robosandbox_api.base_env.types import DATA_FORMAT_VERSION, ActionType, encode_rgb_jpeg
+from robosandbox_api.base_env.types import ActionType, encode_rgb_jpeg
+from robosandbox_api.data_format import DATA_FORMAT_VERSION, joint_spec, pose_spec
 
 
 def _make_rgb_image(seed: int, step: int) -> np.ndarray:

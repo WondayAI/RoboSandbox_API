@@ -7,8 +7,10 @@ from typing import Any, Protocol, runtime_checkable
 
 from robosandbox_api.base_env.errors import (
     ERROR_CLASSIFICATION,
+    VALID_FAULT_OWNERS,
     ErrorClassification,
     ErrorCode,
+    FaultOwner,
     SandboxError,
     SandboxStartupError,
     ServerRestartedError,
@@ -17,26 +19,24 @@ from robosandbox_api.base_env.errors import (
 )
 from robosandbox_api.base_env.observations import SensorConfig
 from robosandbox_api.base_env.types import (
-    VALID_FAULT_OWNERS,
     AbortResult,
     ActionType,
     CancelChunkResult,
     Capabilities,
     CloseSessionResult,
     CreateSessionResult,
-    FaultOwner,
     FinishResult,
     HealthStatus,
     ImageEncoding,
     ObserveResult,
     ResetResult,
     RewardMode,
-    RobotDescription,
     ScoreResult,
     StepChunkResult,
     StepResult,
     TaskSpec,
 )
+from robosandbox_api.data_format import RobotDescription
 
 # 3.0 carries Robot Data Format v2.0 payloads and adds get_doc / get_robot_description.
 PROTOCOL_VERSION = "3.0"

@@ -21,11 +21,10 @@ from robosandbox_api.base_env.protocol import (
     ErrorCode,
     SandboxError,
 )
-from robosandbox_api.base_env.describe import distinct_specs, render_doc, robot_description
+from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionSpec,
     ActionType,
     CancelChunkResult,
     Capabilities,
@@ -37,13 +36,13 @@ from robosandbox_api.base_env.types import (
     ObserveResult,
     ResetResult,
     RewardMode,
-    RobotDescription,
     ScoreResult,
     StepChunkResult,
     StepResult,
     TaskSpec,
     clone_data,
 )
+from robosandbox_api.data_format import ActionSpec, RobotDescription, robot_description
 
 
 def serialize_tasks(

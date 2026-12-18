@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
-from robosandbox_api.base_env.types import VALID_FAULT_OWNERS, FaultOwner
+FaultOwner = Literal["infra", "sim", "policy"]
+VALID_FAULT_OWNERS: tuple[str, ...] = ("infra", "sim", "policy")
 
 
 class ErrorCode(str, Enum):

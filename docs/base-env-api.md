@@ -178,8 +178,8 @@ Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_
 | `timestamp_ns` | `int` | Capture time in nanoseconds. |
 | `color` | RGB `uint8 (H, W, 3)` after decoding | A JPEG source or undecoded RPC response carries `bytes`. |
 | `depth`, `approximate_depth` | `float32 (H, W)` in m, `uint16 (H, W)` in mm | Collected with `SensorConfig(depth=True)`. |
-| `intrinsics`, `extrinsics` | `(3, 3)`, `(4, 4)` | Collected with `SensorConfig(calibration=True)`. `extrinsics` is the camera pose in `camera_spec[cam].extrinsics_frame` (default `env`) with the OpenCV axes of `intrinsics`: x right, y down, z forward. |
-| `displacement_px`, `indentation` | Provider-defined | Visuotactile sensor readings. |
+| `intrinsics`, `extrinsics` | `float64 (3, 3)`, `float64 (4, 4)` | Collected with `SensorConfig(calibration=True)`. `extrinsics` is the camera pose `T_env_cam` with the OpenCV axes of `intrinsics`: x right, y down, z forward. |
+| `displacement_px`, `indentation` | `float32 (H, W, 2)` in px, `float32 (H, W)` in m | Visuotactile pixel displacement and surface indentation. |
 
 For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default. For local JPEG output or `decode_images=False`, `decode_obs_images(observations)` converts color bytes to RGB arrays **in place** on the supplied observation or list. Use `clone_data` first if you need the encoded copy.
 
@@ -193,7 +193,7 @@ For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default.
 | `robot_spec` | `RobotSpec` | `name`, `embodiment`, `is_mobile`, `base_link` and `parts`. Each part has a `kind` and its `joint_names` in vector order. |
 | `state_spec` | `dict[str, dict[str, FieldSpec]]` | Required. One entry per `state/{part}/{field}` the slot reports. |
 | `action_spec` | `dict[str, dict[str, ActionFieldSpec]]` | The fields of one action in the session's `action_type`, in declaration order. |
-| `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, `extrinsics_frame`, `distortion_model`, `distortion_coefficients` and `reference_color`. |
+| `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, `distortion_model`, `distortion_coefficients` and, for visuotactile sensors, the no-contact `reference_color`. |
 
 | `FieldSpec` attribute | Type | Meaning |
 | --- | --- | --- |
@@ -215,7 +215,7 @@ An absolute action field and the state field at the same path share shape, unit 
 
 | Helper | Use |
 | --- | --- |
-| `hold_action(obs, action_spec)` | Keep the robot where it is. Absolute fields copy the reading at the same path. Delta and velocity fields are zero. Raises `ValueError` when a reading is missing. |
+| `hold_action(obs, action_spec)` | Keep the robot where it is. Absolute fields copy the reading at the same path. Delta and velocity fields are zero, and a pose increment keeps the identity rotation. Raises `ValueError` when a reading is missing. |
 | `flatten_action(action, spec)`, `unflatten_action(vector, spec)`, `action_dim(spec)` | Convert between an action and a `float64` vector in spec order. |
 | `iter_fields(spec)`, `get_field(data, path)` | Walk `(part, field, field_spec)` in order, or read `"state/left_arm/joint_state"`. |
 
@@ -229,7 +229,7 @@ The tables on this page describe the full environment controlled by the examiner
 
 - **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
 - **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.
-- **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `base`, `heading`, `ee`, `tcp`, `camera` or `odom` pass, because a pose fixed to the scene reveals where the robot is. Camera `extrinsics` follow the same rule through `extrinsics_frame`. Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
+- **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass, because a pose fixed to the scene reveals where the robot is. For the same reason, links of a mobile robot never receive camera `extrinsics` (`T_env_cam`). Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
 
 The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules to the initial snapshot, later frames, intermediate frames, `infos[i]["final_observation"]` and each slot's `TaskSpec`. `privileged_info`, `extensions`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
 
@@ -646,53 +646,135 @@ The RPC `protocol_version` (`"3.0"`) and the data's `data_format_version` (`"v2.
 
 ### Data tree
 
-A recording stores one episode. Each per-frame array gains a leading time axis `T`: `state/left_arm/joint_state` has shape `(6,)` online and `(T, 6)` in a recording.
+The tree shows one recorded episode. Online data omits the time axis, so `state/left_arm/joint_state` is `(J,)` in an observation and `(T, J)` in a recording. Each part defines its own dimensions, and parts the robot lacks are omitted.
+
+- Marks: **[req]** required, **[cfg]** used when the robot configuration or control mode has it, **[opt]** optional, **[low]** low priority.
+- Axes: `T` state frames, `A` action frames, `V` image frames, `J` joint-state dimension, `U` control dimension, `F` fingertips, `M` physical joints, `R` contact regions, `N` objects, `D` distortion coefficients.
 
 ```text
-data_format_version          "v2.0"
-instruction                  task instruction
-metadata/                    once per episode, TaskSpec.metadata online
-    frequency_hz, physics_dt_s, decimation
-    robot_spec               required: structure, parts, joint names and order, reference links
-    state_spec               required: dimensions, units, frames and sources of state/
-    action_spec              dimensions, modes, frames and units of action/
-    camera_spec/{cam}/       sensor_type, shape, mount_link, extrinsics_frame,
-                             distortion_model, distortion_coefficients, reference_color
-time/                        timestamp_ns (required), action_timestamp_ns, sim_step, sim_time_s
-vision/{cam}/                timestamp_ns, color, depth, approximate_depth,
-                             intrinsics, extrinsics, displacement_px, indentation
-state/{part}/{field}         readings
-action/{part}/{field}        policy targets
-privileged_info/             vision/{cam}/gt_depth, object_ids, object_poses [N, 7]
-extensions/                  Provider-specific data
+/
+├── data_format_version         str                [req] "v2.0"
+├── instruction                 str                [opt] task instruction
+│
+├── metadata/                                      [req] static configuration of the episode
+│   ├── frequency_hz            float64            [opt] sampling rate, Hz
+│   ├── physics_dt_s            float64            [cfg] simulation physics step, s
+│   ├── decimation              int32              [cfg] physics steps per control step
+│   ├── robot_spec              JSON               [req] structure, parts, joint names and order, reference origin
+│   ├── state_spec              JSON               [req] dimensions, units, frames and sources of state/
+│   ├── action_spec             JSON               [cfg] dimensions, modes and frames of action/
+│   └── camera_spec/{cam_name}/
+│       ├── sensor_type         str                [cfg] camera / visuotactile
+│       ├── shape               int32[3]           [req] [H, W, C]
+│       ├── mount_link          str                [opt] link the sensor is mounted on
+│       ├── reference_color     uint8[H,W,3]       [low] visuotactile reference image without contact
+│       ├── distortion_model    str                [opt] distortion model
+│       └── distortion_coefficients float64[D]     [opt] distortion coefficients
+│
+├── time/
+│   ├── timestamp_ns            int64[T]           [req] state timestamp
+│   ├── action_timestamp_ns     int64[A]           [cfg] action timestamp
+│   ├── sim_step                int64[T]           [cfg] simulation step index
+│   └── sim_time_s              float64[T]         [low] simulation time, s
+│
+├── vision/{cam_name}/                             [opt] camera and visuotactile data
+│   ├── timestamp_ns            int64[V]           [opt] capture timestamp of this sensor
+│   ├── color                   uint8[V,H,W,3]     [cfg] RGB image, JPEG or MP4 in a recording
+│   ├── depth                   float32[V,H,W]     [opt] depth, m, simulated or estimated
+│   ├── approximate_depth       uint16[V,H,W]      [low] quantized depth, mm
+│   ├── intrinsics              float64[V,3,3]     [opt] camera intrinsics
+│   ├── extrinsics              float64[V,4,4]     [opt] camera extrinsics, T_env_cam
+│   ├── displacement_px         float32[V,H,W,2]   [low] visuotactile pixel displacement
+│   └── indentation             float32[V,H,W]     [low] visuotactile surface indentation, m
+│
+├── state/                                         [req] robot readings
+│   ├── {left_,right_,""}arm/
+│   │   ├── joint_state         float64[T,J]       [cfg] joint positions, rad / m
+│   │   ├── joint_vel           float64[T,J]       [low] joint velocities
+│   │   ├── joint_effort        float64[T,J]       [low] joint torques or forces
+│   │   ├── ee_pose             float64[T,7]       [opt] end flange pose
+│   │   ├── tcp_pose            float64[T,7]       [opt] tool center point pose
+│   │   └── ee_wrench           float64[T,6]       [low] end-effector force and torque
+│   ├── {left_,right_,""}ee/
+│   │   ├── joint_state         float64[T,J]       [cfg] gripper: [0, 1]; dexterous hand: rad
+│   │   ├── joint_vel           float64[T,J]       [low] joint velocities
+│   │   ├── joint_pos           float64[T,M,3]     [low] position of each physical joint origin
+│   │   ├── fingertip_pose      float64[T,F,7]     [opt] fingertip poses
+│   │   ├── contact             bool[T,R]          [opt] contact state per region
+│   │   └── normal_force        float64[T,R]       [low] normal contact force, N
+│   ├── base/
+│   │   ├── pose                float64[T,7]       [opt] chassis or pelvis pose in odom
+│   │   └── twist               float64[T,6]       [low] body linear and angular velocity
+│   ├── torso/
+│   │   ├── joint_state         float64[T,J]       [opt] torso joint positions
+│   │   ├── pose                float64[T,7]       [opt] torso pose
+│   │   ├── lift                float64[T,1]       [opt] lift travel, m
+│   │   └── pitch               float64[T,1]       [opt] forward pitch, rad
+│   ├── head/
+│   │   ├── joint_state         float64[T,J]       [opt] head joint positions
+│   │   └── pose                float64[T,7]       [opt] head pose
+│   ├── {left_,right_}leg/
+│   │   └── joint_state         float64[T,J]       [opt] leg joint positions
+│   └── {left_,right_}foot/
+│       ├── ee_pose             float64[T,7]       [opt] foot pose
+│       └── contact             bool[T,1]          [opt] foot ground contact
+│
+├── action/                                        [cfg] policy or teleoperation targets
+│   ├── {left_,right_,""}arm/
+│   │   ├── joint_state         float64[A,U]       [cfg] joint position targets
+│   │   ├── ee_pose             float64[A,7]       [cfg] end flange pose target
+│   │   └── tcp_pose            float64[A,7]       [cfg] tool center point pose target
+│   ├── {left_,right_,""}ee/
+│   │   └── joint_state         float64[A,U]       [cfg] gripper: [0, 1]; dexterous hand: rad
+│   ├── base/
+│   │   ├── pose                float64[A,7]       [cfg] pose target or increment
+│   │   └── twist               float64[A,K]       [cfg] velocity target, K = 2, 3 or 6
+│   ├── torso/
+│   │   ├── joint_state         float64[A,U]       [cfg] joint position targets
+│   │   ├── pose                float64[A,7]       [cfg] torso pose target
+│   │   ├── lift                float64[A,1]       [cfg] lift travel target, m
+│   │   └── pitch               float64[A,1]       [cfg] forward pitch target, rad
+│   ├── head/
+│   │   ├── joint_state         float64[A,U]       [cfg] joint position targets
+│   │   └── pose                float64[A,7]       [cfg] head pose target
+│   ├── {left_,right_}leg/
+│   │   └── joint_state         float64[A,U]       [cfg] leg joint position targets
+│   └── {left_,right_}foot/
+│       └── ee_pose             float64[A,7]       [cfg] foot pose target
+│
+├── privileged_info/                               [opt] simulation truth
+│   ├── vision/{cam_name}/gt_depth float32[V,H,W]  [opt] ground-truth depth
+│   ├── object_ids              str[N]             [cfg] object names in order
+│   └── object_poses            float64[T,N,7]     [opt] ground-truth object poses in env
+│
+└── extensions/                                    [low] system identification, low-level control, non-imaging touch
 ```
 
-Camera names are `cam_head`, `cam_chest`, `cam_top`, `cam_third_view` and `cam_wrist`, `cam_left_wrist` or `cam_right_wrist`. Visuotactile sensors are `cam_{side}tactile_pad_0`, `cam_{side}tactile_pad_1` and `cam_{side}tactile_{thumb,index,middle,ring,little,palm}`, where `{side}` is empty, `left_` or `right_`. A recording can store `color` as JPEG or MP4.
+Cameras are named `cam_head`, `cam_chest`, `cam_top`, `cam_third_view` and `cam_{side}wrist`. Visuotactile sensors are `cam_{side}tactile_pad_0`, `cam_{side}tactile_pad_1` and `cam_{side}tactile_{thumb,index,middle,ring,little,palm}`, where `{side}` is empty, `left_` or `right_`.
 
 ### Parts and fields
 
-`arm` and `ee` take an optional `left_` or `right_` prefix. `leg` and `foot` require one. `base`, `torso`, `head` and `locomotion` have none. `state_spec` and `action_spec` accept only these names. A [candidate](#candidate-access) never receives any other state.
+`arm` and `ee` take an optional `left_` or `right_` prefix. `leg` and `foot` require one. `base`, `torso` and `head` have none. `state_spec` and `action_spec` accept only the parts and fields in the [tree](#data-tree), and a [candidate](#candidate-access) never receives any other state.
 
-| Part | State fields | Action fields |
-| --- | --- | --- |
-| `arm` | `joint_state`, `joint_vel`, `joint_effort`, `ee_pose`, `tcp_pose`, `ee_wrench` | `joint_state`, `ee_pose`, `tcp_pose` |
-| `ee` | `joint_state`, `joint_vel`, `joint_pos` `[M, 3]`, `fingertip_pose` `[F, 7]`, `contact` `bool [R]`, `normal_force` | `joint_state` |
-| `base` | `pose` relative to `odom`, `twist` in base axes | `pose`, `twist` with K = 2, 3 or 6 components named in `names` |
-| `torso` | `joint_state`, `pose`, `lift`, `pitch` | `joint_state`, `pose`, `lift`, `pitch` |
-| `head` | `joint_state`, `pose` | `joint_state`, `pose` |
-| `left_leg`, `right_leg` | `joint_state` | `joint_state` |
-| `left_foot`, `right_foot` | `ee_pose`, `contact` | `ee_pose` |
-| `locomotion` | `pelvis_height`, `gait_mode` | `velocity` `[vx, vy, yaw_rate]` in `heading`, `pelvis_height`, `body_rpy`, `gait_mode` (`stand`, `walk` or `run`) |
-
-`joint_state` is a position vector in the order of `names`, in rad for revolute and m for prismatic joints. A gripper's `ee/joint_state` is one normalized opening and a dexterous hand's is one angle per finger joint. Each action field declares `mode`: an `absolute` target, a `delta` from the current value or a `velocity`.
+`joint_state` is a position vector in the order of `names`, in rad for revolute and m for prismatic joints. A gripper's `ee/joint_state` is one normalized opening and a dexterous hand's is one angle per finger joint. `ee/joint_pos` lists the origins of the hand's `M` physical joints, which can differ from its `J` controlled joints. `base/pose` is the chassis or pelvis pose relative to the first frame. Each action field declares `mode`: an `absolute` target, a `delta` from the current value or a `velocity`.
 
 ### Conventions
 
-- `pose` = `[x, y, z, qw, qx, qy, qz]` with translation in m. `twist` = `[vx, vy, vz, wx, wy, wz]`. `wrench` = `[fx, fy, fz, tx, ty, tz]`. Units are SI unless a field states otherwise.
-- Frames are `env` (the task environment's fixed origin), `odom` (fixed at the first base pose, horizontal), `base` (moves with the robot), `heading` (follows only the base yaw), `ee`, `tcp` and `camera`.
-- Part poses default to `base`. `base/pose` defaults to `odom`, `base/twist` to the base axes and `locomotion` commands to `heading`. Each field states its `frame` in `state_spec` or `action_spec`.
-- Gripper `joint_state`: 0 is closed and 1 fully open. Dexterous hand `joint_state`: rad.
-- Camera `extrinsics` is the 4x4 camera pose in `extrinsics_frame` with OpenCV axes. `intrinsics` is the 3x3 pinhole matrix.
+- `pose` = `[x, y, z, qw, qx, qy, qz]`, `twist` = `[vx, vy, vz, wx, wy, wz]` and `wrench` = `[fx, fy, fz, tx, ty, tz]`. Units are SI unless a field states otherwise.
+- Part poses default to `base`. `base/pose` defaults to `odom` and `base/twist` to the base axes. `state_spec` and `action_spec` state the frame of each field.
+- Each part configures its actions independently as `absolute`, `delta` or `velocity` through `mode` in `action_spec`.
+- Grippers use `joint_state` with 0 closed and 1 fully open. Dexterous hands use `joint_state` in rad.
+- Camera `extrinsics` is `T_env_cam`, the camera pose in `env`, with the OpenCV axes of `intrinsics`: x right, y down, z forward. `intrinsics` is the 3x3 pinhole matrix.
+
+| Frame | Origin and axes |
+| --- | --- |
+| `env` | Fixed origin of the current task environment |
+| `odom` | Fixed horizontal frame set by the base position in the first frame |
+| `base` | Current base origin, moving with the robot |
+| `heading` | Current base origin, rotating only with the base yaw |
+| `ee` | End flange origin of an arm |
+| `tcp` | Tool center point, where the tool acts |
+| `camera` | Optical center of a camera |
 
 **Timing.** `metadata` records `frequency_hz`, `physics_dt_s` and `decimation`, with `frequency_hz = 1 / (physics_dt_s * decimation)`. Each frame records `time/timestamp_ns`, and simulators add `sim_step` (physics steps since reset) and `sim_time_s`. A recording at every physics step sets `decimation = 1`. Controller-side logs such as actuator commands for system identification belong under `extensions/` with Provider-defined names.
 
@@ -705,8 +787,7 @@ The outer list in [`step([action])`](#step) selects slots. Each action holds the
 | Fixed arm with a gripper | `arm/joint_state`, `arm/ee_pose`, `ee/joint_state` | `arm/joint_state` or `arm/ee_pose`, plus `ee/joint_state` |
 | Two arms with grippers or hands | `left_arm/*`, `right_arm/*`, `left_ee/joint_state`, `right_ee/joint_state` | Joint or pose targets per arm, plus an opening per gripper or one angle per hand joint |
 | Wheeled or rail-mounted robot | `base/pose` in `odom`, `base/twist`, plus arm, `torso` and `head` readings | `base/twist`, plus arm, `torso` or `head` targets |
-| Humanoid with a walking controller | Joint readings, `left_foot/ee_pose`, `left_foot/contact`, `locomotion/pelvis_height` | Upper-body targets, plus `locomotion/velocity`, `pelvis_height`, `body_rpy` and `gait_mode` |
-| Humanoid with direct joint control | The same readings across the whole body | Full-body `joint_state` targets, including `left_leg` and `right_leg` |
+| Humanoid | `joint_state` of each part, the pelvis as `base/pose`, `left_foot/ee_pose` and `left_foot/contact` | Full-body `joint_state` targets, including `left_leg` and `right_leg` |
 
 **Evaluation access.** Apply the [candidate access rules](#candidate-access) before exposing a field through `exam_view` or `link_session`. Recording a field gives no permission to share it.
 
@@ -746,8 +827,7 @@ metadata = {
     "camera_spec": {
         "cam_head": {"sensor_type": "camera", "shape": [480, 640, 3]},
         "cam_wrist": {
-            "sensor_type": "camera", "shape": [480, 640, 3],
-            "mount_link": "wrist_camera_link", "extrinsics_frame": "base",
+            "sensor_type": "camera", "shape": [480, 640, 3], "mount_link": "wrist_camera_link",
         },
     },
 }

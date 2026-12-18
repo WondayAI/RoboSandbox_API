@@ -38,6 +38,7 @@ from websockets.http11 import Request, Response
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     ErrorCode,
+    FaultOwner,
     SandboxEnv,
     SandboxError,
     classify_error_code,
@@ -49,9 +50,10 @@ from robosandbox_api.base_env.rpc.wire import (
     encode_frame,
     normalize_keepalive,
 )
-from robosandbox_api.base_env.describe import distinct_specs, render_doc, robot_description
+from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.source import _call_describe_task_compat
-from robosandbox_api.base_env.types import ActionType, FaultOwner
+from robosandbox_api.base_env.types import ActionType
+from robosandbox_api.data_format import robot_description
 from ..session import SessionState, expected_episode
 from .auth import authenticates, resolve_server_auth_token
 

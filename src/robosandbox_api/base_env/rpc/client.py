@@ -18,6 +18,7 @@ from websockets.frames import CloseCode
 from ..session import SessionState, expected_episode
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
+    VALID_FAULT_OWNERS,
     ErrorCode,
     SandboxError,
     ServerRestartedError,
@@ -34,9 +35,7 @@ from robosandbox_api.base_env.rpc.wire import (
 from robosandbox_api.base_env.source import serialize_max_steps, serialize_tasks
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
-    VALID_FAULT_OWNERS,
     AbortResult,
-    ActionSpec,
     ActionType,
     CancelChunkResult,
     Capabilities,
@@ -48,7 +47,6 @@ from robosandbox_api.base_env.types import (
     ObserveResult,
     ResetResult,
     RewardMode,
-    RobotDescription,
     ScoreResult,
     StepChunkResult,
     StepResult,
@@ -56,6 +54,7 @@ from robosandbox_api.base_env.types import (
     clone_data,
     decode_obs_images,
 )
+from robosandbox_api.data_format import ActionSpec, RobotDescription
 
 T = TypeVar("T")
 

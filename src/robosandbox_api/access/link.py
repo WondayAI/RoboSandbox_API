@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import threading
 
-from ..base_env.describe import LINK_OPERATIONS, distinct_specs, render_doc, robot_description
+from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
 from ..base_env.types import clone_data
+from ..data_format import robot_description
 from .grants import SessionAuth
 from .local import Local
 

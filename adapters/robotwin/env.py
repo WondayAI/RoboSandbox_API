@@ -354,8 +354,7 @@ class RoboTwinEnv(BaseEnv):
         if args["camera"].get("collect_wrist_camera", True):
             names += ["cam_left_wrist", "cam_right_wrist"]
         spec: dict[str, Any] = {
-            name: {"sensor_type": "camera", "shape": list(shapes[name]), "extrinsics_frame": "env"}
-            for name in names
+            name: {"sensor_type": "camera", "shape": list(shapes[name])} for name in names
         }
         if (args.get("data_type") or {}).get("third_view"):
             spec["cam_third_view"] = {"sensor_type": "camera"}

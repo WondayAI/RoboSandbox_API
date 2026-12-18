@@ -39,8 +39,8 @@ from robosandbox_api.access import (
     revoke_token,
     revoke_token_async,
 )
-from robosandbox_api.base_env.data_format import TIME_FIELDS
 from robosandbox_api.base_env.rpc import RpcFrame, decode_frame, encode_frame
+from robosandbox_api.data_format import TIME_FIELDS
 from tests.fake_env import FakeRobotEnv
 
 JOINTS = [f"joint{i}" for i in range(1, 7)]
@@ -73,7 +73,6 @@ class RichEnv(FakeRobotEnv):
         }
         metadata["camera_spec"]["cam_head"].update(
             mount_link="head_camera_link",
-            extrinsics_frame="env",
             distortion_model="plumb_bob",
             distortion_coefficients=[0.1, 0.0, 0.0, 0.0, 0.0],
             actor_segmentation=[1],
@@ -132,7 +131,7 @@ def assert_public_spec(spec, *, calibration=False):
     assert set(camera) == {"cam_head"}
     expected = {"sensor_type", "shape", "mount_link"}
     if calibration:
-        expected |= {"distortion_model", "distortion_coefficients", "extrinsics_frame"}
+        expected |= {"distortion_model", "distortion_coefficients"}
     assert set(camera["cam_head"]) == expected
 
 
@@ -226,6 +225,7 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
         "right_ee": {"joint_state"},
         "base": {"pose", "twist"},
     }
+    wrist_camera = {"sensor_type": "camera", "shape": [16, 16, 3], "mount_link": "left_camera_link"}
 
     class MobileEnv(RichEnv):
         def describe_task(self, *args, **kwargs):
@@ -238,9 +238,7 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
                 "twist": {**field_spec(3, frame="base", mode="velocity"), "goal": [1]}
             }
             metadata["state_spec"] = state_spec
-            metadata["camera_spec"]["cam_left_wrist"] = {
-                "sensor_type": "camera", "shape": [16, 16, 3], "extrinsics_frame": "base",
-            }
+            metadata["camera_spec"]["cam_left_wrist"] = wrist_camera
             return spec
 
         def _build_obs(self, idx):
@@ -256,9 +254,10 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
     def check(obs):
         assert paths(obs["state"]) == visible
         np.testing.assert_array_equal(obs["state"]["base"]["pose"], np.arange(7))
-        assert "extrinsics" not in obs["vision"]["cam_head"]
-        assert {"depth", "intrinsics"} <= obs["vision"]["cam_head"].keys()
-        assert {"intrinsics", "extrinsics"} <= obs["vision"]["cam_left_wrist"].keys()
+        # Extrinsics is T_env_cam, so even a wrist camera would reveal the base pose.
+        for camera in ("cam_head", "cam_left_wrist"):
+            assert {"depth", "intrinsics"} <= obs["vision"][camera].keys()
+            assert "extrinsics" not in obs["vision"][camera]
 
     sensors = SensorConfig(depth=True, calibration=True)
     async with serving(MobileEnv()) as (_, env):
@@ -273,8 +272,7 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
                 assert metadata["frequency_hz"] == 25.0
                 assert metadata["robot_spec"]["parts"]["base"] == {"kind": "base"}
                 assert metadata["action_spec"]["base"]["twist"] == field_spec(3, frame="base", mode="velocity")
-                assert "extrinsics_frame" not in metadata["camera_spec"]["cam_head"]
-                assert metadata["camera_spec"]["cam_left_wrist"]["extrinsics_frame"] == "base"
+                assert metadata["camera_spec"]["cam_left_wrist"] == wrist_camera
                 check(view.get_obs()[0])
                 check((await view.observe())["observations"][0])
                 check((await view.step([{}]))["observations"][0])
@@ -375,6 +373,38 @@ def test_sparse_final_frame_cannot_restore_mobile_world_transforms():
             assert paths(final["state"]) == {"left_arm": {"joint_state"}}
             assert "extrinsics" not in final["vision"]["cam_head"]
             assert "intrinsics" in final["vision"]["cam_head"]
+
+
+def test_visuotactile_frames_and_reference_image_reach_links():
+    class TactileEnv(FakeRobotEnv):
+        def describe_task(self, *args, **kwargs):
+            spec = super().describe_task(*args, **kwargs)
+            spec["metadata"]["camera_spec"]["cam_left_tactile_pad_0"] = {
+                "sensor_type": "visuotactile",
+                "shape": [16, 16, 3],
+                "mount_link": "left_pad",
+                "reference_color": np.zeros((16, 16, 3), dtype=np.uint8),
+            }
+            return spec
+
+        def _build_obs(self, idx):
+            obs = super()._build_obs(idx)
+            obs["vision"]["cam_left_tactile_pad_0"] = {
+                "color": np.zeros((16, 16, 3), dtype=np.uint8),
+                "displacement_px": np.zeros((16, 16, 2), dtype=np.float32),
+                "indentation": np.zeros((16, 16), dtype=np.float32),
+                "depth": np.zeros((16, 16), dtype=np.float32),
+            }
+            return obs
+
+    with TactileEnv() as env:
+        env.create_session(tasks="align_blocks", sensors=SensorConfig(depth=True))
+        env.reset()
+        with exam_view(env=env) as view:
+            pad = view.get_obs()[0]["vision"]["cam_left_tactile_pad_0"]
+            assert set(pad) == {"color", "displacement_px", "indentation"}
+            camera = view.task_specs[0]["metadata"]["camera_spec"]["cam_left_tactile_pad_0"]
+            assert set(camera) == {"sensor_type", "shape", "mount_link", "reference_color"}
 
 
 def test_local_link_does_not_retain_environment():

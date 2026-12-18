@@ -970,7 +970,6 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
         assert spec["metadata"]["robot_spec"]["parts"]["left_ee"]["joint_names"] == ["joint7", "joint8"]
         assert spec["metadata"]["camera_spec"]["cam_right_wrist"] == {
             "sensor_type": "camera",
-            "extrinsics_frame": "env",
             "shape": [480, 640, 3],
             "mount_link": "camera_link",
         }
