@@ -96,25 +96,23 @@ class RobotHarnessTools(ABC):
             ToolSpec(
                 name="act",
                 description=(
-                    "Execute a robot control action in the environment. Provide either `delta` "
-                    "(relative change added to current state, recommended for small adjustments) "
-                    "or `action` (absolute target values) keyed by the robot's action keys "
-                    "from describe_robot(). Omitted keys hold their current values."
+                    "Execute a robot control action in the environment. Provide `delta` "
+                    "(offsets added to the current values, recommended for small adjustments) "
+                    "or `action` (target values) as {part: {field: [floats]}} using the "
+                    "action paths from describe_robot(), e.g. "
+                    '{"left_arm": {"joint_state": [...]}}. Omitted absolute targets hold '
+                    "their current values."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "delta": {
                             "type": "object",
-                            "description": (
-                                "Mapping of action key -> list of float offsets added to current state."
-                            ),
+                            "description": "{part: {field: [float offsets]}} added to the current values.",
                         },
                         "action": {
                             "type": "object",
-                            "description": (
-                                "Mapping of action key -> list of absolute float target values."
-                            ),
+                            "description": "{part: {field: [float target values]}}.",
                         },
                         "steps": {
                             "type": "integer",

@@ -30,6 +30,7 @@ from robosandbox_api.base_env.errors import (
     SandboxError,
     classify_exception,
 )
+from robosandbox_api.base_env.data_format import POSE_FIELDS, field_size, iter_fields
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
 
 
@@ -331,14 +332,14 @@ class AsyncPodPool:
                 )
                 rst = await env.reset(seeds=[seed])
                 obs = rst["observations"][0]
-                schema = env.action_schema
+                spec = env.action_spec
                 steps_run = 0
 
                 for _ in range(max_steps):
                     action = (
-                        await _maybe_await(policy_fn(obs, schema))
+                        await _maybe_await(policy_fn(obs, spec))
                         if policy_fn is not None
-                        else _zero_action_from_schema(schema, obs)
+                        else _default_action(spec, obs)
                     )
                     step_res = await env.step([action])
                     steps_run += 1
@@ -452,59 +453,27 @@ async def _maybe_await(val: Any) -> Any:
     return val
 
 
-def _zero_action_from_schema(
-    schema: dict[str, Any] | None, obs: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Build a valid hold/zero action from either Schema v2.0 ``fields`` or legacy ``keys``."""
-    state = (obs.get("state") if isinstance(obs, dict) else None) or {}
-    if not isinstance(schema, dict):
-        return {"noop": 0.0}
-
-    fields = schema.get("fields")
-    if isinstance(fields, dict) and fields:
-        action: dict[str, Any] = {}
-        for key, fspec in fields.items():
-            if not isinstance(fspec, dict):
-                continue
-            shape = fspec.get("shape")
-            if isinstance(shape, (list, tuple)) and shape:
-                dim = int(np.prod([int(s) for s in shape]))
-            elif "dim" in fspec:
-                dim = int(fspec["dim"])
-            else:
-                continue
-            if key == "base_twist_b":
-                action[key] = np.zeros(dim, dtype=np.float32)
-                continue
-            cur = state.get(key) if isinstance(state, dict) else None
-            if cur is not None:
-                arr = np.asarray(cur, dtype=np.float32).reshape(-1)
-                if arr.size == dim:
-                    action[key] = arr.copy()
-                    continue
-            vec = np.zeros(dim, dtype=np.float32)
-            rep = fspec.get("representation")
-            if rep in ("xyz_wxyz", "pos_quat_wxyz") and dim >= 7:
-                vec[3] = 1.0
-            elif rep == "xyz_xyzw" and dim >= 7:
-                vec[6] = 1.0
-            action[key] = vec
-        if action:
-            return action
-
-    keys = schema.get("keys")
-    if isinstance(keys, dict) and keys:
-        action = {}
-        fmap = fields if isinstance(fields, dict) else {}
-        for key, dim in keys.items():
-            vec = np.zeros(int(dim), dtype=np.float32)
-            fspec = fmap.get(key)
-            if isinstance(fspec, dict) and fspec.get("representation") in ("xyz_wxyz", "pos_quat_wxyz") and int(dim) >= 7:
-                vec[3] = 1.0
-            action[key] = vec
-        return action
-
-    return {"noop": 0.0}
+def _default_action(spec: dict[str, Any] | None, obs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Hold each absolute field at its reading, otherwise send zeros (identity for poses)."""
+    if not spec:
+        raise SandboxError(
+            ErrorCode.INVALID_ACTION, "the session declares no action_spec; pass policy_fn"
+        )
+    state = (obs or {}).get("state") or {}
+    action: dict[str, Any] = {}
+    for part, name, field_spec in iter_fields(spec):
+        size = field_size(field_spec)
+        shape = [int(d) for d in field_spec.get("shape") or [size]]
+        absolute = field_spec.get("mode", "absolute") == "absolute"
+        reading = (state.get(part) or {}).get(name)
+        if absolute and reading is not None and np.size(reading) == size:
+            value = np.asarray(reading, dtype=np.float64).reshape(shape).copy()
+        else:
+            value = np.zeros(shape)
+            if absolute and name in POSE_FIELDS and size == 7:
+                value.reshape(-1)[3] = 1.0
+        action.setdefault(part, {})[name] = value
+    return action
 
 
 __all__ = [

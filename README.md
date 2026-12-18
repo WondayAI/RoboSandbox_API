@@ -41,7 +41,7 @@ Target reached True
 Score 1.0
 ```
 
-**Follow the first move.** The consumer calls `env.step([{"delta_cm": [1]}])`. The provider moves the slider by 1 cm and returns the new position in `result["observations"][0]["state"]["position_cm"]`.
+**Follow the first move.** The consumer calls `env.step([{"arm": {"joint_state": [0.01]}}])`. The provider moves the slider by 1 cm and returns the new position in meters in `result["observations"][0]["state"]["arm"]["joint_state"]`.
 
 Try `python demos/consumer/first_episode.py --hold`. The same benchmark now scores **0.0** because the policy stays at 0 cm for all five steps.
 
@@ -51,14 +51,15 @@ Try `python demos/consumer/first_episode.py --hold`. The same benchmark now scor
 
 The [`SandboxEnv` protocol](src/robosandbox_api/base_env/protocol.py) defines the calls and their [input and output formats](docs/base-env-api.md). Providers implement those calls with a [`BaseEnv` adapter](docs/provider-guide.md). Consumers can [reuse the same episode loop](docs/consumer-guide.md#reuse-the-same-episode-loop) when they switch environments.
 
-For both the slider and the two-arm robot, call `result = env.step([action])` and read `result["observations"][0]`. The action itself depends on the task. The slider takes a distance in centimeters, while the robot can take joint angles in radians. Check `describe_task()` for field names, units and coordinate frames.
+For both the slider and the two-arm robot, call `result = env.step([action])` and read `result["observations"][0]`. Observations and actions follow [Robot Data Format v2.0](docs/base-env-api.md#robot-data-format-v20): an action maps robot parts such as `arm` or `left_ee` to fields such as `joint_state`. The slider takes a move in meters, while the robot can take joint angles in radians. Check `describe_task()` or `get_doc()` for field names, units and coordinate frames, and `get_robot_description()` for the joint order and links.
 
 A **session** reserves one or more copies of an environment. Each copy is a **slot**. An **episode** is one attempt in a slot.
 
 | Consumer call | Provider implementation | What comes back |
 | --- | --- | --- |
 | [`capabilities()`](docs/base-env-api.md#capabilities) | `capabilities` | Available tasks and features |
-| [`describe_task()`](docs/base-env-api.md#describe_task) | `describe_task` | Goal, action fields, units and observation format |
+| [`describe_task()`](docs/base-env-api.md#describe_task) | `describe_task` | Goal, robot, state, action and camera specs |
+| [`get_doc()`](docs/base-env-api.md#get_doc) | Built in from `describe_task` | Text explanation of every field and call |
 | [`create_session()`](docs/base-env-api.md#create_session) | `_on_create_session` | Session ID and task assignments |
 | [`reset()`](docs/base-env-api.md#reset) | `_on_reset` | Initial observations |
 | [`step()`](docs/base-env-api.md#step) | `_on_step` | New observations, rewards and stop flags |
@@ -156,7 +157,7 @@ Both routes print the step count, score and success flag. Omit `--run` to check 
 | [`adapters/`](adapters/) | RoboDojo and RoboTwin integrations |
 | [`demos/`](demos/README.md) | Runnable Consumer and Provider examples |
 
-Run these commands from the repository root. RPC clients and services must both support protocol `2.0`.
+Run these commands from the repository root. RPC clients and services must both support protocol `3.0`.
 
 | Use case | Install |
 | --- | --- |

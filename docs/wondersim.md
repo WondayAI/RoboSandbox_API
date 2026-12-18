@@ -1,6 +1,6 @@
 # Running WonderSim with RoboSandbox_API
 
-Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `2.0`.
+Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `3.0` and Robot Data Format `v2.0`.
 
 ## Run the bundled episode
 
@@ -19,7 +19,7 @@ Omit `--run` to check service readiness, task availability and the robot configu
 | --- | --- |
 | Task package | The recording's `task_name` must appear in `env.capabilities()["task_ids"]`. |
 | Robot | `pi_x5_mobile` |
-| Control mode | `ee` (end-effector poses and gripper apertures) |
+| Control mode | `ee`: `{side}_arm/ee_pose` and `{side}_ee/joint_state` (gripper opening) |
 | Reset seed | `42` |
 | Action budget | 267 recorded actions, stopping earlier if the episode ends |
 
@@ -27,13 +27,13 @@ The script never requests a forced session replacement. If another session is ac
 
 ### Read the result
 
-The script prints the instruction, camera names and action fields before running. After `finish()`, it prints `Steps`, `Score` and `Goal reached`. The score comes from the simulator. A completed replay with `Goal reached False` exits with status 2. If a sandbox call fails, investigate the error before using the result for training. A failed request has no episode score.
+The script prints the instruction, camera names and action paths before running. Each recorded step moves one arm. The script fills the other fields from the latest observation, so the service must report `state` readings at the same paths as its absolute action fields. After `finish()`, it prints `Steps`, `Score` and `Goal reached`. The score comes from the simulator. A completed replay with `Goal reached False` exits with status 2. If a sandbox call fails, investigate the error before using the result for training. A failed request has no episode score.
 
 ### Use your own policy
 
 In [`run_episode`](../demos/consumer/wondersim.py), the consumer gets the first observation from `reset()` and the next one from each `step()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
 
-For a different task, inspect its action schema first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
+For a different task, read its `action_spec` or `env.get_doc(task_name)` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
 ## Choose a deployment
 
@@ -141,7 +141,7 @@ async def run_episode(task_id, policy, token, *, statefulset, service, replicas,
         )
 ```
 
-The policy receives one observation and its action schema. Check `outcome.has_valid_reward` before using a rollout for training. If it is false, discard the sample and inspect `outcome.fault_owner` and `outcome.error_code`. For direct RPC calls, `SandboxError.retryable` indicates whether to retry.
+The policy receives one observation and the session's `action_spec`. Check `outcome.has_valid_reward` before using a rollout for training. If it is false, discard the sample and inspect `outcome.fault_owner` and `outcome.error_code`. For direct RPC calls, `SandboxError.retryable` indicates whether to retry.
 
 - `infra` covers connection failures and busy instances.
 - `sim` covers simulator crashes and timeouts.

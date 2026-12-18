@@ -1,13 +1,8 @@
 """RoboDojo adapter for RoboSandbox_API."""
 
-from adapters.robodojo.env import (
-    RoboDojoEnv,
-    normalize_robodojo_action,
-    robodojo_obs_to_v1,
-)
+from adapters.robodojo.env import RoboDojoEnv, robodojo_obs_to_v2
 
 __all__ = [
     "RoboDojoEnv",
-    "normalize_robodojo_action",
-    "robodojo_obs_to_v1",
+    "robodojo_obs_to_v2",
 ]

@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from robosandbox_api import open_source
+from robosandbox_api import hold_action, open_source
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -13,8 +13,7 @@ if __name__ == "__main__":
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
         try:
             obs = env.reset(seeds=[42])["observations"][0]
-            keys = env.task_specs[0]["action_schema"]["keys"]
-            hold = {key: obs["state"][key] for key in keys}
+            hold = hold_action(obs, env.action_spec)
             # Outer list indexes slots, inner list indexes time.
             result = env.step_chunk([[hold, hold, hold]])
             print("Executed steps", result["executed_steps"])

@@ -6,14 +6,16 @@ import numpy as np
 import pytest
 
 from robosandbox_api import (
+    DATA_FORMAT_VERSION,
     BaseEnv,
     ErrorCode,
     SandboxEnv,
     SandboxError,
-    build_action_schema,
+    action_dim,
     decode_obs_images,
     decode_rgb_jpeg,
     encode_rgb_jpeg,
+    joint_spec,
 )
 from robosandbox_api.access import exam_view
 from tests.fake_env import FakeRobotEnv
@@ -25,7 +27,7 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
         caps = env.capabilities()
         assert caps["supports_heterogeneous_tasks"] is True
         spec = env.describe_task("align_blocks", env_cfg_type="arx_x5")
-        assert spec["robot"] == "arx_x5"
+        assert spec["metadata"]["robot_spec"]["name"] == "arx_x5"
 
         sess = env.create_session(
             tasks={"align_blocks": 1, "cover_blocks": 1},
@@ -85,37 +87,40 @@ def test_standard_rgb_jpeg_preserves_rgb_channel_order() -> None:
     assert isinstance(obs["vision"]["cam_head"]["color"], np.ndarray)
 
 
-def test_action_schema_convergence_and_exam_view_readonly_metadata() -> None:
+def test_action_spec_follows_action_type_and_exam_view_copies_metadata() -> None:
     with FakeRobotEnv() as env:
-        joint_spec = env.describe_task("align_blocks", action_type="joint")
-        ee_spec = env.describe_task("align_blocks", action_type="ee")
-        assert joint_spec["action_schema"]["action_type"] == "joint"
-        assert joint_spec["action_schema"]["keys"] == {
-            "left_arm_joint_state": 6,
-            "right_arm_joint_state": 6,
+        joint = env.describe_task("align_blocks", action_type="joint")
+        ee = env.describe_task("align_blocks", action_type="ee")
+        ee_spec = ee["metadata"]["action_spec"]
+        assert joint["data_format_version"] == DATA_FORMAT_VERSION
+        assert (joint["action_type"], ee["action_type"]) == ("joint", "ee")
+        assert action_dim(joint["metadata"]["action_spec"]) == 12
+        assert {part: list(fields) for part, fields in ee_spec.items()} == {
+            "left_arm": ["ee_pose"],
+            "right_arm": ["ee_pose"],
         }
-        assert joint_spec["action_schema"]["total_dim"] == 12
-        assert ee_spec["action_schema"]["action_type"] == "ee"
-        assert ee_spec["action_schema"]["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
-        assert ee_spec["action_schema"]["fields"]["left_ee_pose"]["representation"] == "xyz_wxyz"
+        assert ee_spec["left_arm"]["ee_pose"]["frame"] == "base"
+        assert ee_spec["left_arm"]["ee_pose"]["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
 
         sess = env.create_session(tasks="align_blocks", num_envs=2, action_type="ee", max_steps=3)
         assert sess["action_type"] == "ee"
-        assert sess["action_schema"]["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+        assert sess["action_spec"] == ee_spec
         assert len(sess["task_specs"]) == 2
+        assert env.action_spec == ee_spec
 
         env.reset(seeds=[1, 2])
         view = exam_view(env=env)
         assert view.action_type == "ee"
-        assert view.action_schema is not None
-        assert view.action_schema["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+        assert view.action_spec == ee_spec
         assert len(view.task_specs) == 2
-        assert view.task_specs[0]["cameras"] == ["cam_head"]
+        assert list(view.task_specs[0]["metadata"]["camera_spec"]) == ["cam_head"]
 
-        # Mutating returned schema/specs cannot corrupt SessionLink's internal copies.
-        leaked_schema = view.action_schema
-        leaked_schema["keys"]["tampered"] = 99
-        assert "tampered" not in (view.action_schema or {})["keys"]
+        # Mutating returned specs cannot corrupt the link's copies.
+        leaked = view.action_spec
+        leaked["left_arm"]["tampered"] = {}
+        view.task_specs[0]["metadata"].clear()
+        assert "tampered" not in view.action_spec["left_arm"]
+        assert view.task_specs[0]["metadata"]["action_spec"] == ee_spec
 
 
 def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
@@ -153,8 +158,8 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
             }
 
         def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
-            schema = build_action_schema("joint", {"arm_joint_state": 6})
-            return {"task_name": task_name, "action_keys": schema["keys"], "action_schema": schema}
+            arm = joint_spec([f"joint{i}" for i in range(1, 7)], mode="absolute")
+            return {"task_name": task_name, "metadata": {"action_spec": {"arm": {"joint_state": arm}}}}
 
         def _on_create_session(self, params):
             return {"task_names": ["t"], "num_envs": 1}

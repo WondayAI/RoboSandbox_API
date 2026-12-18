@@ -1,4 +1,19 @@
-"""The one public data contract shared by local links and server-side dispatch."""
+"""The one public data contract shared by local links and server-side dispatch.
+
+A link receives Robot Data Format v2.0 frames reduced to what a deployed robot
+could report at decision time:
+
+- ``state/{part}/{field}`` only when the slot's ``state_spec`` declares it with a
+  standard part and field name, it is not ``privileged`` and its ``source`` is
+  not ``ground_truth``. On a mobile robot, poses in a frame fixed to the scene
+  (``env`` or ``world``) would reveal the base pose and are withheld.
+- ``vision/{cam}`` color, timestamps and tactile fields, plus depth and
+  calibration when the examiner grants those sensors.
+- ``time/``, ``instruction`` and ``data_format_version``.
+
+``privileged_info/``, ``extensions/``, rewards, scores and success flags never
+reach a link.
+"""
 
 from __future__ import annotations
 
@@ -7,77 +22,18 @@ from typing import Any
 
 import numpy as np
 
+from ..base_env.data_format import TIME_FIELDS, is_action_field, is_state_field, iter_fields
 from ..base_env.types import clone_data
 
 OPERATIONS = frozenset({"observe", "step", "step_chunk", "cancel_chunk"})
-_CAMERA = {"color", "timestamp_ns", "width", "height"}
-_CALIBRATION = {
-    "intrinsics",
-    "intrinsic_matrix",
-    "intrinsic",
-    "extrinsics",
-    "extrinsic",
-    "extrinsic_matrix",
-    "extrinsic_base_matrix",
-    "distortion",
-    "distortion_coefficients",
-}
-# These readings represent on-board sensors and estimators. The simulator's
-# base_pose_env and wheel_slip_ratio both depend on ground truth.
-_MOBILE_STATE = {
-    "base_twist_b",
-    "base_velocity",
-    "base_lin_vel_b",
-    "base_ang_vel_b",
-    "odom_pose",
-    "odom_fused_pose",
-    "wheel_pos",
-    "wheel_vel",
-}
-_MOBILE_INDICATORS = _MOBILE_STATE | {"base_pose_env", "wheel_slip_ratio"}
-_STATE = _MOBILE_STATE | {
-    "joint_pos",
-    "joint_vel",
-    "left_ee_aperture",
-    "right_ee_aperture",
-    "left_ee_hand_joints",
-    "right_ee_hand_joints",
-    "left_base_ee_pose",
-    "right_base_ee_pose",
-    "left_hand_joints",
-    "right_hand_joints",
-    "q",
-    "qpos",
-    "qvel",
-    "joint_positions",
-    "joint_velocities",
-    "joint_state",
-    "ee_pose",
-    "gripper",
-    "proprioception",
-    "base_pose",
-    "arm_joint_state",
-    "ee_joint_state",
-    "left_arm_joint_state",
-    "right_arm_joint_state",
-    "left_ee_joint_state",
-    "right_ee_joint_state",
-    "left_ee_pose",
-    "right_ee_pose",
-    "head_joint_state",
-    "waist_joint_state",
-    "torso_joint_state",
-}
-# On a moving base these transforms can reveal the simulator's absolute
-# base pose when combined with forward kinematics or camera calibration.
-_MOBILE_TRANSFORMS = {
-    "ee_pose",
-    "left_ee_pose",
-    "right_ee_pose",
-    "extrinsic",
-    "extrinsics",
-    "extrinsic_matrix",
-}
+_CAMERA = frozenset({"color", "timestamp_ns", "displacement_px", "indentation"})
+_DEPTH = frozenset({"depth", "approximate_depth"})
+_CALIBRATION = frozenset({"intrinsics", "extrinsics"})
+# Frames that move with the robot, or odometry anchored at its first pose.
+_ROBOT_FRAMES = frozenset({"base", "heading", "ee", "tcp", "camera", "odom"})
+_FIELD_ATTRS = ("shape", "dtype", "unit", "frame", "source", "names", "bounds", "description", "mode")
+_PART_ATTRS = ("kind", "joint_names", "base_link", "ee_link", "tcp_link")
+_MOBILE_PARTS = frozenset({"base", "locomotion"})
 
 
 def _leaf(value: Any) -> bool:
@@ -94,158 +50,145 @@ def _fields(data, names):
     return {k: v for k, v in data.items() if k in names and _leaf(v)}
 
 
-def _schema(schema):
-    result = _fields(schema, {"action_type", "total_dim", "accepts_flat_vector"})
-    if isinstance(schema, Mapping):
-        result["keys"] = {k: v for k, v in schema.get("keys", {}).items() if type(v) is int}
-        result["fields"] = {
-            k: _fields(v, {"dim", "dtype", "semantic", "unit", "frame", "representation", "bounds"})
-            for k, v in schema.get("fields", {}).items()
-            if k in result["keys"]
-        }
-    return result
+def _public_field(field: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: clone_data(field[k]) for k in _FIELD_ATTRS if k in field and _leaf(field[k])}
 
 
-def _observation_fields(declared, visible):
-    """Only describe values present in this slot's already filtered observation."""
-    if not isinstance(declared, Mapping):
-        return {}
-    fields = {}
-    for key, value in visible.items():
-        field = declared.get(key)
-        if value is None or not isinstance(field, Mapping):
-            continue
-        public = {
-            k: field[k]
-            for k in ("dtype", "semantic", "unit", "frame", "representation")
-            if isinstance(field.get(k), str)
-        }
-        shape = field.get("shape")
-        if isinstance(shape, (list, tuple)) and all(type(n) is int and n >= 0 for n in shape):
-            public["shape"] = list(shape)
-        bounds = field.get("bounds")
-        if isinstance(bounds, (list, tuple)) and len(bounds) == 2 and all(
-            type(n) in (int, float) for n in bounds
-        ):
-            public["bounds"] = list(bounds)
-        if public:
-            fields[key] = public
-    return fields
+def _robot_frame(frame: Any) -> bool:
+    return isinstance(frame, str) and frame in _ROBOT_FRAMES
 
 
-def _spec(spec, observation):
-    result = _fields(
-        spec,
-        {
-            "task_id",
-            "task_name",
-            "instruction",
-            "max_steps",
-            "embodiment",
-            "robot",
-            "is_mobile",
-            "control_hz",
-            "cameras",
-        },
-    )
-    if "action_schema" in spec:
-        result["action_schema"] = _schema(spec["action_schema"])
-        result["action_keys"] = result["action_schema"].get("keys", {})
-    schema = spec.get("observation_schema")
-    if isinstance(schema, Mapping):
-        public = {}
-        if "state" in schema:
-            public["state"] = _observation_fields(schema["state"], observation.get("state", {}))
-        vision = schema.get("vision")
-        if isinstance(vision, Mapping):
-            public["vision"] = {
-                name: fields
-                for name, camera in observation.get("vision", {}).items()
-                if (fields := _observation_fields(vision.get(name), camera))
-            }
-        result["observation_schema"] = public
-    return result
-
-
-def _visible(key, field, mobile):
-    if not isinstance(field, Mapping):
+def _state_visible(part: str, name: str, field: Any, mobile: bool) -> bool:
+    if not is_state_field(part, name) or not isinstance(field, Mapping):
         return False
-    if "privileged" in field:
-        # Only a trusted provider can identify a real-world estimate.
-        # This flag can never admit a key outside the allowlist.
-        return field["privileged"] is False
-    if key == "base_pose" or (mobile and key in _MOBILE_TRANSFORMS):
-        return field.get("frame") in ("base", "base_link", "robot_base", "body", "odom")
-    return True
+    if field.get("privileged") is True or field.get("source") == "ground_truth":
+        return False
+    frame = field.get("frame")
+    return not (mobile and frame is not None and not _robot_frame(frame))
 
 
-def _readings(data, names, declared, mobile):
-    return {
-        key: value
-        for key, value in _fields(data, names).items()
-        if _visible(key, declared.get(key, {}), mobile)
-    }
+def _extrinsics_visible(camera: Mapping[str, Any], mobile: bool) -> bool:
+    return not mobile or _robot_frame(camera.get("extrinsics_frame", "env"))
 
 
 class ObservationPolicy:
-    """Use each slot's sensor declarations across all frames of one link."""
+    """Apply each slot's declarations to every frame of one link."""
 
     def __init__(self, config):
         self.specs = config.get("task_specs") or ()
         self.default_spec = config.get("task_spec") or {}
-        self.mobile = config.get("is_mobile")
         self.mobile_slots: set[int] = set()
 
+    def spec(self, slot):
+        if self.specs:
+            # Never apply another slot's declarations.
+            return self.specs[slot] if 0 <= slot < len(self.specs) else None
+        return self.default_spec
+
+    def mobile(self, slot, spec, obs=None):
+        robot = ((spec.get("metadata") or {}).get("robot_spec")) or {}
+        if "is_mobile" in robot:
+            return bool(robot["is_mobile"])
+        # Without a declaration, a chassis reading marks the slot as mobile for good.
+        state_spec = (spec.get("metadata") or {}).get("state_spec") or {}
+        for state in (state_spec, (obs or {}).get("state")):
+            if isinstance(state, Mapping) and not _MOBILE_PARTS.isdisjoint(state):
+                self.mobile_slots.add(slot)
+        return slot in self.mobile_slots
+
     def observation(self, slot, obs, sensors):
-        if self.specs and not 0 <= slot < len(self.specs):
-            # Never apply another slot's visibility declarations.
+        spec = self.spec(slot)
+        if spec is None:
             return {}
-        spec = self.specs[slot] if self.specs else self.default_spec
-        schema = spec.get("observation_schema") or {}
-        mobile = spec.get("is_mobile", self.mobile)
-        if mobile is None:
-            # Some backends omit is_mobile and send sparse terminal frames.
-            # Once a slot reports a chassis, keep protecting its world poses.
-            for state in (schema.get("state"), obs.get("state")):
-                if isinstance(state, Mapping) and not _MOBILE_INDICATORS.isdisjoint(state):
-                    self.mobile_slots.add(slot)
-                    break
-            mobile = slot in self.mobile_slots
-        return _observation(obs, sensors, schema, mobile)
+        return _observation(obs, sensors, spec, self.mobile(slot, spec, obs))
 
 
-def _observation(obs, sensors, schema, mobile):
-    result = _fields(
-        obs, {"data_format_version", "env_idx", "task_name", "step", "timestamp_ns", "instruction"}
-    )
-    result["state"] = _readings(obs.get("state"), _STATE, schema.get("state", {}), mobile)
-    camera_fields = _CAMERA | (_CALIBRATION if sensors["calibration"] else set())
-    if sensors["depth"]:
-        camera_fields = camera_fields | {"depth"}
-
-    def cameras(frames):
-        vision = schema.get("vision", {})
-        return {
-            name: _readings(data, camera_fields, vision.get(name, {}), mobile)
-            for name, data in frames.items()
+def _observation(obs, sensors, spec, mobile):
+    metadata = spec.get("metadata") or {}
+    state_spec = metadata.get("state_spec") or {}
+    cameras = metadata.get("camera_spec") or {}
+    result = _fields(obs, {"data_format_version", "instruction"})
+    result["time"] = _fields(obs.get("time"), TIME_FIELDS)
+    state = {}
+    for part, values in (obs.get("state") or {}).items():
+        if not isinstance(values, Mapping):
+            continue
+        declared = state_spec.get(part) or {}
+        visible = {
+            name: value
+            for name, value in _fields(values, set(values)).items()
+            if _state_visible(part, name, declared.get(name), mobile)
         }
+        if visible:
+            state[part] = visible
+    result["state"] = state
 
-    result["vision"] = cameras(obs.get("vision", {}))
-    metadata = obs.get("metadata") or {}
-    public = {}
-    if type(metadata.get("frequency_hz")) in (int, float):
-        public["frequency_hz"] = metadata["frequency_hz"]
-    for name in ("robot_spec", "action_spec"):
-        section = metadata.get(name)
-        if isinstance(section, Mapping):
-            names = section.get("joint_names")
-            if isinstance(names, (list, tuple)) and all(isinstance(k, str) for k in names):
-                public[name] = {"joint_names": names}
-    camera_spec = metadata.get("camera_spec")
-    if isinstance(camera_spec, Mapping):
-        public["camera_spec"] = cameras(camera_spec)
-    if public:
-        result["metadata"] = public
+    camera_fields = set(_CAMERA)
+    if sensors["depth"]:
+        camera_fields |= _DEPTH
+    vision = {}
+    for name, frame in (obs.get("vision") or {}).items():
+        allowed = set(camera_fields)
+        if sensors["calibration"]:
+            allowed.add("intrinsics")
+            if _extrinsics_visible(cameras.get(name) or {}, mobile):
+                allowed.add("extrinsics")
+        vision[name] = _fields(frame, allowed)
+    result["vision"] = vision
+    return result
+
+
+def _public_action_spec(spec) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for part, name, field in iter_fields(spec):
+        if is_action_field(part, name):
+            result.setdefault(part, {})[name] = _public_field(field)
+    return result
+
+
+def _public_spec(spec, observation, sensors, mobile):
+    """Describe this slot's task with the same reductions as its frames."""
+    result = _fields(
+        spec,
+        {"data_format_version", "task_id", "task_name", "instruction", "max_steps", "action_type"},
+    )
+    if isinstance(spec.get("action_types"), (list, tuple)):
+        result["action_types"] = [t for t in spec["action_types"] if isinstance(t, str)]
+    metadata = spec.get("metadata") or {}
+    public = _fields(metadata, {"frequency_hz", "physics_dt_s", "decimation"})
+
+    robot = metadata.get("robot_spec")
+    if isinstance(robot, Mapping):
+        public_robot = _fields(robot, {"name", "embodiment", "is_mobile", "base_link"})
+        parts = robot.get("parts")
+        if isinstance(parts, Mapping):
+            public_robot["parts"] = {
+                str(name): _fields(part, _PART_ATTRS)
+                for name, part in parts.items()
+                if isinstance(part, Mapping)
+            }
+        public["robot_spec"] = public_robot
+
+    public["state_spec"] = {}
+    for part, name, field in iter_fields(metadata.get("state_spec")):
+        if _state_visible(part, name, field, mobile):
+            public["state_spec"].setdefault(part, {})[name] = _public_field(field)
+    public["action_spec"] = _public_action_spec(metadata.get("action_spec"))
+
+    cameras = metadata.get("camera_spec") or {}
+    visible = observation.get("vision") or {}
+    camera_attrs = {"sensor_type", "shape", "mount_link"}
+    if sensors["calibration"]:
+        camera_attrs |= {"distortion_model", "distortion_coefficients"}
+    public["camera_spec"] = {}
+    for name in visible:
+        camera = cameras.get(name)
+        if isinstance(camera, Mapping):
+            entry = _fields(camera, camera_attrs)
+            if "extrinsics" in visible[name] and "extrinsics_frame" in camera:
+                entry["extrinsics_frame"] = camera["extrinsics_frame"]
+            public["camera_spec"][name] = entry
+    result["metadata"] = public
     return result
 
 
@@ -258,7 +201,7 @@ def public_result(
 
     def project(i, obs):
         # Subset observations can arrive in a different order from task_specs.
-        slot = env_ids[i] if env_ids is not None else obs.get("env_idx", i)
+        slot = env_ids[i] if env_ids is not None else i
         return policy.observation(slot, obs, sensors)
 
     result = _fields(
@@ -293,16 +236,19 @@ def public_result(
 
 
 def initial_data(snapshot, config, sensors, policy=None):
-    result = public_result(snapshot, sensors, policy or ObservationPolicy(config))
-    result["action_type"] = config.get("action_type")
-    result["action_schema"] = (
-        _schema(config["action_schema"]) if config.get("action_schema") else None
-    )
+    policy = policy or ObservationPolicy(config)
+    result = public_result(snapshot, sensors, policy)
     observations = result["observations"]
-    result["task_specs"] = [
-        _spec(spec, observations[i] if i < len(observations) else {})
-        for i, spec in enumerate(config.get("task_specs", []))
-    ]
+    specs = []
+    for slot, spec in enumerate(config.get("task_specs", [])):
+        observation = observations[slot] if slot < len(observations) else {}
+        specs.append(_public_spec(spec, observation, sensors, policy.mobile(slot, spec)))
+    result["task_specs"] = specs
+    result["action_type"] = config.get("action_type")
+    action_spec = (
+        specs[0]["metadata"]["action_spec"] if specs else _public_action_spec(config.get("action_spec"))
+    )
+    result["action_spec"] = action_spec or None
     result.setdefault("task_names", list(config.get("task_names", [])))
     result.setdefault("instructions", [o.get("instruction", "") for o in result["observations"]])
     return result

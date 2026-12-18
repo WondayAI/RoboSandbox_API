@@ -2,30 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
-import numpy as np
-
-from robosandbox_api import SandboxEnv
+from robosandbox_api import Action, SandboxEnv, hold_action
 from robosandbox_api.access import SessionLink, exam_view
 
 
-def _dummy_action_from_obs(obs: dict[str, Any]) -> dict[str, np.ndarray]:
-    """Build a valid dict action matching whatever joint/ee keys the env reports."""
-    state = obs.get("state") or {}
-    if "joint_pos" in state:
-        action: dict[str, np.ndarray] = {
-            "joint_pos": np.asarray(state["joint_pos"], dtype=np.float32)
-        }
-        if "base_twist_b" in state:
-            action["base_twist_b"] = np.zeros(3, dtype=np.float32)
-        return action
-    action = {
-        k: np.asarray(v, dtype=np.float32)
-        for k, v in state.items()
-        if k.endswith("_joint_state")
-    }
-    return action if action else {"arm_joint_state": np.zeros(6, dtype=np.float32)}
+def hold_all(env: SandboxEnv | SessionLink, observations: Sequence[dict[str, Any]]) -> list[Action]:
+    """Keep every slot where it is, using each slot's own action spec."""
+    specs = env.task_specs
+    return [
+        hold_action(
+            obs,
+            ((specs[i].get("metadata") or {}).get("action_spec") if i < len(specs) else None)
+            or env.action_spec
+            or {},
+        )
+        for i, obs in enumerate(observations)
+    ]
 
 
 def run_rl_rollout(
@@ -58,13 +53,12 @@ def run_rl_rollout(
     obs_list = rst["observations"]
 
     # 1) Single-step rollout
-    actions = [_dummy_action_from_obs(o) for o in obs_list]
-    step_res = env.step(actions)
+    step_res = env.step(hold_all(env, obs_list))
     print(f"[RL] step 1: step_counts={step_res['step_counts']} rewards={step_res.get('rewards')}")
 
     # 2) Action-chunk rollout (when supported by backend)
     if caps.get("supports_action_chunk"):
-        chunks = [[_dummy_action_from_obs(o), _dummy_action_from_obs(o)] for o in step_res["observations"]]
+        chunks = [[action, action] for action in hold_all(env, step_res["observations"])]
         chunk_res = env.step_chunk(chunks, return_intermediate_obs=False)
         print(
             f"[RL] step_chunk(2): step_counts={chunk_res['step_counts']} "
@@ -91,8 +85,7 @@ def run_policy_with_isolated_view(policy_env: SessionLink) -> None:
     )
 
     while not policy_env.is_done:
-        actions = [_dummy_action_from_obs(o) for o in policy_env.get_obs()]
-        res = policy_env.step(actions)
+        res = policy_env.step(hold_all(policy_env, policy_env.get_obs()))
         assert "rewards" not in res, "exam links must never leak rewards"
         assert "reward_breakdown" not in res, "exam links must never leak reward_breakdown"
 

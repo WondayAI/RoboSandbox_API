@@ -31,13 +31,15 @@ from robosandbox_api.base_env.types import (
     ObserveResult,
     ResetResult,
     RewardMode,
+    RobotDescription,
     ScoreResult,
     StepChunkResult,
     StepResult,
     TaskSpec,
 )
 
-PROTOCOL_VERSION = "2.0"
+# 3.0 carries Robot Data Format v2.0 payloads and adds get_doc / get_robot_description.
+PROTOCOL_VERSION = "3.0"
 
 
 @runtime_checkable
@@ -55,6 +57,16 @@ class SandboxEnv(Protocol):
         *,
         action_type: ActionType | None = None,
     ) -> TaskSpec: ...
+
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str: ...
+
+    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription: ...
 
     def create_session(
         self,
@@ -169,6 +181,16 @@ class AsyncSandboxEnv(Protocol):
         *,
         action_type: ActionType | None = None,
     ) -> TaskSpec: ...
+
+    async def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str: ...
+
+    async def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription: ...
 
     async def create_session(
         self,

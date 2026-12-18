@@ -7,8 +7,10 @@ import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 
+from demos.common.robot_harness.actions import make_action
 from demos.consumer import wondersim
 from demos.consumer.deployment import docker_rollouts
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -27,7 +29,28 @@ class SampleServer(DemoSourceRobotEnv):
 
     def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
         assert (task_name, env_cfg_type, action_type) == (TRACE["task_name"], "pi_x5_mobile", "ee")
-        return {"task_name": task_name, "instruction": "Sample task", "cameras": ["cam_head"]}
+        spec = super().describe_task("align_blocks", env_cfg_type, action_type=action_type)
+        return {**spec, "task_name": task_name, "instruction": "Sample task"}
+
+
+SAMPLE_SPEC = SampleServer().describe_task(TRACE["task_name"], "pi_x5_mobile", action_type="ee")
+HOLD_STATE = {
+    "left_arm": {"ee_pose": [0.35, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]},
+    "left_ee": {"joint_state": [1.0]},
+    "right_arm": {"ee_pose": [0.35, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0]},
+    "right_ee": {"joint_state": [1.0]},
+}
+
+
+def _assert_replayed(sent, recorded):
+    """A sent action carries the recorded fields and holds every other field."""
+    expected = make_action({"state": HOLD_STATE}, SAMPLE_SPEC["metadata"]["action_spec"], action=recorded)
+    assert {part: set(fields) for part, fields in sent.items()} == {
+        part: set(fields) for part, fields in expected.items()
+    }
+    for part, fields in expected.items():
+        for name, value in fields.items():
+            np.testing.assert_allclose(sent[part][name], value, rtol=1e-6, atol=1e-7)
 
 
 async def test_check_and_run_on_authenticated_service(tmp_path, monkeypatch, capsys):
@@ -54,7 +77,10 @@ async def test_check_and_run_on_authenticated_service(tmp_path, monkeypatch, cap
                 assert params["num_envs"] == 1
                 assert params["env_cfg_type"] == "pi_x5_mobile"
                 assert reset.call_args.args[1]["seeds"] == [42]
-                assert [call.args[1][0] for call in step.call_args_list] == TRACE["actions"]
+                sent = [call.args[1][0] for call in step.call_args_list]
+                assert len(sent) == len(TRACE["actions"])
+                for action, recorded in zip(sent, TRACE["actions"]):
+                    _assert_replayed(action, recorded)
                 assert env.health()["active_session_id"] is None
         finally:
             await server.stop()
@@ -108,7 +134,10 @@ def test_managed_docker_launch_and_cleanup(monkeypatch, tmp_path, capsys):
     docker, state = _create_fake_docker_cli(tmp_path)
     monkeypatch.setenv("PATH", str(docker.parent), prepend=os.pathsep)
     trace = tmp_path / "trace.json"
-    trace.write_text(json.dumps({**TRACE, "task_name": "align_blocks", "actions": TRACE["actions"][:2]}))
+    # The fake image serves a two-arm robot without grippers.
+    pose = [0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]
+    actions = [{"left_arm": {"ee_pose": pose}, "right_arm": {"ee_pose": pose}}] * 2
+    trace.write_text(json.dumps({**TRACE, "task_name": "align_blocks", "actions": actions}))
     monkeypatch.setattr(wondersim, "TRACE", trace)
     monkeypatch.setattr(sys, "argv", ["wondersim.py", "--image", "wondersim:sample", "--run", "--startup-timeout", "15"])
     wondersim.main()
@@ -138,8 +167,9 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
         env = launch.return_value.__enter__.return_value
         env.health.return_value = {"ready": True}
         env.capabilities.return_value = {"task_ids": [TRACE["task_name"]]}
-        env.describe_task.return_value = {}
-        env.reset.return_value = {"observations": [{}]}
+        env.describe_task.return_value = SAMPLE_SPEC
+        env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
+        env.reset.return_value = {"observations": [{"state": HOLD_STATE}]}
         env.step.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
         env.finish.return_value = {"scores": [0.25], "goal_success": [False], "step_counts": [1]}
         with pytest.raises(SystemExit) as result:
@@ -151,7 +181,9 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
     assert robot == env.create_session.call_args.kwargs["env_cfg_type"] == "pi_x5_mobile"
     assert cfg.volumes[str(tmp_path)] == "/opt/wondersim/builtin_shared_assets/Robots:ro"
     assert cfg.tmpfs_size == "8g"
-    env.step.assert_called_once_with([TRACE["actions"][0]])
+    env.step.assert_called_once()
+    (sent,) = env.step.call_args.args[0]
+    _assert_replayed(sent, TRACE["actions"][0])
     env.close_session.assert_called_once()
 
 
@@ -165,7 +197,7 @@ def test_cleanup_only_after_session_creation():
     env.create_session.side_effect = None
     env.reset.return_value = {"observations": [{"state": "initial"}]}
     env.step.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
-    policy = Mock(return_value={"right_ee_aperture": 1.0})
+    policy = Mock(return_value={"right_ee": {"joint_state": [1.0]}})
     with pytest.raises(SandboxError, match="simulation timeout"):
         wondersim.run_episode(env, TRACE, policy=policy)
     policy.assert_called_once_with({"state": "initial"})

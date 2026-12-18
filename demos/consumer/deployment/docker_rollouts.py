@@ -24,7 +24,7 @@ from demos.common.docker_launch import (
     preview_command,
 )
 from demos.common.episode_loops import (
-    _dummy_action_from_obs,
+    hold_all,
     run_closed_book_eval,
     run_rl_rollout,
 )
@@ -158,8 +158,7 @@ def main() -> None:
             )
             examiner.reset(seeds=[1000, 1001])
             with exam_view(auth=issue_token(examiner)) as examinee:
-                actions = [_dummy_action_from_obs(o) for o in examinee.get_obs()]
-                res = examinee.step(actions)
+                res = examinee.step(hold_all(examinee, examinee.get_obs()))
                 assert "rewards" not in res and not hasattr(examinee, "finish")
 
             report = examiner.finish()

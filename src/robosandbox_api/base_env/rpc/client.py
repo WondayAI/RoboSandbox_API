@@ -36,7 +36,7 @@ from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
     VALID_FAULT_OWNERS,
     AbortResult,
-    ActionSchema,
+    ActionSpec,
     ActionType,
     CancelChunkResult,
     Capabilities,
@@ -48,6 +48,7 @@ from robosandbox_api.base_env.types import (
     ObserveResult,
     ResetResult,
     RewardMode,
+    RobotDescription,
     ScoreResult,
     StepChunkResult,
     StepResult,
@@ -119,7 +120,7 @@ class AsyncRpcEnv:
         self._session_token: str | None = None
         self.batch_id: str | None = None
         self.action_type: ActionType | None = None
-        self.action_schema: ActionSchema | None = None
+        self.action_spec: ActionSpec | None = None
         self.task_specs: tuple[TaskSpec, ...] = ()
 
     @property
@@ -416,6 +417,32 @@ class AsyncRpcEnv:
             payload["action_type"] = str(action_type)
         return dict((await self._request(MessageType.DESCRIBE_TASK, payload)).payload)  # type: ignore[return-value]
 
+    async def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        payload = {
+            key: str(value)
+            for key, value in (
+                ("task_name", task_name),
+                ("env_cfg_type", env_cfg_type),
+                ("action_type", action_type),
+            )
+            if value is not None
+        }
+        reply = await self._request(MessageType.GET_DOC, payload, session_id=self.session_id)
+        return str(reply.payload.get("text", ""))
+
+    async def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
+        payload = {"env_cfg_type": str(env_cfg_type)} if env_cfg_type is not None else {}
+        reply = await self._request(
+            MessageType.GET_ROBOT_DESCRIPTION, payload, session_id=self.session_id
+        )
+        return dict(reply.payload)  # type: ignore[return-value]
+
     async def create_session(
         self,
         *,
@@ -473,8 +500,6 @@ class AsyncRpcEnv:
         self._session.create(res)
         self.batch_id = None
         self.action_type = res.get("action_type", action_type)
-        raw_schema = res.get("action_schema")
-        self.action_schema = clone_data(dict(raw_schema)) if isinstance(raw_schema, Mapping) else None
         raw_specs = res.get("task_specs")
         if isinstance(raw_specs, Sequence) and not isinstance(raw_specs, (str, bytes)) and raw_specs:
             self.task_specs = tuple(clone_data(dict(s)) for s in raw_specs if isinstance(s, Mapping))
@@ -483,6 +508,10 @@ class AsyncRpcEnv:
             self.task_specs = tuple(clone_data(dict(res["task_spec"])) for _ in range(max(1, n_slots)))
         else:
             self.task_specs = ()
+        raw_spec = res.get("action_spec")
+        if not isinstance(raw_spec, Mapping) and self.task_specs:
+            raw_spec = (self.task_specs[0].get("metadata") or {}).get("action_spec")
+        self.action_spec = clone_data(dict(raw_spec)) if isinstance(raw_spec, Mapping) else None
         return res  # type: ignore[return-value]
 
     async def close_session(self, session_id: str | None = None) -> CloseSessionResult:
@@ -495,7 +524,7 @@ class AsyncRpcEnv:
             self.batch_id = None
             self._session.end()
             self.action_type = None
-            self.action_schema = None
+            self.action_spec = None
             self.task_specs = ()
         return dict(reply.payload)  # type: ignore[return-value]
 
@@ -744,8 +773,8 @@ class RpcEnv:
         return self._async.action_type
 
     @property
-    def action_schema(self) -> ActionSchema | None:
-        return clone_data(self._async.action_schema) if self._async.action_schema is not None else None
+    def action_spec(self) -> ActionSpec | None:
+        return clone_data(self._async.action_spec) if self._async.action_spec is not None else None
 
     @property
     def task_specs(self) -> tuple[TaskSpec, ...]:
@@ -772,6 +801,18 @@ class RpcEnv:
                 task_name, env_cfg_type=env_cfg_type, action_type=action_type
             )
         )
+
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        return self._run(self._async.get_doc(task_name, env_cfg_type, action_type=action_type))
+
+    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
+        return self._run(self._async.get_robot_description(env_cfg_type))
 
     def create_session(self, **kwargs: Any) -> CreateSessionResult:
         return self._run(self._async.create_session(**kwargs))

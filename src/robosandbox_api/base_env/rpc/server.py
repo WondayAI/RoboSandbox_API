@@ -49,6 +49,7 @@ from robosandbox_api.base_env.rpc.wire import (
     encode_frame,
     normalize_keepalive,
 )
+from robosandbox_api.base_env.describe import distinct_specs, render_doc, robot_description
 from robosandbox_api.base_env.source import _call_describe_task_compat
 from robosandbox_api.base_env.types import ActionType, FaultOwner
 from ..session import SessionState, expected_episode
@@ -78,7 +79,12 @@ _PRE_AUTH_METHODS = frozenset(
 
 @runtime_checkable
 class SimEnvHandler(Protocol):
-    """Low-level backend handler contract for multi-session simulator servers."""
+    """Low-level backend handler contract for multi-session simulator servers.
+
+    ``observe``, ``cancel_chunk``, ``get_doc(task_name, env_cfg_type,
+    action_type)`` and ``get_robot_description(env_cfg_type)`` are optional.
+    Without the last two, the server derives both from ``describe_task``.
+    """
 
     def get_health(self) -> dict[str, Any]: ...
     def get_capabilities(self) -> dict[str, Any]: ...
@@ -127,6 +133,17 @@ class _SandboxEnvHandlerAdapter:
         return _call_describe_task_compat(
             self._env.describe_task, task_name, env_cfg_type, action_type
         )
+
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        action_type: ActionType | None = None,
+    ) -> str:
+        return self._env.get_doc(task_name, env_cfg_type, action_type=action_type)
+
+    def get_robot_description(self, env_cfg_type: str | None = None) -> dict[str, Any]:
+        return dict(self._env.get_robot_description(env_cfg_type))
 
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         known = {
@@ -878,6 +895,56 @@ class RpcEnvServer:
             },
         )
 
+    async def _describe(self, fn: Callable[..., T], *args: Any) -> T:
+        """Run a read-only description call where the backend wants it."""
+        if getattr(self._handler, "describe_task_on_main_thread", False):
+            return await self._call_sim(fn, *args)
+        return await asyncio.to_thread(fn, *args)
+
+    @staticmethod
+    def _optional_text(frame: RpcFrame, key: str) -> str | None:
+        value = frame.payload.get(key)
+        if value is not None and not isinstance(value, str):
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must be a string")
+        return value
+
+    def _session_specs(self, session_id: str | None) -> list[dict[str, Any]]:
+        state = self._source_state or self._states.get(session_id or "")
+        specs = state.config.get("task_specs") if state is not None else None
+        return [dict(s) for s in specs or () if isinstance(s, Mapping)]
+
+    def _spec_for(self, task_name: str, env_cfg_type: str | None, action_type: str | None) -> dict[str, Any]:
+        return dict(
+            _call_describe_task_compat(self._handler.describe_task, task_name, env_cfg_type, action_type)
+        )
+
+    def _derived_doc(
+        self,
+        session_id: str | None,
+        task_name: str | None,
+        env_cfg_type: str | None,
+        action_type: str | None,
+    ) -> str:
+        specs = (
+            [self._spec_for(task_name, env_cfg_type, action_type)]
+            if task_name is not None
+            else distinct_specs(self._session_specs(session_id))
+        )
+        return render_doc(
+            capabilities=self._handler.get_capabilities(),
+            task_specs=specs,
+            robot=robot_description(specs[0]) if specs else None,
+        )
+
+    def _derived_robot(self, session_id: str | None, env_cfg_type: str | None) -> dict[str, Any]:
+        specs = self._session_specs(session_id) if env_cfg_type is None else []
+        if not specs:
+            task_ids = (self._handler.get_capabilities() or {}).get("task_ids") or []
+            if not task_ids:
+                raise SandboxError(ErrorCode.TASK_NOT_FOUND, "no task is available to describe the robot")
+            specs = [self._spec_for(str(task_ids[0]), env_cfg_type, None)]
+        return dict(robot_description(specs[0]))
+
     @staticmethod
     def _require_session_id(frame: RpcFrame) -> str:
         sid = frame.payload.get("session_id") or frame.session_id
@@ -959,27 +1026,39 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INVALID_FRAME, "describe_task requires 'task_name'")
             env_cfg_type = frame.payload.get("env_cfg_type")
             action_type = frame.payload.get("action_type")
-            if getattr(self._handler, "describe_task_on_main_thread", False):
-                res = dict(
-                    await self._call_sim(
-                        _call_describe_task_compat,
-                        self._handler.describe_task,
-                        task_name,
-                        env_cfg_type,
-                        action_type,
-                    )
+            res = dict(
+                await self._describe(
+                    _call_describe_task_compat,
+                    self._handler.describe_task,
+                    task_name,
+                    env_cfg_type,
+                    action_type,
                 )
-            else:
-                res = dict(
-                    await asyncio.to_thread(
-                        _call_describe_task_compat,
-                        self._handler.describe_task,
-                        task_name,
-                        env_cfg_type,
-                        action_type,
-                    )
-                )
+            )
             return self._reply(frame, MessageType.DESCRIBE_TASK_RESULT.value, res)
+
+        if mtype == MessageType.GET_DOC.value:
+            task_name, env_cfg_type, action_type = (
+                self._optional_text(frame, key)
+                for key in ("task_name", "env_cfg_type", "action_type")
+            )
+            get_doc = getattr(self._handler, "get_doc", None)
+            if callable(get_doc):
+                text = await self._describe(get_doc, task_name, env_cfg_type, action_type)
+            else:
+                text = await self._describe(
+                    self._derived_doc, frame.session_id, task_name, env_cfg_type, action_type
+                )
+            return self._reply(frame, MessageType.GET_DOC_RESULT.value, {"text": str(text)})
+
+        if mtype == MessageType.GET_ROBOT_DESCRIPTION.value:
+            env_cfg_type = self._optional_text(frame, "env_cfg_type")
+            describe_robot = getattr(self._handler, "get_robot_description", None)
+            if callable(describe_robot):
+                res = await self._describe(describe_robot, env_cfg_type)
+            else:
+                res = await self._describe(self._derived_robot, frame.session_id, env_cfg_type)
+            return self._reply(frame, MessageType.GET_ROBOT_DESCRIPTION_RESULT.value, dict(res))
 
         if mtype == MessageType.CREATE_SESSION.value:
             params = dict(frame.payload)

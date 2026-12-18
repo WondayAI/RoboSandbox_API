@@ -571,43 +571,49 @@ async def test_rpc_client_fails_fast_on_graceful_ws_close_1001() -> None:
         await env.close()
 
 
-def test_pool_zero_action_supports_schema_v2_fields_and_tools_rejects_malformed_numbers() -> None:
-    """Verify pool hold actions use field shapes and
-    RoboSandboxAdapter.act() returns a recoverable tool error on malformed LLM arrays.
+def test_pool_default_action_holds_readings_and_tools_reject_malformed_numbers() -> None:
+    """Pool hold actions follow the action spec, and RoboSandboxAdapter.act()
+    returns a recoverable tool error on malformed model arrays.
     """
+    import numpy as np
+
     from demos.common.robot_harness import RoboSandboxAdapter
-    from robosandbox_api.base_env.rpc.pool import _zero_action_from_schema
+    from robosandbox_api import field_spec, gripper_spec, pose_spec
+    from robosandbox_api.base_env.rpc.pool import _default_action
     from tests.fake_env import FakeRobotEnv
 
-    schema_v2 = {
-        "version": "v2.0",
-        "fields": {
-            "right_ee_pose": {"shape": [7], "representation": "pos_quat_wxyz"},
-            "right_ee_aperture": {"shape": [1]},
-            "base_twist_b": {"shape": [3]},
-        },
+    spec = {
+        "right_arm": {"ee_pose": pose_spec("base", mode="absolute")},
+        "right_ee": {"joint_state": gripper_spec(mode="absolute")},
+        "left_arm": {"ee_pose": pose_spec("base", mode="absolute")},
+        "base": {"twist": field_spec(3, frame="base", mode="velocity")},
     }
     obs = {
         "state": {
-            "right_ee_pose": [0.4, -0.2, 0.9, 1.0, 0.0, 0.0, 0.0],
-            "right_ee_aperture": [0.85],
-            "base_twist_b": [0.5, 0.0, 0.1],
+            "right_arm": {"ee_pose": [0.4, -0.2, 0.9, 1.0, 0.0, 0.0, 0.0]},
+            "right_ee": {"joint_state": [0.85]},
+            "base": {"twist": [0.5, 0.0, 0.1]},
         }
     }
-    import numpy as np
-
-    act = _zero_action_from_schema(schema_v2, obs)
-    assert set(act.keys()) == {"right_ee_pose", "right_ee_aperture", "base_twist_b"}
-    assert np.allclose(act["right_ee_pose"], [0.4, -0.2, 0.9, 1.0, 0.0, 0.0, 0.0])
-    assert np.allclose(act["right_ee_aperture"], [0.85])
-    # base_twist_b must zero out velocity even if obs had non-zero twist
-    assert np.allclose(act["base_twist_b"], [0.0, 0.0, 0.0])
+    act = _default_action(spec, obs)
+    assert {part: set(fields) for part, fields in act.items()} == {
+        part: set(fields) for part, fields in spec.items()
+    }
+    assert np.allclose(act["right_arm"]["ee_pose"], [0.4, -0.2, 0.9, 1.0, 0.0, 0.0, 0.0])
+    assert np.allclose(act["right_ee"]["joint_state"], [0.85])
+    # Without a reading, an absolute pose falls back to the identity pose.
+    assert np.allclose(act["left_arm"]["ee_pose"], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    # Velocity commands stop the base even while it moves.
+    assert np.allclose(act["base"]["twist"], [0.0, 0.0, 0.0])
+    with pytest.raises(SandboxError) as err:
+        _default_action(None, obs)
+    assert err.value.code is ErrorCode.INVALID_ACTION
 
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="joint")
         rst = env.reset(seeds=[0])
         tools = RoboSandboxAdapter(env, reset_result=rst)
-        bad = tools.act(delta={"left_arm_joint_state": [[0.1, 0.2], 0.3]})  # type: ignore[dict-item]
+        bad = tools.act(delta={"left_arm": {"joint_state": [[0.1, 0.2], 0.3]}})  # type: ignore[dict-item]
         assert bad.ok is False
         assert "expects numeric floats" in bad.data["error"]
 

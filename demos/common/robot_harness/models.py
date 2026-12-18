@@ -78,26 +78,26 @@ class MockReActModel:
                 "<tool_call>\n<function=observe>\n</function>\n</tool_call>"
             )
         if turn_idx < 2 + self.action_turns:
-            # Parse discovered action keys from turn-0 describe_robot response.
-            action_key = "left_arm_joint_state"
+            # Use the first action path from the turn-0 describe_robot response.
+            path = "left_arm/joint_state"
             dim = 6
             for msg in messages:
                 if msg.role == "tool" and msg.tool_name == "describe_robot":
                     try:
-                        info = json.loads(msg.text)
-                        ak = info.get("action_keys") or {}
-                        if ak:
-                            action_key = next(iter(ak.keys()))
-                            dim = int(ak[action_key])
+                        paths = json.loads(msg.text).get("action_paths") or {}
+                        if paths:
+                            path = next(iter(paths))
+                            dim = int(paths[path])
                     except ValueError:
                         pass
             step_delta = [0.0] * dim
             if dim > 0:
                 step_delta[0] = round(0.01 * (turn_idx - 1), 4)
+            part, field = path.split("/", 1)
             return (
-                f"<think>Execute small motion step {turn_idx - 1} using {action_key}.</think>\n"
+                f"<think>Execute small motion step {turn_idx - 1} using {path}.</think>\n"
                 "<tool_call>\n<function=act>\n"
-                f"<parameter=delta>{json.dumps({action_key: step_delta})}</parameter>\n"
+                f"<parameter=delta>{json.dumps({part: {field: step_delta}})}</parameter>\n"
                 "<parameter=steps>1</parameter>\n"
                 "</function>\n</tool_call>"
             )

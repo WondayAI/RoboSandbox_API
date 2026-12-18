@@ -2,13 +2,15 @@
 
 The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the six methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
 
-[Call order](#call-order) · [Slot order](#slot-order) · [Data formats](#data-formats) · [Robot schemas for future integrations](#robot-schemas-for-future-integrations) · [Session properties](#session-properties) · [Two-slot example](#two-slot-example) · [Errors](#errors)
+[Call order](#call-order) · [Slot order](#slot-order) · [Data formats](#data-formats) · [Robot Data Format v2.0](#robot-data-format-v20) · [Session properties](#session-properties) · [Two-slot example](#two-slot-example) · [Errors](#errors)
 
 | Consumer call | Provider method | Result |
 | --- | --- | --- |
 | [`health()`](#health) | `_on_health` | `HealthStatus` |
 | [`capabilities()`](#capabilities) | **Required** · `capabilities` | `Capabilities` |
 | [`describe_task()`](#describe_task) | **Required** · `describe_task` | `TaskSpec` |
+| [`get_robot_description()`](#get_robot_description) | `_on_get_robot_description` | `RobotDescription` |
+| [`get_doc()`](#get_doc) | `_on_get_doc` | `str` |
 | [`create_session()`](#create_session) | **Required** · `_on_create_session` | `CreateSessionResult` |
 | [`reset()`](#reset) | **Required** · `_on_reset` | `ResetResult` |
 | [`step()`](#step) | **Required** · `_on_step` | `StepResult` |
@@ -27,6 +29,7 @@ For a first implementation, follow the [Provider tutorial](provider-guide.md). T
 
 ```text
 health() / capabilities() / describe_task()      inspect before reserving slots
+get_doc() / get_robot_description()              read the formats, calls and robot
 create_session()                                 reserve slots
     reset()                                      start a batch
         step() / step_chunk()                    advance the robots
@@ -60,7 +63,7 @@ Let `N` be the number of slots, `M` the number selected by a reset or observatio
 | `intermediate_observations` | `[time][slot]` | `[2][1]` is the frame for slot 1 after the third step. |
 | `reset(env_ids=[2, 0])` or `observe(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `step` still uses all `N` slots in session order. |
 
-Even with one slot, keep the outer list. In `[{"delta_cm": [1]}]` the outer list selects the slot and the inner list holds the single value of `delta_cm`. See the [two-slot example](#two-slot-example) for a partial reset.
+Even with one slot, keep the outer list. In `[{"arm": {"joint_state": [0.01]}}]` the outer list selects the slot, the dictionary maps the part `arm` to its field `joint_state` and the inner list holds that field's values. See the [two-slot example](#two-slot-example) for a partial reset.
 
 ## Inspect a benchmark
 
@@ -78,7 +81,7 @@ Takes no arguments. The default hook reports the local environment's state. An a
 | `ok`, `ready` | `bool` each | Both are `True` until `close()` and `False` afterwards. |
 | `status` | `str` | `"ready"` or `"closed"` by default. |
 | `active_session_id` | `str` or `None` | Current reservation, if any. |
-| `protocol_version` | `str` | `PROTOCOL_VERSION`, currently `"2.0"`. |
+| `protocol_version` | `str` | `PROTOCOL_VERSION`, currently `"3.0"`. |
 | `details`, `server_instance_id`, `uptime_s` | `dict[str, Any]`, `str`, `float` | Optional diagnostics, server identifier and uptime in seconds. |
 
 `health()` returns a copy of the hook result. A custom hook can start with `super()._on_health()` to retain the defaults.
@@ -89,7 +92,7 @@ Takes no arguments. The default hook reports the local environment's state. An a
 capabilities() -> Capabilities
 ```
 
-Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "2.0", "task_ids": ["reach_target"], "max_slots": 1}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_observe", False)` to check a feature.
+Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "3.0", "task_ids": ["reach_target"], "max_slots": 1}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_observe", False)` to check a feature.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
@@ -117,99 +120,118 @@ Implement this method directly. Pass a `task_name` from `task_ids`, an optional 
 
 | Output | Type | Meaning |
 | --- | --- | --- |
+| `data_format_version` | `str` | `DATA_FORMAT_VERSION`, currently `"v2.0"`. |
 | `task_name`, `task_id`, `instruction` | `str` each | Task name, identifier and public goal. |
-| `max_steps`, `control_hz` | `int`, `float` | Default control-step budget and control frequency in Hz. |
-| `robot`, `embodiment`, `is_mobile` | `str`, `str`, `bool` | Robot configuration, embodiment and whether the base moves. Declare mobility per slot. |
-| `cameras` | `list[str]` | Camera names used under `vision`. |
-| `action_schema` | [`ActionSchema`](#action-schema) | Selected action format for this slot. |
-| `action_keys`, `action_schemas` | `dict[str, int]`, `dict[str, ActionSchema]` | Field dimensions and schemas by control mode. |
-| `observation_schema` | [`ObservationSchema`](#observation-schema) | Per-field descriptions for this slot's state and cameras. |
-| `action_space`, `metadata`, `has_articulation` | `dict[str, Any]`, `dict[str, Any]`, `bool` | Provider-specific control details, task metadata and articulation flag. |
+| `max_steps` | `int` | Default control-step budget. |
+| `action_type`, `action_types` | `ActionType`, `list[ActionType]` | Control mode described by `metadata.action_spec` and the modes the task supports. |
+| `metadata` | `EpisodeMetadata` | Timing, `robot_spec`, `state_spec`, `action_spec` and `camera_spec` for this slot. See [specs](#specs). |
+| `extensions` | `dict[str, Any]` | Optional Provider-specific data. Candidates never receive it. |
 
 Run `python demos/consumer/basic/inspect_task.py` to compare the two action modes of the [mock robot](../demos/provider/mock_robot.py). A Provider can raise `TASK_NOT_FOUND` for an unknown task or `UNSUPPORTED_OPERATION` for a configuration it cannot run.
 
-## Data formats
-
-For an existing task, use the schemas returned by [`describe_task()`](#describe_task). For a new robot, see the [recommended robot schemas](#robot-schemas-for-future-integrations) for common field names, units, frames and examples.
-
-### Action schema
-
-An **action** describes one policy decision for one slot. The [slider](../demos/provider/reach_target.py) builds its `ActionSchema` with `build_action_schema("joint", {"delta_cm": 1})`. Below is the complete return value.
+### `get_robot_description()`
 
 ```text
-{
-    "action_type": "joint",
-    "keys": {"delta_cm": 1},
-    "fields": {"delta_cm": {"dim": 1}},
-    "total_dim": 1,
-    "accepts_flat_vector": False
-}
+get_robot_description(env_cfg_type: str | None = None) -> RobotDescription
+_on_get_robot_description(spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]
 ```
 
-| Field | Type | How to use it |
+Describes the robot of the active session, or the robot of `env_cfg_type` using the first advertised task. The default hook builds the result from the slot's `metadata`. Adapters override it to add a parsed URDF.
+
+| Output | Type | Meaning |
 | --- | --- | --- |
-| `action_type` | `"joint"` or `"ee"` | Selects joint or end-effector control. |
-| `keys` | `dict[str, int]` | Each key names an action field. Its positive integer value is the number of components. |
-| `fields` | `dict[str, ActionFieldSpec]` | `dim: int` mirrors `keys[name]`. Other attributes describe how to interpret the values. |
-| `total_dim` | `int` | Sum of the dimensions, `D`. |
-| `accepts_flat_vector` | `bool` | Defaults to `False` in the builder. If enabled, the adapter also accepts a vector of length `D` in its declared order. |
+| `name`, `embodiment`, `is_mobile`, `base_link` | `str`, `str`, `bool`, `str` | Copied from `robot_spec`. `base_link` defines the `base` frame. |
+| `parts` | `dict[str, PartSpec]` | Per part: `kind`, `joint_names` in vector order, `base_link`, `ee_link` and `tcp_link`. |
+| `camera_links` | `dict[str, str]` | Camera name to the link it is mounted on, from `camera_spec[cam].mount_link`. |
+| `control_mapping` | `list[ControlMapping]` | One row per state or action path: `path`, `part`, `field`, `in_state`, `in_action`, component `names`, the part's `joints`, the pose `link`, `frame`, `unit` and action `mode`. Component `i` of a vector belongs to `names[i]`. |
+| `urdf` | `UrdfInfo` | Optional `file`, `robot_name`, `root_link`, `links` and `joints` with type, parent, child, axis, origin, limits and mimic relations. `parse_urdf(path)` builds it. |
 
-The slider accepts `{"delta_cm": [1]}`, `{"delta_cm": [0]}` or `{"delta_cm": [-1]}`. For a robot, consult `env.task_specs[i]["action_schema"]`. The mock robot's joint mode has two six-value arms and two one-value grippers (`D = 14`). Its end-effector mode has two seven-value poses and the same grippers (`D = 16`).
+### `get_doc()`
 
-Providers can pass `fields=...` and `accepts_flat_vector=True` to `build_action_schema`. The helper fills in each `dim` and computes `total_dim`. An invalid mode or nonpositive dimension raises `ValueError`. The adapter still validates the actual action.
+```text
+get_doc(task_name: str | None = None, env_cfg_type: str | None = None,
+        *, action_type: ActionType | None = None) -> str
+_on_get_doc(task_specs: list[TaskSpec], robot: RobotDescription | None) -> str
+```
 
-### Observation schema
+Returns Markdown that explains every observation and action field with its shape, dtype, unit, frame, source or mode, an example action, the robot and control mapping, the conventions and the calls this environment supports. With `task_name` it documents that task. Otherwise it documents the active session or lists the tasks. Adapters override the hook to append benchmark notes through `render_doc(..., notes=...)`.
 
-An `ObservationSchema` describes **one frame from one slot**. Each entry in `state` maps a field name to an `ObservationFieldSpec`. In `vision`, each camera has its own mapping of field names to specs. A field's path in the schema matches its path in the observation.
+## Data formats
 
-| Schema path | Value path | Example from the mock robot |
-| --- | --- | --- |
-| `schema["state"]["left_arm_joint_state"]` | `obs["state"]["left_arm_joint_state"]` | `float32` array of shape `(6,)`, radians |
-| `schema["vision"]["cam_head"]["color"]` | `obs["vision"]["cam_head"]["color"]` | Raw `uint8` RGB array of shape `(24, 24, 3)` |
+Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_VERSION = "v2.0"`). One path names a value everywhere. `state/left_arm/joint_state` is `obs["state"]["left_arm"]["joint_state"]`, it is described by `task_spec["metadata"]["state_spec"]["left_arm"]["joint_state"]` and a recording stores it under the same path. Online data has no time axis. Parts the robot lacks are omitted. The [format reference](#robot-data-format-v20) lists every part and field.
 
-Both action and observation fields can carry the following attributes. Omit unknown attributes. A missing schema gives no guarantee about units or coordinates.
+### Observation
 
-| Attribute | Type | Example or meaning |
-| --- | --- | --- |
-| `dtype`, `semantic` | `str` each | `"float32"`, `"joint_position"` |
-| `unit`, `bounds` | `str`, two floats as a list or tuple, or `None` for bounds | A `"normalized"` gripper target with `[0.0, 1.0]` limits. |
-| `frame`, `representation` | `str` each | `"robot_base"` and `"xyz_wxyz"` mean `[x, y, z, qw, qx, qy, qz]` in robot coordinates. |
-| `shape` | `list[int]` | Observation only. Dimensions of one value, without slot or time axes. |
-| `privileged` | `bool` | Observation only. `True` withholds a field from candidates. See [candidate access](#candidate-access) before setting `False`. |
-
-**Check the frame before replaying a pose.** [RoboDojo](../adapters/robodojo/env.py) uses `env_origin` (world axes relative to a parallel environment's origin). [RoboTwin](../adapters/robotwin/env.py) uses `world`. A matching field name and dimension alone cannot establish that the same numbers describe the same pose.
-
-### Observation and camera frame
-
-`reset`, `step`, `observe` and `step_chunk` return `observations: list[Observation]`. One slider observation after its first move is `{"step": 1, "state": {"position_cm": 1, "target_cm": 3}}`. Robots can also return camera frames.
+`reset`, `step`, `observe` and `step_chunk` return `observations: list[Observation]`. One slider observation after its first move is `{"data_format_version": "v2.0", "time": {"timestamp_ns": …}, "state": {"arm": {"joint_state": [0.01]}}}`.
 
 | `Observation` field | Type | Meaning |
 | --- | --- | --- |
-| `env_idx`, `step` | `int` each | Slot ID and control step since reset. |
-| `data_format_version`, `task_name`, `instruction` | `str` each | Observation format, task and current instruction. The instruction can depend on the selected layout. |
-| `timestamp_ns` | `int` | Observation timestamp in nanoseconds, if available. |
-| `state` | `dict[str, Any]` | Per-slot readings, for example joint positions, gripper openings or end-effector poses. |
+| `data_format_version`, `instruction` | `str` each | Format version and the current instruction. The instruction can depend on the selected layout. |
+| `time` | `TimeInfo` | `timestamp_ns` (required), `action_timestamp_ns` when the action producing this frame was applied, `sim_step` and `sim_time_s`. |
+| `state` | `dict[str, dict[str, Any]]` | Readings by part and field, for example `state["left_arm"]["joint_state"]`. |
 | `vision` | `dict[str, CameraFrame]` | Camera name to frame, for example `obs["vision"]["cam_head"]`. |
-| `extra_info` | `dict[str, Any]` | Optional Provider-specific data. |
+| `privileged_info` | `PrivilegedInfo` | Simulation truth: `vision[cam]["gt_depth"]`, `object_ids` and `object_poses` `(N, 7)` in `env`. Never sent to candidates. |
+| `extensions` | `dict[str, Any]` | Optional Provider-specific data. Never sent to candidates. |
 
 | `CameraFrame` field | Type and shape | Meaning |
 | --- | --- | --- |
-| `color` | RGB `uint8` array `(H, W, 3)` after decoding | A JPEG source or undecoded RPC response can carry `bytes`. |
-| `depth` | `np.ndarray` or `None` | Depth image when collected. Read shape, precision and units from the Provider. |
-| `intrinsics`, `extrinsics`, `distortion` | `np.ndarray` or `None` each | Optional camera calibration. Check the transform direction and frame before use. |
-| `timestamp_ns` | `int` | Capture timestamp in nanoseconds. |
+| `timestamp_ns` | `int` | Capture time in nanoseconds. |
+| `color` | RGB `uint8 (H, W, 3)` after decoding | A JPEG source or undecoded RPC response carries `bytes`. |
+| `depth`, `approximate_depth` | `float32 (H, W)` in m, `uint16 (H, W)` in mm | Collected with `SensorConfig(depth=True)`. |
+| `intrinsics`, `extrinsics` | `(3, 3)`, `(4, 4)` | Collected with `SensorConfig(calibration=True)`. `extrinsics` is the camera pose in `camera_spec[cam].extrinsics_frame` (default `env`) with the OpenCV axes of `intrinsics`: x right, y down, z forward. |
+| `displacement_px`, `indentation` | Provider-defined | Visuotactile sensor readings. |
 
 For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default. For local JPEG output or `decode_images=False`, `decode_obs_images(observations)` converts color bytes to RGB arrays **in place** on the supplied observation or list. Use `clone_data` first if you need the encoded copy.
 
-**Replaying a trajectory?** If it follows the [recommended schemas](#robot-schemas-for-future-integrations), read the policy targets from `action/`. The [dual-arm example](#dual-arm-replay-example) shows how to map them to the active slot's action keys. The [actuator logs](#actuator-commands-and-timing) in `command/` capture what the controller sent to the motors.
+### Specs
+
+`TaskSpec.metadata` describes one slot. A recording stores the same dictionary once per episode under `metadata/`.
+
+| `metadata` field | Type | Meaning |
+| --- | --- | --- |
+| `frequency_hz`, `physics_dt_s`, `decimation` | `float`, `float`, `int` | Control rate, physics step in seconds and physics steps per control step. |
+| `robot_spec` | `RobotSpec` | `name`, `embodiment`, `is_mobile`, `base_link` and `parts`. Each part has a `kind` and its `joint_names` in vector order. |
+| `state_spec` | `dict[str, dict[str, FieldSpec]]` | Required. One entry per `state/{part}/{field}` the slot reports. |
+| `action_spec` | `dict[str, dict[str, ActionFieldSpec]]` | The fields of one action in the session's `action_type`, in declaration order. |
+| `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, `extrinsics_frame`, `distortion_model`, `distortion_coefficients` and `reference_color`. |
+
+| `FieldSpec` attribute | Type | Meaning |
+| --- | --- | --- |
+| `shape`, `dtype` | `list[int]`, `str` | Dimensions of one value without slot or time axes, and its element type. |
+| `unit`, `frame` | `str` each | For example `rad`, `m`, `normalized`, and a [frame](#conventions) for poses, twists and wrenches. |
+| `source` | `str` | `measured`, `estimated`, `commanded` or `ground_truth`. |
+| `names` | `list[str]` | Component labels, such as joint names in vector order. |
+| `bounds` | Two floats or two lists | Lower and upper limits, overall or per component. |
+| `description`, `privileged` | `str`, `bool` | Free text, and `True` to withhold a field from candidates. |
+| `mode` | `str` | Action fields only: `absolute` target, `delta` from the current value or `velocity`. |
+
+Providers build fields with `field_spec`, `joint_spec`, `pose_spec` and `gripper_spec`. For example, `joint_spec(names, source="measured")` describes a measured `joint_state` in radians and `pose_spec("base", mode="absolute")` a pose target in the base frame.
+
+### Actions
+
+An action for one slot maps parts to fields: `{"left_arm": {"joint_state": [...]}, "left_ee": {"joint_state": [1.0]}}`. Every field in the slot's `action_spec` is required. Flat vectors, flat keys such as `left_arm_joint_state`, unknown fields, wrong sizes and non-finite values raise `INVALID_ACTION`. Providers validate with `check_action(action, action_spec)`, which returns `float64` arrays in spec order. Bounds are left to the Provider.
+
+An absolute action field and the state field at the same path share shape, unit and frame, so a reading can be sent back as a target.
+
+| Helper | Use |
+| --- | --- |
+| `hold_action(obs, action_spec)` | Keep the robot where it is. Absolute fields copy the reading at the same path. Delta and velocity fields are zero. Raises `ValueError` when a reading is missing. |
+| `flatten_action(action, spec)`, `unflatten_action(vector, spec)`, `action_dim(spec)` | Convert between an action and a `float64` vector in spec order. |
+| `iter_fields(spec)`, `get_field(data, path)` | Walk `(part, field, field_spec)` in order, or read `"state/left_arm/joint_state"`. |
+
+The slider accepts `{"arm": {"joint_state": [0.01]}}`, `[0.0]` or `[-0.01]` in meters (`mode="delta"`). The mock robot's joint mode has two six-value arms and two one-value grippers (`action_dim == 14`). Its end-effector mode has two seven-value poses and the same grippers (`16`).
+
+**Check the frame before replaying a pose.** Both bundled adapters report and accept poses in `env`. [RoboDojo](../adapters/robodojo/env.py) subtracts each parallel environment's origin from the world pose. [RoboTwin](../adapters/robotwin/env.py) runs one scene, so its world frame is `env`. A matching path and size alone cannot establish that the same numbers describe the same pose.
 
 ### Candidate access
 
-The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the last delivered observations. `observe()` asks the Provider for a current snapshot. `get_obs()` belongs to the link API.
+The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the last delivered observations and `observe()` asks the Provider for a current snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
 
-- **Providers** declare `is_mobile` and the relevant `frame` on each slot's `TaskSpec`. For an otherwise public field derived from simulation ground truth, set `privileged=True`. Only set `privileged=False` after confirming the deployed robot can produce an equivalent reading at decision time. The field allowlist and sensor grants still apply.
-- **Examiners** select RGB cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and authorized for the candidate. For moving robots, check whether world-frame poses or moving camera transforms would reveal the base pose.
-- **Candidates** can receive approved readings such as joint positions, wheel encoders and body-frame poses. The [shared policy](../src/robosandbox_api/access/policy.py) filters the initial snapshot, later frames, intermediate frames, `infos[i]["final_observation"]` and per-slot schema descriptions. Simulation truth such as `base_pose_env` and the current backend's `wheel_slip_ratio`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
+- **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
+- **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.
+- **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `base`, `heading`, `ee`, `tcp`, `camera` or `odom` pass, because a pose fixed to the scene reveals where the robot is. Camera `extrinsics` follow the same rule through `extrinsics_frame`. Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
+
+The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules to the initial snapshot, later frames, intermediate frames, `infos[i]["final_observation"]` and each slot's `TaskSpec`. `privileged_info`, `extensions`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
 
 ## Reserve slots
 
@@ -267,7 +289,7 @@ The Consumer calls `env.create_session(tasks="reach_target", terminate_on_succes
 }
 ```
 
-The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"task_names": ["reach_target"], "num_envs": 1, "task_spec": spec}`, where `spec` comes from `describe_task`. The Consumer also gets a generated `session_id`, the resolved `task_specs` and `action_schema`, and the session settings listed below.
+The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"task_names": ["reach_target"], "num_envs": 1, "task_spec": spec}`, where `spec` comes from `describe_task`. The Consumer also gets a generated `session_id`, the resolved `task_specs` and `action_spec`, and the session settings listed below.
 
 </details>
 
@@ -280,16 +302,16 @@ The slider advertises no reward modes, so `reward_mode` is absent. The hook retu
 | `sensors`, `action_type` | `dict[str, bool]`, `ActionType` | Default to the resolved sensor settings and requested mode. |
 | `auto_reset`, `terminate_on_success` | `bool` each | Default to the requested flags. |
 | `task_specs`, `task_spec` | `list[TaskSpec]`, `TaskSpec` | Provider or resolved below. The singular form defaults to the first slot. |
-| `action_schema` | `ActionSchema` | Explicit session schema or the first slot's resolved schema, when available. |
+| `action_spec` | `ActionSpec` | The hook's explicit `action_spec`, otherwise the first slot's `metadata.action_spec`, when available. |
 | `max_steps_per_env` | `list[int]` | Optional effective limit for each slot. |
-| `is_heterogeneous`, `is_mobile`, `supports_independent_reset` | `bool` each | Optional Provider flags for mixed tasks, mobility and partial resets. |
+| `is_heterogeneous`, `supports_independent_reset` | `bool` each | Optional Provider flags for mixed tasks and partial resets. |
 | `latency_ms` | `float` | Optional elapsed milliseconds. |
 
-**How `BaseEnv` resolves missing schemas**
+**How `BaseEnv` resolves missing specs**
 
-1. Use a nonempty `task_specs` list. Otherwise repeat `task_spec` across slots, or look up each distinct entry of `task_names` with `describe_task`. A failed lookup can leave the session without specs.
-2. Prefer an explicit `action_schema` with nonempty `keys`. Otherwise try the first slot's `action_schema`, then `action_schemas[action_type]`, then build a schema from `action_keys`.
-3. For different robots or tasks, use `env.task_specs[i]` for slot `i`. A session-level schema alone may describe only slot 0.
+1. Use a nonempty `task_specs` list. Otherwise repeat `task_spec` across slots, or look up each distinct entry of `task_names` with `describe_task` and the session's `action_type`. A failed lookup can leave the session without specs.
+2. Use a nonempty `action_spec` from the hook. Otherwise use the first slot's `metadata.action_spec`.
+3. For different robots or tasks, use `env.task_specs[i]["metadata"]["action_spec"]` for slot `i`. The session-level `action_spec` describes slot 0.
 
 ### Session properties
 
@@ -299,7 +321,7 @@ Read these attributes without parentheses. `finish()` and `abort()` leave them i
 | --- | --- | --- |
 | `env.session_id` | `str` | `None` |
 | `env.action_type` | Requested `ActionType` | `None` |
-| `env.action_schema` | Copy of the resolved `ActionSchema` or `None` | `None` |
+| `env.action_spec` | Copy of slot 0's `ActionSpec` or `None` | `None` |
 | `env.task_specs` | Tuple of copied `TaskSpec` dictionaries in slot order, empty if unresolved | `()` |
 
 ## Run a batch
@@ -344,7 +366,8 @@ For the slider, `env.reset()` calls `_on_reset(sid, {"record_video": False, "har
 ```text
 {
     "session_id": "sess-…", "batch_id": "batch-…", "episode_id": "…",
-    "observations": [{"step": 0, "state": {"position_cm": 0, "target_cm": 3}}]
+    "observations": [{"data_format_version": "v2.0", "time": {"timestamp_ns": …},
+                      "state": {"arm": {"joint_state": [0.0]}}}]
 }
 ```
 
@@ -357,13 +380,14 @@ step(actions: Any, *, session_id: str | None = None,
 _on_step(session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Pass a list of `N` [actions](#action-schema), one per slot. `BaseEnv` forwards `actions` unchanged. A named action typically maps each field to a list or one-dimensional array. Some adapters also accept dense arrays. For example, RoboDojo accepts a `(N, D)` array. RoboTwin expects a one-element outer list.
+Requires an active batch. Pass a list of `N` [actions](#actions), one per slot. `BaseEnv` forwards `actions` unchanged. Each action maps parts to fields, as declared by that slot's `action_spec`. RoboTwin expects a one-element outer list.
 
-**Example** · After a reset, the slider call `env.step([{"delta_cm": [1]}])` returns this `StepResult`.
+**Example** · After a reset, the slider call `env.step([{"arm": {"joint_state": [0.01]}}])` returns this `StepResult`.
 
 ```text
 {
-    "observations": [{"step": 1, "state": {"position_cm": 1, "target_cm": 3}}],
+    "observations": [{"data_format_version": "v2.0", "time": {"timestamp_ns": …},
+                      "state": {"arm": {"joint_state": [0.01]}}}],
     "step_counts": [1],
     "rewards": [0.0],
     "terminated": [False],
@@ -384,7 +408,7 @@ Requires an active batch. Pass a list of `N` [actions](#action-schema), one per 
 | `infos` | `list[dict[str, Any]]` | Optional Provider details. When available, `infos[i]["final_observation"]` holds a terminal frame, for example before auto-reset. |
 | `task_names`, `session_id`, `batch_id`, `latency_ms` | `list[str]`, `str`, `str`, `float` | Optional slot names, IDs and elapsed milliseconds. |
 
-The hook supplies the step fields. `BaseEnv` updates its snapshot and returns a copy. It does not add IDs, calculate rewards or infer done flags for a step. Validate slot count, keys, dimensions, bounds and finite values before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
+The hook supplies the step fields. `BaseEnv` updates its snapshot and returns a copy. It does not add IDs, calculate rewards or infer done flags for a step. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
 
 ### `step_chunk()`
 
@@ -396,7 +420,7 @@ _on_step_chunk(session_id: str, action_chunks: Any, *, batch_id: str | None = No
                return_intermediate_obs: bool = False) -> dict[str, Any]
 ```
 
-Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.step_chunk([[a, b, c]])`. RoboDojo also accepts a `(N, K, D)` array. Set `return_intermediate_obs=True` to request frames after each step.
+Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.step_chunk([[a, b, c]])`. Set `return_intermediate_obs=True` to request frames after each step.
 
 The Provider returns the [`StepResult`](#step) fields for the last step plus the following fields. Early stops and cancellation can shorten the sequence.
 
@@ -451,27 +475,27 @@ is_cancel_requested() -> bool
 
 ### Two-slot example
 
-Run this from the repository root after `python -m pip install -e .`. The [mock robot](../demos/provider/mock_robot.py) accepts its current joint readings as hold targets and scores the fraction of the four-step budget used.
+Run this from the repository root after `python -m pip install -e .`. The [mock robot](../demos/provider/mock_robot.py) accepts its current readings as hold targets and scores the fraction of the four-step budget used.
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
-from robosandbox_api import open_source
+from robosandbox_api import hold_action, open_source
 
 with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks=["align_blocks", "cover_blocks"], max_steps=4)
     try:
         start = env.reset()
-        holds = []
-        for spec, obs in zip(env.task_specs, start["observations"]):
-            keys = spec["action_schema"]["keys"]
-            holds.append({k: obs["state"][k] for k in keys})
+        holds = [
+            hold_action(obs, spec["metadata"]["action_spec"])
+            for spec, obs in zip(env.task_specs, start["observations"])
+        ]
 
         result = env.step_chunk(
             [[a, a, a] for a in holds], return_intermediate_obs=True
         )
         assert result["executed_steps"] == [3, 3]
         assert result["chunk_rewards"] == [0.75, 0.75]
-        assert result["intermediate_observations"][2][1]["step"] == 3
+        assert result["intermediate_observations"][2][1]["time"]["sim_step"] == 3
 
         partial = env.reset(env_ids=[1])
         assert partial["batch_id"] == start["batch_id"]
@@ -607,172 +631,152 @@ Catch `SandboxError` and inspect `exc.code` (an `ErrorCode`), `exc.message` and 
 | `SLOT_BUSY` | Another session is active | Release your own session or choose a free instance. |
 | `SESSION_NOT_FOUND` | Missing or mismatched session, or environment already closed | Use the current session or open a fresh environment. |
 | `STALE_EPISODE` | No current batch, old batch ID or expired episode | Check the last reset, finish or abort. A candidate needs a fresh link after a reset. |
-| `INVALID_ACTION` | Wrong slot count, missing field, bad shape or invalid value | Compare each action with that slot's `action_schema`. |
+| `INVALID_ACTION` | Wrong slot count, missing field, flat vector, bad shape or invalid value | Compare each action with that slot's `action_spec`, or call `get_doc()`. |
 | `UNSUPPORTED_OPERATION` | Unavailable sensor, reward mode or optional hook | Check `capabilities()` and the Provider's supported combinations. |
 
 For training, inspect `fault_owner`, `retryable` and `has_valid_reward` before using a failed rollout. See [error definitions](../src/robosandbox_api/base_env/errors.py) and [parallel rollouts](../demos/consumer/rl/parallel_rollouts.py).
 
-## Robot schemas for future integrations
+## Robot Data Format v2.0
 
-> **Design reference for future integrations.** Providers can use these recommended field names, shapes, units and coordinate frames when adding a robot or recording an episode. Choose the fields your hardware and controller support. `BaseEnv` leaves these choices to the Provider.
+This is the full vocabulary shared by observations, actions, specs and recordings. Providers choose the parts and fields their hardware and controller support and declare them in [`metadata`](#specs). Consumers read the declarations with [`describe_task()`](#describe_task), [`get_doc()`](#get_doc) or [`get_robot_description()`](#get_robot_description).
 
-**Using an existing environment?** Start with [`describe_task()`](#describe_task) and check `env.task_specs[i]` for each slot. The RPC `protocol_version` and the observation's `data_format_version` are independent. The [RoboDojo](../adapters/robodojo/env.py) and [RoboTwin](../adapters/robotwin/env.py) adapters use separate arm fields. `BaseEnv` does not convert between layouts automatically. See [how to map a recorded action to those fields](#dual-arm-replay-example).
+The RPC `protocol_version` (`"3.0"`) and the data's `data_format_version` (`"v2.0"`) are independent.
 
-[Robot types](#choose-a-robot-type) · [Joints and poses](#joints-grippers-and-poses) · [Mobile bases and humanoids](#mobile-bases-and-humanoids) · [Cameras](#cameras-and-calibration) · [Commands](#actuator-commands-and-timing) · [Examples](#single-arm-provider-example)
+[Tree](#data-tree) · [Parts and fields](#parts-and-fields) · [Conventions](#conventions) · [Robot types](#choose-a-robot-type) · [Examples](#single-arm-provider-example)
+
+### Data tree
+
+A recording stores one episode. Each per-frame array gains a leading time axis `T`: `state/left_arm/joint_state` has shape `(6,)` online and `(T, 6)` in a recording.
+
+```text
+data_format_version          "v2.0"
+instruction                  task instruction
+metadata/                    once per episode, TaskSpec.metadata online
+    frequency_hz, physics_dt_s, decimation
+    robot_spec               required: structure, parts, joint names and order, reference links
+    state_spec               required: dimensions, units, frames and sources of state/
+    action_spec              dimensions, modes, frames and units of action/
+    camera_spec/{cam}/       sensor_type, shape, mount_link, extrinsics_frame,
+                             distortion_model, distortion_coefficients, reference_color
+time/                        timestamp_ns (required), action_timestamp_ns, sim_step, sim_time_s
+vision/{cam}/                timestamp_ns, color, depth, approximate_depth,
+                             intrinsics, extrinsics, displacement_px, indentation
+state/{part}/{field}         readings
+action/{part}/{field}        policy targets
+privileged_info/             vision/{cam}/gt_depth, object_ids, object_poses [N, 7]
+extensions/                  Provider-specific data
+```
+
+Camera names are `cam_head`, `cam_chest`, `cam_top`, `cam_third_view` and `cam_wrist`, `cam_left_wrist` or `cam_right_wrist`. Visuotactile sensors are `cam_{side}tactile_pad_0`, `cam_{side}tactile_pad_1` and `cam_{side}tactile_{thumb,index,middle,ring,little,palm}`, where `{side}` is empty, `left_` or `right_`. A recording can store `color` as JPEG or MP4.
+
+### Parts and fields
+
+`arm` and `ee` take an optional `left_` or `right_` prefix. `leg` and `foot` require one. `base`, `torso`, `head` and `locomotion` have none. `state_spec` and `action_spec` accept only these names. A [candidate](#candidate-access) never receives any other state.
+
+| Part | State fields | Action fields |
+| --- | --- | --- |
+| `arm` | `joint_state`, `joint_vel`, `joint_effort`, `ee_pose`, `tcp_pose`, `ee_wrench` | `joint_state`, `ee_pose`, `tcp_pose` |
+| `ee` | `joint_state`, `joint_vel`, `joint_pos` `[M, 3]`, `fingertip_pose` `[F, 7]`, `contact` `bool [R]`, `normal_force` | `joint_state` |
+| `base` | `pose` relative to `odom`, `twist` in base axes | `pose`, `twist` with K = 2, 3 or 6 components named in `names` |
+| `torso` | `joint_state`, `pose`, `lift`, `pitch` | `joint_state`, `pose`, `lift`, `pitch` |
+| `head` | `joint_state`, `pose` | `joint_state`, `pose` |
+| `left_leg`, `right_leg` | `joint_state` | `joint_state` |
+| `left_foot`, `right_foot` | `ee_pose`, `contact` | `ee_pose` |
+| `locomotion` | `pelvis_height`, `gait_mode` | `velocity` `[vx, vy, yaw_rate]` in `heading`, `pelvis_height`, `body_rpy`, `gait_mode` (`stand`, `walk` or `run`) |
+
+`joint_state` is a position vector in the order of `names`, in rad for revolute and m for prismatic joints. A gripper's `ee/joint_state` is one normalized opening and a dexterous hand's is one angle per finger joint. Each action field declares `mode`: an `absolute` target, a `delta` from the current value or a `velocity`.
+
+### Conventions
+
+- `pose` = `[x, y, z, qw, qx, qy, qz]` with translation in m. `twist` = `[vx, vy, vz, wx, wy, wz]`. `wrench` = `[fx, fy, fz, tx, ty, tz]`. Units are SI unless a field states otherwise.
+- Frames are `env` (the task environment's fixed origin), `odom` (fixed at the first base pose, horizontal), `base` (moves with the robot), `heading` (follows only the base yaw), `ee`, `tcp` and `camera`.
+- Part poses default to `base`. `base/pose` defaults to `odom`, `base/twist` to the base axes and `locomotion` commands to `heading`. Each field states its `frame` in `state_spec` or `action_spec`.
+- Gripper `joint_state`: 0 is closed and 1 fully open. Dexterous hand `joint_state`: rad.
+- Camera `extrinsics` is the 4x4 camera pose in `extrinsics_frame` with OpenCV axes. `intrinsics` is the 3x3 pinhole matrix.
+
+**Timing.** `metadata` records `frequency_hz`, `physics_dt_s` and `decimation`, with `frequency_hz = 1 / (physics_dt_s * decimation)`. Each frame records `time/timestamp_ns`, and simulators add `sim_step` (physics steps since reset) and `sim_time_s`. A recording at every physics step sets `decimation = 1`. Controller-side logs such as actuator commands for system identification belong under `extensions/` with Provider-defined names.
 
 ### Choose a robot type
 
-A policy reads **state** and **vision** and sends an **action**. The controller turns that request into an actuator **command**. Paths such as `action/joint_pos` identify fields in a recording. If a single-slot environment declares only `joint_pos`, send `env.step([{"joint_pos": targets}])`.
+The outer list in [`step([action])`](#step) selects slots. Each action holds the fields of the slot's `action_spec`.
 
-The tables show one slot at one instant. A recording adds a leading time axis `T` to per-frame arrays. For example, `state/joint_pos` has shape `(D_all,)` online and `(T, D_all)` in a recording. The outer list in [`step([action])`](#step) selects slots.
-
-| Robot | Typical observations | Policy targets |
+| Robot | Typical state | Typical actions |
 | --- | --- | --- |
-| Fixed arm with a gripper | `joint_pos`, `base_ee_pose`, `ee_aperture` | `joint_pos` or `base_ee_pose`, plus `ee_aperture` |
-| Two arms with grippers or hands | One `joint_pos` vector for both arms and fingers, `left_base_ee_pose`, `right_base_ee_pose` | Arm joints or poses, plus aperture per gripper or individual finger targets |
-| Floating hand or UMI | Finger positions, root pose and velocities | `base_ee_pose` or `base_twist_b`, plus grip or finger targets |
-| Wheeled or rail-mounted robot | `base_twist_b`, `wheel_pos`, `wheel_vel`, `odom_pose`, steering if fitted | `base_twist_b` plus arm or head targets where applicable |
-| Humanoid with a walking controller | Joint readings, body velocities, `projected_gravity_b`, foot poses | Upper-body targets plus `base_twist_b`, optionally `base_height`, `torso_rpy`, `gait_mode` |
-| Humanoid with direct joint control | The same readings across the whole body | Full-body `joint_pos`, optionally `joint_vel`, including the legs |
+| Fixed arm with a gripper | `arm/joint_state`, `arm/ee_pose`, `ee/joint_state` | `arm/joint_state` or `arm/ee_pose`, plus `ee/joint_state` |
+| Two arms with grippers or hands | `left_arm/*`, `right_arm/*`, `left_ee/joint_state`, `right_ee/joint_state` | Joint or pose targets per arm, plus an opening per gripper or one angle per hand joint |
+| Wheeled or rail-mounted robot | `base/pose` in `odom`, `base/twist`, plus arm, `torso` and `head` readings | `base/twist`, plus arm, `torso` or `head` targets |
+| Humanoid with a walking controller | Joint readings, `left_foot/ee_pose`, `left_foot/contact`, `locomotion/pelvis_height` | Upper-body targets, plus `locomotion/velocity`, `pelvis_height`, `body_rpy` and `gait_mode` |
+| Humanoid with direct joint control | The same readings across the whole body | Full-body `joint_state` targets, including `left_leg` and `right_leg` |
 
-**Evaluation access.** These tables cover the full environment. Apply [candidate access rules](#candidate-access) to each value and its schema before exposing it through `exam_view` or `link_session`. Keep simulator ground truth such as `base_pose_env`, simulated contacts and the current backend's `wheel_slip_ratio` on the examiner side. Recording a field gives no permission to share it.
-
-### Joints, grippers and poses
-
-Store the following descriptions once per episode in `metadata`. For an online adapter, describe the supported fields through [`TaskSpec`](#describe_task). Document the joint order for each vector so consumers can interpret it.
-
-| Episode description | How to use it |
-| --- | --- |
-| `robot_spec` | `joint_names` orders all `D_all` physical joints, including fingers. Record `joint_units`, limits, `base_link`, quaternion order, end-effector calibration, actuators and mobile base geometry where applicable. |
-| `action_spec` | `joint_names` orders the `D_act` joints targeted by the policy. Record the control mode, target semantics, default frame and supported base motions. |
-| `joint_groups` in either spec | Index that spec's own vector. Use `arm`, `ee`, `left_arm`, `right_arm`, `left_ee`, `right_ee`, `waist`, `torso`, `head`, `leg`, `left_leg` or `right_leg` as applicable. |
-
-The recommended numeric vectors below use `float64` unless indicated. Each pose contains `[x, y, z, qw, qx, qy, qz]` with translation in meters. Prefix `ee_pose`, `base_ee_pose` and `ee_aperture` with `left_` or `right_` for two arms.
-
-| Field | Single-frame shape | Meaning |
-| --- | --- | --- |
-| `state/joint_pos`, `state/joint_vel`, `state/joint_effort` | `(D_all,)` each | Measured position (rad or m), velocity (rad/s or m/s), effort (N·m or N). |
-| `action/joint_pos`, `action/joint_vel` | `(D_act,)` each | Requested positions and optional velocities in action order. |
-| `state/ee_aperture`, `action/ee_aperture` | `(1,)` each | Gripper opening. Targets range from 0 to 1. A measurement can overshoot. |
-| `state/base_ee_pose`, `action/base_ee_pose` | `(7,)` each | Measured or requested end-effector pose in the robot base frame. |
-| `state/ee_pose` | `(7,)` | End-effector pose in the local environment frame. Converting to a base pose requires the transform at that instant. |
-| `state/head_base_pose`, `action/head_base_pose` | `(7,)` each | Measured or requested head pose in the base frame. |
-
-A controller may accept selected `joint_groups` or a hand target such as `right_ee_hand_joints` with one value per finger joint. Resolve each joint to one target. For example, reject a left-arm joint target and a left-hand pose that drive the same arm. Leave leg targets to the walking controller when it controls the legs.
-
-### Mobile bases and humanoids
-
-`N_drive` counts driven wheels or rail axes. `N_steer` counts steering joints. Declare the joint order for each group.
-
-| Field | Single-frame shape | Meaning |
-| --- | --- | --- |
-| `state/base_twist_b`, `action/base_twist_b` | `(3,)` | Measured or requested body-frame `[vx, vy, wz]` at the control point in m/s, m/s and rad/s. |
-| `state/base_lin_vel_b`, `state/base_ang_vel_b` | `(3,)` each | Body-frame linear (m/s) and angular (rad/s) velocity. |
-| `state/wheel_pos`, `state/wheel_vel` | `(N_drive,)` each | Encoder readings in drive order, in rad and rad/s for wheels or m and m/s for rails. |
-| `state/steer_pos`, `state/steer_vel` | `(N_steer,)` each | Steering angles (rad) and rates (rad/s) in steering joint order. |
-| `state/odom_pose`, `state/odom_fused_pose` | `(3,)` each | Encoder or fused odometry `[x, y, yaw]` in m, m and rad relative to the odometry origin. |
-| `state/base_pose_env`, `state/wheel_slip_ratio` | `(7,)`, scalar | Base or pelvis pose in environment coordinates and dimensionless wheel slip. Both use simulation truth in the current backend. |
-| `state/projected_gravity_b`, `state/com_pos_b` | `(3,)` each | Gravity direction (unit vector) and center of mass (m) in the body frame. |
-| `state/left_foot_base_pose`, `state/right_foot_base_pose`, `state/foot_contact` | Two `(7,)` poses and `bool (2,)` | Feet in the base frame and contact flags in left, right order. |
-| `state/root_height`, `action/base_height` | `(1,)` each | Measured and requested pelvis height (m). |
-| `action/torso_rpy`, `action/gait_mode` | `(3,)`, string | Roll, pitch and yaw (rad) and a supported gait such as `stand`, `walk` or `squat`. |
-
-Describe the drive model, wheel radii, drive and steering joint names and control point in `robot_spec.mobile_base`. A differential drive cannot follow an arbitrary lateral request. Use `action_spec.base_capabilities` to describe lateral motion, turning in place and height or torso control.
-
-### Cameras and calibration
-
-Store static calibration under `metadata/camera_spec/<camera>` once per episode. Store images and moving transforms under `vision/<camera>`. Check the transform direction and the camera's reference frame before mapping to the current [`CameraFrame`](#observation-and-camera-frame).
-
-| Camera field | Shape and type | Meaning |
-| --- | --- | --- |
-| `shape`, `intrinsic_matrix` | Three integers, `float64 (3, 3)` | Image size `[H, W, C]` and optional pinhole intrinsics. |
-| `distortion_model`, `distortion_coefficients` | String, `float64 (N_coeff,)` | Lens model and its calibration coefficients. |
-| `color` | `uint8 (H, W, 3)` | RGB pixels online. Recordings can store JPEG bytes or external video. |
-| `depth`, `approximate_depth` | `float32 (H, W)`, `uint16 (H, W)` | Depth in meters and quantized depth in millimeters, respectively. |
-| `extrinsic_matrix`, `extrinsic_base_matrix` | `float64 (4, 4)` each | Camera pose in the local environment or robot base frame, respectively. |
-
-For a moving robot, a camera's environment transform or a pair of base-frame and environment-frame end-effector poses can reveal the robot's absolute pose. Check sensor availability, capture settings and access grants before sharing depth or calibration.
-
-### Actuator commands and timing
-
-For system identification (SysID), record what the controller actually sent at physics step `t`. Pair `command[t]` with `state[t]` at that same step. Never shift the commands to align policy actions with training labels. Keep these logs on the controller side. [`step()`](#step) accepts policy actions and has no separate `command` argument.
-
-| Field under `command/` | Single-frame shape | Meaning |
-| --- | --- | --- |
-| `joint_pos_target`, `joint_vel_target`, `joint_effort_target` | `(D_all,)` each | Physical joint targets in `robot_spec` order after inverse kinematics, interpolation, limits and finger coupling. Units match the corresponding state fields. |
-| `base_twist_cmd`, `base_twist_feasible` | `(3,)` each | Requested body velocity and the velocity after controller limits. |
-| `wheel_vel_target`, `wheel_vel_cmd`, `wheel_effort_ff` | `(N_drive,)` each | Allocated drive velocity, velocity sent after actuator dynamics, and feedforward effort. |
-| `steer_pos_target`, `parking_brake_engaged`, `drive_status` | `(N_steer,)`, `bool (N_drive,)`, `int8` scalar | Steering targets (rad), per-drive brake flags and drive controller status. |
-| `root_vel_target`, `root_pose_target` | `(6,)`, `(7,)` | Floating end-effector velocity and pose targets. Document the frame and velocity component order. |
-
-Use `additional_info/sim_step` (`int64`) and `additional_info/sim_time_s` (`float64`, seconds) for each sample. Store `frequency_hz`, `physics_dt_s` and `decimation` in `metadata` with `robot_spec.actuators` (stiffness, damping, armature, friction, limits and gravity mode). For a recording at every physics step, set `frequency_hz = 1 / physics_dt_s`. One policy step may span several physics steps.
+**Evaluation access.** Apply the [candidate access rules](#candidate-access) before exposing a field through `exam_view` or `link_session`. Recording a field gives no permission to share it.
 
 ### Single-arm Provider example
 
-Suppose a new robot has six rotary arm joints and two coupled rotary gripper joints. Its sensors read eight angles (`D_all = 8`). The policy sends six angles (`D_act = 6`) and one opening, so the complete action has **seven** values. A Provider can describe those fields with the existing Python types.
+Suppose a new robot has six rotary arm joints and a parallel gripper with two coupled fingers. The policy sends six angles and one opening, so the complete action has **seven** values. A Provider declares those fields with the builders.
 
 ```python
-from robosandbox_api import build_action_schema
+from robosandbox_api import action_dim, gripper_spec, joint_spec, pose_spec
 
-angle = {"dtype": "float64", "semantic": "joint_position", "unit": "rad"}
-opening = {"dtype": "float64", "semantic": "gripper", "unit": "normalized"}
-
-action_schema = build_action_schema(
-    "joint",
-    {"joint_pos": 6, "ee_aperture": 1},
-    fields={
-        "joint_pos": angle,
-        "ee_aperture": {**opening, "bounds": [0.0, 1.0]},
+joints = [f"joint{i}" for i in range(1, 7)]
+metadata = {
+    "frequency_hz": 25.0,
+    "physics_dt_s": 0.004,
+    "decimation": 10,
+    "robot_spec": {
+        "name": "my_arm",
+        "embodiment": "single_arm",
+        "is_mobile": False,
+        "base_link": "base_link",
+        "parts": {
+            "arm": {"kind": "arm", "joint_names": joints, "base_link": "base_link", "ee_link": "link6"},
+            "ee": {"kind": "gripper", "joint_names": ["finger_left", "finger_right"]},
+        },
     },
-)
-observation_schema = {
-    "state": {
-        "joint_pos": {**angle, "shape": [8]},
-        "ee_aperture": {**opening, "shape": [1]},
-    }
+    "state_spec": {
+        "arm": {
+            "joint_state": joint_spec(joints, source="measured"),
+            "ee_pose": pose_spec("base", source="estimated"),
+        },
+        "ee": {"joint_state": gripper_spec(source="measured")},
+    },
+    "action_spec": {
+        "arm": {"joint_state": joint_spec(joints, mode="absolute", bounds=[-3.14, 3.14])},
+        "ee": {"joint_state": gripper_spec(mode="absolute")},
+    },
+    "camera_spec": {
+        "cam_head": {"sensor_type": "camera", "shape": [480, 640, 3]},
+        "cam_wrist": {
+            "sensor_type": "camera", "shape": [480, 640, 3],
+            "mount_link": "wrist_camera_link", "extrinsics_frame": "base",
+        },
+    },
 }
-assert action_schema["total_dim"] == 7
+assert action_dim(metadata["action_spec"]) == 7
 ```
 
-Return these two schemas in [`describe_task()`](#describe_task). For this robot, `_on_step` would expand the requested opening into two calibrated finger targets. A recorder could then save all eight entries in `command/joint_pos_target`. The schema builder only describes the action. The Provider implements the conversion.
+Return this dictionary as `metadata` from [`describe_task()`](#describe_task) for `action_type="joint"`. In `_on_step`, call `check_action(actions[i], action_spec)` and expand the opening into two calibrated finger targets. The format describes the action. The Provider implements the conversion.
 
 ### Dual-arm replay example
 
-For an existing adapter, first match **joint names, ordering, units and frames**. Then convert the values for the target slot. The following mappings apply to the bundled arm adapters when the corresponding fields are available.
-
-| Recorded field | Current adapter field | Conversion |
-| --- | --- | --- |
-| `state/joint_pos` | `arm_joint_state` or `left_arm_joint_state` and `right_arm_joint_state` in `obs["state"]` | Select measured joints using `robot_spec.joint_groups`. |
-| `action/joint_pos` | The corresponding arm keys in a joint action | Select targets using `action_spec.joint_groups` and reorder by joint name for the destination. |
-| `ee_aperture` or its left and right variants | `ee_joint_state`, `left_ee_joint_state`, `right_ee_joint_state` | For a one-value gripper, verify the opening convention and send a one-element vector. A dexterous hand needs its own joint mapping. |
-| `base_ee_pose` or its left and right variants | `ee_pose`, `left_ee_pose`, `right_ee_pose` in pose mode | Transform from the base frame to the declared frame. RoboDojo uses `env_origin` and RoboTwin uses `world`. |
-
-Run this from the repository root with the [mock robot](../demos/provider/mock_robot.py). The sample action stores the **right arm first**. Within each arm the joint order matches the destination. The two aperture targets use the same convention as the mock grippers.
+A recording in this format replays path by path when joint names, units and frames match the destination. Otherwise map each component by name. The sample below stores both arms in one vector, **right arm first**, and the [mock robot](../demos/provider/mock_robot.py) expects separate arms. Run it from the repository root.
 
 ```python
-import numpy as np
 from demos.provider.mock_robot import DemoSourceRobotEnv
 from robosandbox_api import open_source
 
-# One frame from action/ and the groups from metadata/action_spec.
-groups = {"right_arm": [0, 1, 2, 3, 4, 5], "left_arm": [6, 7, 8, 9, 10, 11]}
-frame = {
-    "joint_pos": np.array([0.1] * 6 + [-0.2] * 6),
-    "left_ee_aperture": [0.8],
-    "right_ee_aperture": [0.3],
-}
-action = {}
-for side in ("left", "right"):
-    indices = groups[f"{side}_arm"]
-    action[f"{side}_arm_joint_state"] = frame["joint_pos"][indices]
-    action[f"{side}_ee_joint_state"] = frame[f"{side}_ee_aperture"]
+# One recorded frame: both arms in one vector with its joint names, plus two openings.
+names = [f"right_joint{i}" for i in range(1, 7)] + [f"left_joint{i}" for i in range(1, 7)]
+targets = dict(zip(names, [0.1] * 6 + [-0.2] * 6))
+openings = {"left_ee": [0.8], "right_ee": [0.3]}
 
 with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1)
     try:
         env.reset()
-        keys = env.task_specs[0]["action_schema"]["keys"]
-        assert {name: len(value) for name, value in action.items()} == keys
+        action = {
+            part: {"joint_state": openings.get(part) or [targets[n] for n in fields["joint_state"]["names"]]}
+            for part, fields in env.action_spec.items()
+        }
         result = env.step([action])
         print(result["step_counts"])  # [1]
         env.finish()
@@ -780,6 +784,6 @@ with open_source(DemoSourceRobotEnv) as env:
         env.close_session()
 ```
 
-The left arm receives six targets of −0.2 rad and the right arm receives six of 0.1 rad. The mock environment counts the step without simulating joint motion. A real replay also needs the recording's timing and the destination controller's limits.
+The left arm receives six targets of −0.2 rad and the right arm receives six of 0.1 rad. The mock environment counts the step without simulating joint motion. A real replay also needs the recording's timing and the destination controller's limits. When the recorded vector already follows the destination's spec order, `unflatten_action(vector, env.action_spec)` builds the action directly.
 
 [Back to the method index](#baseenv-api-reference) · [Provider tutorial](provider-guide.md) · [Consumer guide](consumer-guide.md) · [Repository home](../README.md)

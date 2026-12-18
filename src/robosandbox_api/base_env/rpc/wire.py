@@ -49,6 +49,10 @@ class MessageType(str, Enum):
     CAPABILITIES_RESULT = "capabilities_result"
     DESCRIBE_TASK = "describe_task"
     DESCRIBE_TASK_RESULT = "describe_task_result"
+    GET_DOC = "get_doc"
+    GET_DOC_RESULT = "get_doc_result"
+    GET_ROBOT_DESCRIPTION = "get_robot_description"
+    GET_ROBOT_DESCRIPTION_RESULT = "get_robot_description_result"
     HEALTH = "health"
     HEALTH_RESULT = "health_result"
     CREATE_SESSION = "create_session"
@@ -85,6 +89,8 @@ REQUEST_RESPONSE_PAIRS: dict[str, str] = {
     MessageType.HELLO.value: MessageType.HELLO_ACK.value,
     MessageType.CAPABILITIES.value: MessageType.CAPABILITIES_RESULT.value,
     MessageType.DESCRIBE_TASK.value: MessageType.DESCRIBE_TASK_RESULT.value,
+    MessageType.GET_DOC.value: MessageType.GET_DOC_RESULT.value,
+    MessageType.GET_ROBOT_DESCRIPTION.value: MessageType.GET_ROBOT_DESCRIPTION_RESULT.value,
     MessageType.HEALTH.value: MessageType.HEALTH_RESULT.value,
     MessageType.CREATE_SESSION.value: MessageType.CREATE_SESSION_RESULT.value,
     MessageType.CLOSE_SESSION.value: MessageType.CLOSE_SESSION_RESULT.value,

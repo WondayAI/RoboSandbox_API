@@ -9,16 +9,15 @@ Run `python -m pip install -e .` from the repository root to try the Source exam
 For a smaller example, try the [slider task](../demos/README.md) first. The example below uses the [two-arm mock robot](../demos/provider/mock_robot.py).
 
 ```python
-from robosandbox_api import open_source
+from robosandbox_api import hold_action, open_source
 from demos.provider.mock_robot import DemoSourceRobotEnv
 
 with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
     try:
         obs = env.reset(seeds=[42])["observations"][0]
-        keys = env.task_specs[0]["action_schema"]["keys"]
         while True:
-            action = {key: obs["state"][key] for key in keys}
+            action = hold_action(obs, env.action_spec)
             result = env.step([action])
             if all(result["dones"]):
                 break
@@ -28,7 +27,7 @@ with open_source(DemoSourceRobotEnv) as env:
         env.close_session()
 ```
 
-The policy holds the robot still by sending its current joint positions back as targets. The demo environment scores each step and prints `[1.0]` after four steps. For other robots, use the task's action schema to construct the commands.
+The policy holds the robot still by sending its current joint positions back as targets. The demo environment scores each step and prints `[1.0]` after four steps. For other robots, build each action from the task's `action_spec`.
 
 Run the [joint control demo](../demos/consumer/basic/hold_joints.py) to try this loop. Call `reset()` after each completed episode to reuse the session. Call `close_session()` when you finish all episodes.
 
@@ -46,7 +45,7 @@ RPC and Docker clients accept responses of up to **1 GiB** by default. This limi
 
 ## Inspect actions and observations
 
-Before creating a session, call `env.describe_task(task_name, action_type="ee")` to inspect an end-effector task. After creation, read `env.task_specs[slot_idx]` for the task assigned to each slot. A candidate can read `view.task_specs`, which describes only the observation fields visible in each slot when the candidate joined.
+Before creating a session, call `env.describe_task(task_name, action_type="ee")` to inspect an end-effector task, or `env.get_doc(task_name, action_type="ee")` for the same information as text. After creation, read `env.task_specs[slot_idx]` for the task assigned to each slot. A candidate can read `view.task_specs`, which describes only the fields visible in each slot.
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -54,14 +53,15 @@ from robosandbox_api import open_source
 
 with open_source(DemoSourceRobotEnv) as env:
     spec = env.describe_task("align_blocks", action_type="ee")
-    print(spec["action_schema"]["fields"]["left_ee_pose"])
-    state = spec.get("observation_schema", {}).get("state", {})
-    print(state["left_arm_joint_state"])  # shape=[6], dtype=float32, unit=rad
+    metadata = spec["metadata"]
+    print(metadata["action_spec"]["left_arm"]["ee_pose"])  # shape [7], unit m, frame base
+    print(metadata["state_spec"]["left_arm"]["joint_state"])  # shape [6], unit rad, measured
+    print(env.get_robot_description()["control_mapping"][0])  # joint order for left_arm
 ```
 
-Providers can add an optional `observation_schema` to `TaskSpec`. Use the actual field names in `state[field_name]` for robot state and `vision[camera_name][field_name]` for camera data. Each field can specify its per-slot `shape`, `dtype`, `unit`, `frame`, `representation`, `semantic` and `bounds`. Omit unknown attributes.
+`state_spec` describes `obs["state"][part][field]` and `camera_spec` describes `obs["vision"][camera]`. Each field states its `shape`, `dtype`, `unit`, `frame`, `source`, component `names` and `bounds`. Action fields also state `mode`. See [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) for all parts, fields and frames.
 
-Both simulator adapters use `xyz_wxyz` for end-effector poses, with position followed by a quaternion. RoboTwin reports poses in the `world` frame. RoboDojo uses `env_origin`, with the origin at the current parallel environment and axes aligned with the world frame.
+Both simulator adapters report end-effector poses as `[x, y, z, qw, qx, qy, qz]` in the `env` frame. RoboDojo subtracts the origin of each parallel environment from the world pose. RoboTwin runs one scene, so its world frame is `env`.
 
 ## Implement an environment
 

@@ -40,7 +40,7 @@ def test_parse_react_reply_xml_and_json_fallback() -> None:
     xml_reply = (
         "<think>Inspect robot first.</think>\n"
         "<tool_call>\n<function=act>\n"
-        '<parameter=delta>{"left_arm_joint_state": [0.1, 0, 0, 0, 0, 0]}</parameter>\n'
+        '<parameter=delta>{"left_arm": {"joint_state": [0.1, 0, 0, 0, 0, 0]}}</parameter>\n'
         "<parameter=steps>2</parameter>\n"
         "</function>\n</tool_call>"
     )
@@ -49,7 +49,7 @@ def test_parse_react_reply_xml_and_json_fallback() -> None:
     assert len(decoded.tool_calls) == 1
     assert decoded.tool_calls[0].name == "act"
     assert decoded.tool_calls[0].arguments["steps"] == 2
-    assert decoded.tool_calls[0].arguments["delta"]["left_arm_joint_state"][0] == 0.1
+    assert decoded.tool_calls[0].arguments["delta"]["left_arm"]["joint_state"][0] == 0.1
 
     json_reply = '<tool_call>{"name": "finish", "arguments": {"status": "completed"}}</tool_call>'
     decoded2 = parse_react_reply(json_reply)
@@ -64,18 +64,17 @@ def test_robot_harness_tools_over_exam_view() -> None:
         rst = env.reset(seeds=[42])
         view = exam_view(env=env)
 
-        # Tool layer consumes SessionLink's read-only action_schema & task_specs directly (no side-channel task_spec).
+        # The tools read the link's action_spec and task_specs. No examiner data is passed in.
         tools = RoboSandboxAdapter(view, reset_result=rst)
 
         # 1) describe_robot
         desc = tools.execute("describe_robot")
         assert desc.ok is True
-        assert "left_arm_joint_state" in desc.data["action_keys"]
-        assert desc.data["action_schema"]["action_type"] == "joint"
-        # Providers may omit observation metadata. Only infer the public array layout.
-        assert "observation_schema" not in desc.data
-        assert "state.left_arm_joint_state: float32[6]" in desc.data["observation_signature"]
-        assert "vision.cam_head.color: uint8[16, 16, 3]" in desc.data["observation_signature"]
+        assert desc.data["action_paths"] == {"left_arm/joint_state": 6, "right_arm/joint_state": 6}
+        assert desc.data["action_type"] == "joint"
+        assert "left_arm/joint_state: float64[6] (rad, absolute)" in desc.data["action_signature"]
+        assert "state/left_arm/joint_state: float64[6] (rad)" in desc.data["observation_signature"]
+        assert "vision/cam_head/color: uint8[16, 16, 3] (RGB)" in desc.data["observation_signature"]
         assert "depth" not in desc.data["observation_signature"]
         assert "segmentation" not in desc.data["observation_signature"]
 
@@ -88,22 +87,24 @@ def test_robot_harness_tools_over_exam_view() -> None:
 
         # The test robot has no right-arm reading. The caller must specify that target.
         missing = tools.execute("act")
-        assert not missing.ok and "right_arm_joint_state" in missing.data["error"]
+        assert not missing.ok and "right_arm/joint_state" in missing.data["error"]
         assert view.step_counts == [0]
         act_res = tools.execute(
             "act",
             {
-                "action": {"right_arm_joint_state": [0.0] * 6},
-                "delta": {"left_arm_joint_state": [0.1, 0, 0, 0, 0, 0]},
+                "action": {"right_arm": {"joint_state": [0.0] * 6}},
+                "delta": {"left_arm": {"joint_state": [0.1, 0, 0, 0, 0, 0]}},
                 "steps": 2,
             },
         )
         assert act_res.ok is True
         assert act_res.data["step_count"] == 2
 
-        # Unknown tool or bad key returns structured error without crashing
-        bad = tools.execute("act", {"delta": {"nonexistent_key": [0.0]}})
-        assert bad.ok is False and "Unknown delta key" in bad.data["error"]
+        # Unknown paths and flat keys return structured errors without stepping.
+        bad = tools.execute("act", {"delta": {"left_arm": {"ee_pose": [0.0] * 7}}})
+        assert bad.ok is False and "Unknown delta paths ['left_arm/ee_pose']" in bad.data["error"]
+        flat = tools.execute("act", {"action": {"right_arm_joint_state": [0.0] * 6}})
+        assert flat.ok is False and "must map parts to fields" in flat.data["error"]
         unk = tools.execute("teleport_robot")
         assert unk.ok is False
 
@@ -419,7 +420,7 @@ def test_describe_robot_reads_signatures_from_the_active_slot() -> None:
     class PartialObservationEnv(DemoSourceRobotEnv):
         def _make_obs(self, idx):
             obs = super()._make_obs(idx)
-            del obs["state"]["left_ee_pose"]
+            del obs["state"]["left_arm"]["ee_pose"]
             return obs
 
     with PartialObservationEnv() as env:
@@ -430,14 +431,14 @@ def test_describe_robot_reads_signatures_from_the_active_slot() -> None:
                 tools = RoboSandboxAdapter(handle, slot_idx=1)
                 data = tools.describe_robot().data
                 assert data["task_name"] == "cover_blocks"
-                assert "left_ee_pose: array[7]" in data["action_signature"]
-                assert "xyz_wxyz" in data["action_signature"]
-                assert "state.left_arm_joint_state: float32[6] (rad)" in data["observation_signature"]
-                assert "vision.cam_head.color: uint8[24, 24, 3] (RGB)" in data["observation_signature"]
-                assert "left_ee_pose" not in data["observation_signature"]
-                assert data["observation_schema"] == handle.task_specs[1]["observation_schema"]
-                data["observation_schema"]["state"].clear()
-                assert tools.describe_robot().data["observation_schema"]["state"]
+                assert "left_arm/ee_pose: float64[7] (m, base, absolute)" in data["action_signature"]
+                assert "left_ee/joint_state: float64[1] (normalized, absolute, [0.0, 1.0])" in data["action_signature"]
+                assert "state/left_arm/joint_state: float64[6] (rad)" in data["observation_signature"]
+                assert "vision/cam_head/color: uint8[24, 24, 3] (RGB)" in data["observation_signature"]
+                assert "state/left_arm/ee_pose" not in data["observation_signature"]
+                assert data["state_spec"] == handle.task_specs[1]["metadata"]["state_spec"]
+                data["state_spec"].clear()
+                assert tools.describe_robot().data["state_spec"]
                 assert tools.step_count == 0
 
 
@@ -506,14 +507,21 @@ def test_replay_uses_same_robot_for_docker_and_session(
         argv.extend(["--env-cfg-type", override])
     monkeypatch.setattr(sys, "argv", argv)
 
+    sample = DemoSourceRobotEnv().describe_task("align_blocks", action_type="ee")
+    state = {
+        part: {name: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] if name == "ee_pose" else [1.0]}
+        for part, fields in sample["metadata"]["action_spec"].items()
+        for name in fields
+    }
     with patch("robosandbox_api.open_docker") as launch:
         env = launch.return_value.__enter__.return_value
-        env.reset.return_value = {"observations": [{}]}
+        env.action_spec = sample["metadata"]["action_spec"]
+        env.reset.return_value = {"observations": [{"state": state}]}
         env.score.side_effect = [
             {"scores": [0.0], "goal_success": [False]},
             {"scores": [1.0], "goal_success": [True]},
         ]
-        env.step.return_value = {"observations": [{}], "step_counts": [1], "rewards": [1.0], "dones": [True]}
+        env.step.return_value = {"observations": [{"state": state}], "step_counts": [1], "rewards": [1.0], "dones": [True]}
         env.finish.return_value = {"scores": [1.0], "goal_success": [True], "step_counts": [1]}
         replay.main()
 

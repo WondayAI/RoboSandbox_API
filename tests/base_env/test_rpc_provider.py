@@ -24,6 +24,7 @@ from robosandbox_api import (
     ServerRestartedError,
     connect_rpc,
     connect_rpc_async,
+    joint_spec,
 )
 from robosandbox_api.base_env.rpc import (
     MainThreadDispatcher,
@@ -282,7 +283,13 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
         def get_capabilities(self) -> dict[str, Any]:
             return {"task_ids": ["demo"], "max_slots": 1}
         def describe_task(self, task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]:
-            return {"task_name": task_name}
+            return {
+                "task_name": task_name,
+                "metadata": {
+                    "robot_spec": {"name": "demo_arm", "parts": {"arm": {"kind": "arm", "joint_names": ["j1"]}}},
+                    "action_spec": {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}},
+                },
+            }
         def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
             return {"session_id": "ll-1", "terminate_on_success": False}
         def close_session(self, session_id: str) -> dict[str, Any]:
@@ -292,7 +299,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 "batch_id": "b-1",
                 "observations": [
                     {
-                        "step": 0,
+                        "time": {"sim_step": 0},
                         "vision": {
                             "cam_head": {
                                 "color": np.zeros((4, 4, 3), dtype=np.uint8),
@@ -307,7 +314,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             return {
                 "observations": [
                     {
-                        "step": 1,
+                        "time": {"sim_step": 1},
                         "vision": {
                             "cam_head": {
                                 "color": np.zeros((4, 4, 3), dtype=np.uint8),
@@ -336,6 +343,17 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
+            # Without get_doc() or get_robot_description(), the server derives both from describe_task().
+            robot = await env.get_robot_description()
+            assert robot["name"] == "demo_arm"
+            assert robot["control_mapping"] == [
+                {
+                    "path": "arm/joint_state", "part": "arm", "field": "joint_state",
+                    "in_state": False, "in_action": True, "names": ["j1"], "joints": ["j1"],
+                    "unit": "rad", "mode": "absolute",
+                }
+            ]
+            assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc("demo")
             await env.create_session(tasks="demo")
             rst = await env.reset()
             cam0 = rst["observations"][0]["vision"]["cam_head"]
@@ -359,23 +377,39 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rpc_action_schema_and_session_reuse_state_machine() -> None:
+async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() -> None:
     backend = FakeRobotEnv()
     server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0, auth_token="tok"))
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="tok") as env:
             ee_spec = await env.describe_task("align_blocks", action_type="ee")
-            assert ee_spec["action_schema"]["action_type"] == "ee"
-            assert ee_spec["action_schema"]["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+            action_spec = ee_spec["metadata"]["action_spec"]
+            assert ee_spec["action_type"] == "ee"
+            assert action_spec["left_arm"]["ee_pose"]["shape"] == [7]
 
-            sess = await env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="ee", max_steps=3)
+            # Before a session, the robot and the doc describe the named robot and task.
+            robot = await env.get_robot_description("arx_x5")
+            assert robot["name"] == "arx_x5"
+            mapping = {row["path"]: row for row in robot["control_mapping"]}
+            assert mapping["left_arm/joint_state"]["joints"] == [f"joint{i}" for i in range(1, 7)]
+            assert mapping["left_arm/joint_state"]["in_state"] and mapping["left_arm/joint_state"]["in_action"]
+            doc = await env.get_doc("align_blocks", action_type="ee")
+            assert "| `action/left_arm/ee_pose` | [7] | m | base | absolute |" in doc
+            assert "the action has 14 values" in doc
+
+            sess = await env.create_session(
+                tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="ee", max_steps=3
+            )
             assert sess["action_type"] == "ee"
-            assert env.action_schema is not None
-            assert env.action_schema["keys"] == {"left_ee_pose": 7, "right_ee_pose": 7}
+            assert env.action_spec == action_spec
+            assert "## Task `align_blocks`" in await env.get_doc()
+            assert (await env.get_robot_description())["control_mapping"][0]["path"] == "left_arm/ee_pose"
 
+            pose = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            action = {"left_arm": {"ee_pose": pose}, "right_arm": {"ee_pose": pose}}
             rst1 = await env.reset(seeds=[1])
-            await env.step([{"left_ee_pose": [0.0] * 7}])
+            await env.step([action])
             sc = await env.score(final_check=False)
             assert sc["scores"] == [0.0]
             assert sc["reward_breakdown"][0]["progress"] == 0.0
@@ -386,13 +420,13 @@ async def test_rpc_action_schema_and_session_reuse_state_machine() -> None:
 
             # Stepping after finish() without reset() must fail with STALE_EPISODE.
             with pytest.raises(SandboxError) as stale:
-                await env.step([{"left_ee_pose": [0.0] * 7}])
+                await env.step([action])
             assert stale.value.code is ErrorCode.STALE_EPISODE
 
             # Reusing the same session with a new reset() starts a fresh batch cleanly.
             rst2 = await env.reset(seeds=[2])
             assert rst2["batch_id"] != rst1["batch_id"]
-            await env.step([{"left_ee_pose": [0.0] * 7}])
+            await env.step([action])
             fin2 = await env.finish()
             assert fin2["batch_id"] == rst2["batch_id"]
     finally:

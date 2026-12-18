@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from robosandbox_api import open_source
+from robosandbox_api import hold_action, open_source
 from robosandbox_api.access import exam_view
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -12,10 +12,8 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 
 def candidate(view):
     print("Task", view.instructions[0])
-    keys = view.task_specs[0]["action_schema"]["keys"]
     while not view.is_done:
-        obs = view.get_obs()[0]
-        view.step([{key: obs["state"][key] for key in keys}])
+        view.step([hold_action(view.get_obs()[0], view.action_spec)])
 
 
 if __name__ == "__main__":

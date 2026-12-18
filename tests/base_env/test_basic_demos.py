@@ -44,22 +44,27 @@ def test_first_episode_compares_reaching_and_holding():
     assert "Target reached False\nScore 0.0" in holding
 
 
+def _move(cm):
+    return {"arm": {"joint_state": [cm / 100]}}
+
+
 def test_slider_keeps_success_until_reset_in_a_fixed_length_episode():
     with ReachTargetEnv() as env:
         env.create_session(tasks="reach_target", max_steps=4)
         env.reset()
         for move in [1, 1, 1]:
-            assert env.step([{"delta_cm": [move]}])["dones"] == [False]
+            assert env.step([_move(move)])["dones"] == [False]
         assert env.score()["scores"] == [1.0]
-        final = env.step([{"delta_cm": [-1]}])
-        assert final["observations"][0]["state"]["position_cm"] == 2
+        final = env.step([_move(-1)])
+        assert final["observations"][0]["state"]["arm"]["joint_state"] == pytest.approx([0.02])
         assert final["dones"] == [True]
         assert env.finish()["goal_success"] == [True]
         env.reset()
         assert env.score()["scores"] == [0.0]
-        with pytest.raises(SandboxError) as error:
-            env.step([{"delta_cm": [3]}])
-        assert error.value.code == ErrorCode.INVALID_ACTION
+        for bad in (_move(3), {"delta_cm": [1]}, [0.01]):
+            with pytest.raises(SandboxError) as error:
+                env.step([bad])
+            assert error.value.code == ErrorCode.INVALID_ACTION
 
 
 def test_slime_recipe_points_to_importable_demo_hooks():

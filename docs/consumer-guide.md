@@ -25,17 +25,19 @@ Both runs end with `dones[0] == True`. **Done** means the attempt ended. **Succe
 
 ## Write a policy
 
-Save this as `run_policy.py` in the repository root and run `python run_policy.py`. The policy receives one observation and returns one action dictionary. The loop wraps it in a list because the environment expects one action per parallel copy of the task, called a **slot**.
+Save this as `run_policy.py` in the repository root and run `python run_policy.py`. The policy receives one observation and returns one action dictionary. The action maps the robot part `arm` to its field `joint_state`. The loop wraps it in a list because the environment expects one action per parallel copy of the task, called a **slot**.
 
 ```python
 from demos.provider.reach_target import ReachTargetEnv
 from robosandbox_api import SandboxEnv, open_source
 
+TARGET_M = 0.03  # From the instruction "Move the slider to 0.03 m."
+
 
 def policy(obs):
-    state = obs["state"]
-    distance = state["target_cm"] - state["position_cm"]
-    return {"delta_cm": [max(-1, min(1, distance))]}
+    position_m = obs["state"]["arm"]["joint_state"][0]
+    move_cm = max(-1, min(1, round((TARGET_M - position_m) * 100)))
+    return {"arm": {"joint_state": [move_cm / 100]}}
 
 
 def run_episode(env: SandboxEnv, task, policy):
@@ -59,15 +61,17 @@ if __name__ == "__main__":
         print(report["goal_success"][0], report["scores"][0])  # True 1.0
 ```
 
-**Try a different policy.** Replace the body of `policy` with `return {"delta_cm": [0]}`. Run it again to get `False 0.0`. The task and scoring rules stay the same.
+**Try a different policy.** Replace the body of `policy` with `return {"arm": {"joint_state": [0.0]}}`. Run it again to get `False 0.0`. The task and scoring rules stay the same.
 
 | During the first move | Value |
 | --- | --- |
-| `obs["state"]` from `reset()` | `{"position_cm": 0, "target_cm": 3}` |
-| `policy(obs)` | `{"delta_cm": [1]}` |
-| Argument to `step()` | `[{"delta_cm": [1]}]` |
-| `result["observations"][0]["state"]` | `{"position_cm": 1, "target_cm": 3}` |
+| `obs["state"]` from `reset()` | `{"arm": {"joint_state": [0.0]}}`, the slider position in meters |
+| `policy(obs)` | `{"arm": {"joint_state": [0.01]}}`, a move of 1 cm |
+| Argument to `step()` | `[{"arm": {"joint_state": [0.01]}}]` |
+| `result["observations"][0]["state"]` | `{"arm": {"joint_state": [0.01]}}` |
 | `result["rewards"][0]` | `0.0` because the slider has yet to reach the target |
+
+The task's `action_spec` declares `arm/joint_state` as a `delta` in meters. Print `env.get_doc()` to read every field with its shape, unit and mode.
 
 Use `score()` to check progress mid-run. Use `finish()` for the final report or `abort()` to discard the attempt. To compare several policies in one session, call `reset()` after each `finish()` and save `close_session()` for the end. The example above releases its session after one attempt.
 
@@ -85,24 +89,20 @@ Choose the entry point that matches what the Provider gave you. Install `python 
 
 ## Reuse the same episode loop
 
-Switch from the slider to a two-arm robot. The robot accepts joint targets, so replace the slider policy with one that holds each joint at its current position. Keep `run_episode` from [`run_policy.py`](#write-a-policy) unchanged.
+Switch from the slider to a two-arm robot. The robot accepts absolute joint targets, so replace the slider policy with `hold_action`, which sends each reading back as the target at the same path. Keep `run_episode` from [`run_policy.py`](#write-a-policy) unchanged.
 
 Run `python demos/provider/serve.py` in one terminal after installing `.[rpc]`. In a second terminal, run the following Python from the repository root. It uses the same [mock robot adapter](../demos/provider/mock_robot.py) locally and over RPC.
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
-from robosandbox_api import SandboxEnv, connect_rpc, open_source
+from robosandbox_api import SandboxEnv, connect_rpc, hold_action, open_source
 from run_policy import run_episode
 
 
 def evaluate(env: SandboxEnv):
     spec = env.describe_task("align_blocks", action_type="joint")
-    keys = spec["action_schema"]["keys"]
-
-    def hold(obs):
-        return {key: obs["state"][key] for key in keys}
-
-    return run_episode(env, "align_blocks", hold)["scores"]
+    action_spec = spec["metadata"]["action_spec"]
+    return run_episode(env, "align_blocks", lambda obs: hold_action(obs, action_spec))["scores"]
 
 
 with open_source(DemoSourceRobotEnv) as env:
@@ -116,32 +116,33 @@ Expect `Local [1.0]` and `RPC [1.0]`. The mock robot scores the fraction of its 
 
 ## Check the robot's inputs and outputs
 
-Before switching robots, find out what your policy will receive and which actions it can send. Run this example with the [two-arm mock robot](../demos/provider/mock_robot.py) to see a camera frame and the dimensions of a joint action.
+Before switching robots, find out what your policy will receive and which actions it can send. Run this example with the [two-arm mock robot](../demos/provider/mock_robot.py) to see the action paths, a joint reading and a camera frame.
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
-from robosandbox_api import open_source
+from robosandbox_api import iter_fields, open_source
 
 with open_source(DemoSourceRobotEnv) as env:
     print(env.capabilities()["task_ids"])
     spec = env.describe_task("align_blocks", action_type="joint")
-    print(spec["action_schema"]["keys"])
+    for part, name, field in iter_fields(spec["metadata"]["action_spec"]):
+        print(f"{part}/{name}", field["shape"], field.get("unit"), field.get("mode"))
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1)
     try:
         obs = env.reset()["observations"][0]
-        print(obs["state"]["left_arm_joint_state"].shape)  # (6,)
+        print(obs["state"]["left_arm"]["joint_state"].shape)  # (6,)
         print(obs["vision"]["cam_head"]["color"].shape)  # (24, 24, 3)
         env.abort(reason="Inspection complete")
     finally:
         env.close_session()
 ```
 
-The mock robot accepts six joint targets and one gripper value per arm. Its action keys match the state keys, so the [hold policy](../demos/consumer/basic/hold_joints.py) can send the current readings back as targets. Check each new task's field names, dimensions, units and coordinate frames before reusing that policy.
+The mock robot accepts six joint targets and one gripper opening per arm, for example `left_arm/joint_state [6] rad absolute`. Its action paths match its state paths, so the [hold policy](../demos/consumer/basic/hold_joints.py) can send the current readings back with `hold_action`. Check each new task's paths, shapes, units and frames before reusing that policy. `env.get_doc()` explains them in text and `env.get_robot_description()` lists the joint order and links behind each path.
 
-If your recording combines both arms in one vector, follow the [dual-arm replay example](base-env-api.md#dual-arm-replay-example) to split it into the fields this robot accepts. Check the task's live schema to see which [recommended fields](base-env-api.md#robot-schemas-for-future-integrations) your environment supports.
+If your recording combines both arms in one vector, follow the [dual-arm replay example](base-env-api.md#dual-arm-replay-example) to map it to the fields this robot accepts. [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) lists every part and field an environment can declare.
 
-- **One slot.** Read `env.task_specs[0]["action_schema"]` after creating the session. To control end-effectors, use `action_type="ee"` in both `describe_task` and `create_session` if supported.
-- **Several slots.** Send `env.step([a, b])` for two robots. Read `result["observations"][i]` for slot `i`. Each slot can have its own task and action schema.
+- **One slot.** Read `env.action_spec` after creating the session. To control end-effectors, use `action_type="ee"` in both `describe_task` and `create_session` if supported.
+- **Several slots.** Send `env.step([a, b])` for two robots. Read `result["observations"][i]` for slot `i`. Each slot can have its own task and `env.task_specs[i]["metadata"]["action_spec"]`.
 - **Several steps.** If `supports_action_chunk` is enabled, send `env.step_chunk([[a, b, c]])` for three moves in one slot. Check `executed_steps` for early stops. The [two-slot example](base-env-api.md#two-slot-example) also shows how to read intermediate frames.
 
 ## Join an evaluation
