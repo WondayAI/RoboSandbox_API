@@ -1,4 +1,4 @@
-"""Look up action and observation formats before and after creating a session."""
+"""Look up observation and action formats, the robot and the calls before and during a session."""
 
 import sys
 from pathlib import Path
@@ -13,12 +13,17 @@ if __name__ == "__main__":
     with open_source(DemoSourceRobotEnv) as env:
         print("Tasks", env.capabilities()["task_ids"])
         spec = env.describe_task("align_blocks", action_type="ee")
-        pprint(spec["action_schema"])
-        pprint(spec.get("observation_schema", {}))
+        pprint(spec["metadata"]["action_spec"])
+        pprint(spec["metadata"]["state_spec"])
 
         env.create_session(tasks=["align_blocks", "cover_blocks"], action_type="joint")
         try:
             for spec in env.task_specs:
-                print(spec["task_name"], spec["action_schema"]["keys"])
+                print(spec["task_name"], list(spec["metadata"]["action_spec"]))
+            robot = env.get_robot_description()
+            for row in robot["control_mapping"]:
+                print(row["path"], row.get("joints") or row.get("link", ""))
+            # get_doc() explains every field, frame and call as Markdown.
+            print(env.get_doc().splitlines()[0])
         finally:
             env.close_session()

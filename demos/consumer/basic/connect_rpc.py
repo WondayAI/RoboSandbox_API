@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from robosandbox_api import connect_rpc
+from robosandbox_api import connect_rpc, hold_action
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -17,8 +17,7 @@ if __name__ == "__main__":
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=1)
         try:
             obs = env.reset(seeds=[42])["observations"][0]
-            keys = env.task_specs[0]["action_schema"]["keys"]
-            env.step([{key: obs["state"][key] for key in keys}])
+            env.step([hold_action(obs, env.action_spec)])
             print("Scores", env.finish()["scores"])
         finally:
             env.close_session()

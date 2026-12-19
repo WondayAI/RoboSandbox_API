@@ -8,6 +8,9 @@ Design rules:
   touch privileged methods such as ``play_once()``, ``check_success()``, or actors.
 - Declares capabilities honestly: single-env per process (``max_slots=1``),
   no heterogeneous multi-tasking, no partial slot reset.
+- Speaks Robot Data Format v2.0: :func:`robotwin_obs_to_v2` converts native
+  ``get_obs()`` frames and :func:`action_to_robotwin_flat` turns a nested action
+  into the vector of native ``take_action``.
 """
 
 from __future__ import annotations
@@ -26,17 +29,22 @@ from typing import Any
 import numpy as np
 import yaml
 
-from adapters._observations import robot_observation_schema
+from adapters._arm_specs import ACTION_TYPES, Arm, action_spec, arm_parts, robot_spec, state_spec
+from adapters._poses import compose_poses, invert_pose, pose_matrix
 from robosandbox_api import (
-    ActionFieldSpec,
-    ActionSchema,
+    DATA_FORMAT_VERSION,
+    ActionSpec,
     ActionType,
     BaseEnv,
     PROTOCOL_VERSION,
     ErrorCode,
+    RobotDescription,
     SandboxError,
-    build_action_schema,
+    TaskSpec,
+    check_action,
     encode_rgb_jpeg,
+    parse_urdf,
+    render_doc,
 )
 
 DEFAULT_ROBOTWIN_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "RoboTwin"
@@ -47,6 +55,18 @@ CAMERA_NAME_MAP: dict[str, str] = {
     "left_camera": "cam_left_wrist",
     "right_camera": "cam_right_wrist",
 }
+_NATIVE_ACTION_TYPES: dict[str, str] = {"joint": "qpos", "ee": "ee"}
+_DOC_NOTES = """- One slot per process. Every reset restarts it.
+- Each step runs a whole native `take_action`: joint targets are time-parameterized
+  and pose targets are reached by motion planning. When planning fails, that arm
+  stays in place and its gripper still moves.
+- `state/{arm}/joint_state` and `state/{ee}/joint_state` report the commanded
+  joint targets. `state/{arm}/ee_pose` is the current end-effector pose,
+  declared `estimated` like forward kinematics on a real robot.
+- Poses and camera extrinsics use the `base` frame. A robot built as one body
+  measures it from its root link. Two separately mounted arms measure it from
+  the simulator's world origin, and `robot_spec.base_link` is `env`. Extrinsics
+  follow the OpenCV camera axes of `intrinsics`."""
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -79,269 +99,118 @@ def _push_cwd(directory: Path):
         os.chdir(prev)
 
 
-def _assert_all_finite(arr: np.ndarray, label: str) -> None:
-    if not np.isfinite(arr).all():
-        raise SandboxError(
-            ErrorCode.INVALID_ACTION, f"{label} contains non-finite values (NaN/Inf)"
-        )
-
-
-def _normalize_robotwin_action_type(action_type: str) -> str:
-    norm = str(action_type).strip().lower()
-    if norm in {"joint", "qpos"}:
-        return "qpos"
-    if norm in {"ee", "endpose"}:
-        return "ee"
-    raise SandboxError(
-        ErrorCode.INVALID_ACTION,
-        f"unsupported RoboTwin action_type {action_type!r}; expected 'joint' or 'ee'",
-    )
-
-
-def _build_robotwin_action_schema(
-    action_type: ActionType, robot_dims: Mapping[str, Any]
-) -> ActionSchema:
-    arm_dims = [int(d) for d in robot_dims.get("arm_dim", [6, 6])]
-    ee_dims = [int(d) for d in robot_dims.get("ee_dim", [1, 1])]
-    left_arm_dim = arm_dims[0] if len(arm_dims) > 0 else 6
-    right_arm_dim = arm_dims[1] if len(arm_dims) > 1 else left_arm_dim
-    left_ee_dim = ee_dims[0] if len(ee_dims) > 0 else 1
-    right_ee_dim = ee_dims[1] if len(ee_dims) > 1 else left_ee_dim
-
-    if action_type == "ee":
-        keys = {
-            "left_ee_pose": 7,
-            "left_ee_joint_state": left_ee_dim,
-            "right_ee_pose": 7,
-            "right_ee_joint_state": right_ee_dim,
-        }
-        fields: dict[str, ActionFieldSpec] = {
-            "left_ee_pose": {
-                "dim": 7,
-                "dtype": "float32",
-                "semantic": "ee_pose",
-                "representation": "xyz_wxyz",
-                "unit": "m+quat_wxyz",
-                "frame": "world",
-            },
-            "left_ee_joint_state": {
-                "dim": left_ee_dim,
-                "dtype": "float32",
-                "semantic": "gripper",
-                "representation": "scalar",
-                "unit": "normalized",
-                "bounds": [0.0, 1.0],
-            },
-            "right_ee_pose": {
-                "dim": 7,
-                "dtype": "float32",
-                "semantic": "ee_pose",
-                "representation": "xyz_wxyz",
-                "unit": "m+quat_wxyz",
-                "frame": "world",
-            },
-            "right_ee_joint_state": {
-                "dim": right_ee_dim,
-                "dtype": "float32",
-                "semantic": "gripper",
-                "representation": "scalar",
-                "unit": "normalized",
-                "bounds": [0.0, 1.0],
-            },
-        }
-    else:
-        keys = {
-            "left_arm_joint_state": left_arm_dim,
-            "left_ee_joint_state": left_ee_dim,
-            "right_arm_joint_state": right_arm_dim,
-            "right_ee_joint_state": right_ee_dim,
-        }
-        fields = {
-            "left_arm_joint_state": {
-                "dim": left_arm_dim,
-                "dtype": "float32",
-                "semantic": "joint_position",
-                "representation": "joint_angles",
-                "unit": "rad",
-            },
-            "left_ee_joint_state": {
-                "dim": left_ee_dim,
-                "dtype": "float32",
-                "semantic": "gripper",
-                "representation": "scalar",
-                "unit": "normalized",
-                "bounds": [0.0, 1.0],
-            },
-            "right_arm_joint_state": {
-                "dim": right_arm_dim,
-                "dtype": "float32",
-                "semantic": "joint_position",
-                "representation": "joint_angles",
-                "unit": "rad",
-            },
-            "right_ee_joint_state": {
-                "dim": right_ee_dim,
-                "dtype": "float32",
-                "semantic": "gripper",
-                "representation": "scalar",
-                "unit": "normalized",
-                "bounds": [0.0, 1.0],
-            },
-        }
-    return build_action_schema(
-        action_type, keys, fields=fields, accepts_flat_vector=True
-    )
-
-
 def action_to_robotwin_flat(
     action: Any,
-    *,
-    action_type: str = "joint",
-) -> tuple[np.ndarray, str]:
-    """Translate a RoboSandbox_API action (dict or flat 1D vector) into RoboTwin's 1D vector.
+    action_spec: ActionSpec,
+    action_type: ActionType,
+    base_pose: np.ndarray | None = None,
+) -> np.ndarray:
+    """Check a v2.0 action and order it as native ``take_action`` expects.
 
-    Dict actions must supply explicit canonical dual-arm keys:
-    - ``joint``: ``left_arm_joint_state``, ``left_ee_joint_state``,
-      ``right_arm_joint_state``, ``right_ee_joint_state``
-    - ``ee``: ``left_ee_pose`` (7D), ``left_ee_joint_state`` (1D),
-      ``right_ee_pose`` (7D), ``right_ee_joint_state`` (1D)
+    The vector is the left arm target, the left gripper opening, the right arm
+    target and the right gripper opening. Arm targets are joint positions in
+    ``joint`` mode and ``[x, y, z, qw, qx, qy, qz]`` poses in ``ee`` mode. Pose
+    targets move from the ``base`` frame to the world frame of native targets
+    through ``base_pose``, the robot root's world pose, when it is given.
     """
-    if action is None:
-        raise SandboxError(ErrorCode.INVALID_ACTION, "active slot received None action")
-
-    rt_type = _normalize_robotwin_action_type(action_type)
-    if not isinstance(action, Mapping):
-        flat = np.asarray(action, dtype=np.float32).reshape(-1)
-        if flat.size == 0:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "action vector must not be empty")
-        _assert_all_finite(flat, "action")
-        return flat, rt_type
-
-    if "action_type" in action:
-        rt_type = _normalize_robotwin_action_type(str(action["action_type"]))
-
-    if rt_type == "qpos":
-        required = (
-            "left_arm_joint_state",
-            "left_ee_joint_state",
-            "right_arm_joint_state",
-            "right_ee_joint_state",
-        )
-    else:
-        required = (
-            "left_ee_pose",
-            "left_ee_joint_state",
-            "right_ee_pose",
-            "right_ee_joint_state",
-        )
-
-    missing = [k for k in required if k not in action]
-    if missing:
-        raise SandboxError(
-            ErrorCode.INVALID_ACTION,
-            f"RoboTwin {rt_type!r} action dict missing required keys: {missing}",
-        )
-
-    parts: list[np.ndarray] = []
-    for key in required:
-        arr = np.asarray(action[key], dtype=np.float32).reshape(-1)
-        _assert_all_finite(arr, key)
-        if key.endswith("_ee_joint_state") and arr.shape[0] != 1:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION,
-                f"{key} must have 1 scalar gripper value for RoboTwin, got shape {arr.shape}",
-            )
-        if key.endswith("_ee_pose") and arr.shape[0] != 7:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION,
-                f"{key} must have 7 pose values [x,y,z,qw,qx,qy,qz], got shape {arr.shape}",
-            )
-        parts.append(arr)
-
-    return np.concatenate(parts, axis=0), rt_type
+    checked = check_action(action, action_spec)
+    arm_field = "ee_pose" if action_type == "ee" else "joint_state"
+    targets = {side: checked[f"{side}_arm"][arm_field].reshape(-1) for side in ("left", "right")}
+    if action_type == "ee" and base_pose is not None:
+        targets = {side: compose_poses(base_pose, pose) for side, pose in targets.items()}
+    return np.concatenate(
+        [
+            targets["left"],
+            checked["left_ee"]["joint_state"].reshape(-1),
+            targets["right"],
+            checked["right_ee"]["joint_state"].reshape(-1),
+        ]
+    ).astype(np.float32)
 
 
-def _pick_first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            return mapping[key]
-    return None
+def _camera_pose(extrinsic_cv: Any) -> np.ndarray:
+    """Invert RoboTwin's 3x4 world-to-camera OpenCV extrinsics into the camera's world pose."""
+    world_to_cam = np.asarray(extrinsic_cv, dtype=np.float64).reshape(3, 4)
+    rotation, translation = world_to_cam[:, :3], world_to_cam[:, 3]
+    matrix = np.eye(4)
+    matrix[:3, :3] = rotation.T
+    matrix[:3, 3] = -rotation.T @ translation
+    return matrix
 
 
-def robotwin_obs_to_v1(
+def _color(rgb: Any, image_encoding: str, jpeg_quality: int) -> np.ndarray | bytes:
+    rgb = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
+    return encode_rgb_jpeg(rgb, quality=jpeg_quality) if image_encoding == "jpeg" else rgb
+
+
+def robotwin_obs_to_v2(
     raw_obs: Mapping[str, Any],
     *,
-    task_name: str,
-    step: int,
     instruction: str,
     image_encoding: str = "raw",
     jpeg_quality: int = 95,
     include_depth: bool = False,
     include_calibration: bool = False,
+    action_timestamp_ns: int | None = None,
+    base_pose: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Translate native RoboTwin ``task_env.get_obs()`` into RoboSandbox_API Observation v1.0."""
-    ts_ns = time.time_ns()
+    """Convert native RoboTwin ``task_env.get_obs()`` into Robot Data Format v2.0.
+
+    Depth is converted from millimeters to meters. End-effector poses and camera
+    extrinsics are measured from ``base_pose``, the robot root's world pose, or
+    from the world origin when it is ``None``.
+    """
+    base_from_world = np.eye(4) if base_pose is None else pose_matrix(invert_pose(base_pose))
+    now = time.time_ns()
     source_cams = raw_obs.get("observation") or {}
     vision: dict[str, dict[str, Any]] = {}
-    for rt_cam, v1_cam in CAMERA_NAME_MAP.items():
-        cam = source_cams.get(rt_cam)
-        if not isinstance(cam, Mapping) or "rgb" not in cam:
+    for native_name, name in CAMERA_NAME_MAP.items():
+        cam = source_cams.get(native_name)
+        if not isinstance(cam, Mapping) or cam.get("rgb") is None:
             continue
-        rgb = np.ascontiguousarray(np.asarray(cam["rgb"], dtype=np.uint8))
-        color: Any = encode_rgb_jpeg(rgb, quality=jpeg_quality) if image_encoding == "jpeg" else rgb
-        cam_entry: dict[str, Any] = {"color": color, "depth": None}
-        if include_depth:
-            if "depth" in cam and cam["depth"] is not None:
-                cam_entry["depth"] = np.asarray(cam["depth"])
+        frame: dict[str, Any] = {
+            "timestamp_ns": now,
+            "color": _color(cam["rgb"], image_encoding, jpeg_quality),
+        }
+        if include_depth and cam.get("depth") is not None:
+            frame["depth"] = (np.asarray(cam["depth"], dtype=np.float64) / 1000.0).astype(np.float32)
         if include_calibration:
-            intr = _pick_first_present(cam, ("intrinsic_cv", "intrinsic_matrix", "intrinsics"))
-            if intr is not None:
-                cam_entry["intrinsics"] = np.asarray(intr, dtype=np.float32)
-            extr = _pick_first_present(
-                cam, ("extrinsic_cv", "extrinsic_matrix", "extrinsics_matrix", "extrinsics")
-            )
-            if extr is not None:
-                cam_entry["extrinsics"] = np.asarray(extr, dtype=np.float32)
-            if cam.get("distortion") is not None:
-                cam_entry["distortion"] = np.asarray(cam["distortion"], dtype=np.float32)
-            cam_entry["timestamp_ns"] = ts_ns
-        vision[v1_cam] = cam_entry
+            if cam.get("intrinsic_cv") is not None:
+                frame["intrinsics"] = np.asarray(cam["intrinsic_cv"], dtype=np.float64)
+            if cam.get("extrinsic_cv") is not None:
+                frame["extrinsics"] = base_from_world @ _camera_pose(cam["extrinsic_cv"])
+        vision[name] = frame
+    if raw_obs.get("third_view_rgb") is not None:
+        vision["cam_third_view"] = {
+            "timestamp_ns": now,
+            "color": _color(raw_obs["third_view_rgb"], image_encoding, jpeg_quality),
+        }
 
-    if "third_view_rgb" in raw_obs and raw_obs["third_view_rgb"] is not None:
-        rgb = np.ascontiguousarray(np.asarray(raw_obs["third_view_rgb"], dtype=np.uint8))
-        color = encode_rgb_jpeg(rgb, quality=jpeg_quality) if image_encoding == "jpeg" else rgb
-        third_entry: dict[str, Any] = {"color": color, "depth": None}
-        if include_calibration:
-            third_entry["timestamp_ns"] = ts_ns
-        vision["cam_third_view"] = third_entry
-
-    joint_action = raw_obs.get("joint_action") or {}
+    joints = raw_obs.get("joint_action") or {}
     endpose = raw_obs.get("endpose") or {}
-    state: dict[str, Any] = {}
-    if "left_arm" in joint_action:
-        state["left_arm_joint_state"] = np.asarray(joint_action["left_arm"], dtype=np.float32)
-    if "left_gripper" in joint_action:
-        state["left_ee_joint_state"] = np.asarray([joint_action["left_gripper"]], dtype=np.float32)
-    elif "left_gripper" in endpose:
-        state["left_ee_joint_state"] = np.asarray([endpose["left_gripper"]], dtype=np.float32)
-    if "right_arm" in joint_action:
-        state["right_arm_joint_state"] = np.asarray(joint_action["right_arm"], dtype=np.float32)
-    if "right_gripper" in joint_action:
-        state["right_ee_joint_state"] = np.asarray([joint_action["right_gripper"]], dtype=np.float32)
-    elif "right_gripper" in endpose:
-        state["right_ee_joint_state"] = np.asarray([endpose["right_gripper"]], dtype=np.float32)
-    if "left_endpose" in endpose:
-        state["left_ee_pose"] = np.asarray(endpose["left_endpose"], dtype=np.float32)
-    if "right_endpose" in endpose:
-        state["right_ee_pose"] = np.asarray(endpose["right_endpose"], dtype=np.float32)
+    state: dict[str, dict[str, Any]] = {}
+    for side in ("left", "right"):
+        arm: dict[str, Any] = {}
+        if joints.get(f"{side}_arm") is not None:
+            arm["joint_state"] = np.asarray(joints[f"{side}_arm"], dtype=np.float64).reshape(-1)
+        if endpose.get(f"{side}_endpose") is not None:
+            pose = np.asarray(endpose[f"{side}_endpose"], dtype=np.float64).reshape(-1)
+            if base_pose is not None:
+                pose = compose_poses(invert_pose(base_pose), pose)
+            arm["ee_pose"] = pose
+        if arm:
+            state[f"{side}_arm"] = arm
+        gripper = joints.get(f"{side}_gripper", endpose.get(f"{side}_gripper"))
+        if gripper is not None:
+            state[f"{side}_ee"] = {"joint_state": np.asarray(gripper, dtype=np.float64).reshape(1)}
 
+    time_info: dict[str, Any] = {"timestamp_ns": now}
+    if action_timestamp_ns is not None:
+        time_info["action_timestamp_ns"] = int(action_timestamp_ns)
     return {
-        "data_format_version": "v1.0",
-        "env_idx": 0,
-        "task_name": task_name,
-        "step": int(step),
-        "timestamp_ns": ts_ns,
+        "data_format_version": DATA_FORMAT_VERSION,
         "instruction": instruction,
+        "time": time_info,
         "vision": vision,
         "state": state,
     }
@@ -383,7 +252,10 @@ class RoboTwinEnv(BaseEnv):
         self._clear_cache_freq: int = 5
         self._task_name: str = ""
         self._task_args: dict[str, Any] = {}
-        self._action_type: str = "joint"
+        self._action_type: ActionType = "joint"
+        self._action_spec: dict[str, Any] = {}
+        # The world pose of a single-body robot's root, read from each native scene.
+        self._base_pose: np.ndarray | None = None
         self._image_encoding: str = "raw"
         self._jpeg_quality: int = 95
         self._sensors: dict[str, bool] = {}
@@ -413,17 +285,10 @@ class RoboTwinEnv(BaseEnv):
             if p not in sys.path:
                 sys.path.insert(0, p)
 
-    def _build_native_task_args(self, task_name: str, env_cfg_type: str | None) -> dict[str, Any]:
+    def _task_config(self, env_cfg_type: str | None) -> dict[str, Any]:
+        """Task config with the embodiment of ``env_cfg_type`` and camera sizes, without sensors."""
         cfg_root = self._repo_root / "env_cfg" / "task_config"
         args = _load_yaml(cfg_root / f"{self._task_config_name}.yml")
-        args["task_name"] = task_name
-        args["task_config"] = self._task_config_name
-        args.setdefault("data_type", {})
-        args["data_type"]["rgb"] = True
-        args["data_type"]["depth"] = self._sensors["depth"]
-        args["data_type"]["qpos"] = True
-        args["data_type"]["endpose"] = True
-
         embodiment_types = _load_yaml(cfg_root / "_embodiment_config.yml")
         camera_cfg = _load_yaml(cfg_root / "_camera_config.yml")
 
@@ -437,6 +302,13 @@ class RoboTwinEnv(BaseEnv):
         head_cam = args["camera"]["head_camera_type"]
         args["head_camera_h"] = camera_cfg[head_cam]["h"]
         args["head_camera_w"] = camera_cfg[head_cam]["w"]
+        wrist_cam = args["camera"].get("wrist_camera_type", "D435")
+        # RoboTwin sizes every camera from _camera_config.yml; keep the sizes for camera_spec.
+        args["_camera_shapes"] = {
+            "cam_head": [camera_cfg[head_cam]["h"], camera_cfg[head_cam]["w"], 3],
+            "cam_left_wrist": [camera_cfg[wrist_cam]["h"], camera_cfg[wrist_cam]["w"], 3],
+            "cam_right_wrist": [camera_cfg[wrist_cam]["h"], camera_cfg[wrist_cam]["w"], 3],
+        }
 
         embodiment_list = args["embodiment"]
         if len(embodiment_list) == 1:
@@ -460,6 +332,79 @@ class RoboTwinEnv(BaseEnv):
             args["right_embodiment_config"] = _load_yaml(right_cfg_path)
         return args
 
+    def _build_native_task_args(self, task_name: str, env_cfg_type: str | None) -> dict[str, Any]:
+        args = self._task_config(env_cfg_type)
+        args.pop("_camera_shapes")
+        args["task_name"] = task_name
+        args["task_config"] = self._task_config_name
+        args.setdefault("data_type", {})
+        args["data_type"]["rgb"] = True
+        args["data_type"]["depth"] = self._sensors["depth"]
+        args["data_type"]["qpos"] = True
+        args["data_type"]["endpose"] = True
+        return args
+
+    def _arms(self, args: Mapping[str, Any]) -> list[Arm]:
+        """Two arms with one gripper value each, named from the embodiment configs when present."""
+        arms = []
+        for index, (arm, ee) in enumerate(arm_parts(2)):
+            side = arm.split("_")[0]
+            cfg = args.get(f"{side}_embodiment_config") or {}
+            names = cfg.get("arm_joints_name") or []
+            joint_names = names[index] if len(names) > index else []
+            if joint_names and all(isinstance(n, str) for n in joint_names):
+                arms.append(Arm(arm=arm, ee=ee, dof=len(joint_names), joint_names=tuple(joint_names)))
+                continue
+            embodiment = args["embodiment"][0 if len(args["embodiment"]) == 1 else index]
+            dims = self._robot_info.get(str(embodiment).lower().replace("-", "_"))
+            if dims is None:
+                raise SandboxError(
+                    ErrorCode.INVALID_FRAME,
+                    f"cannot size the {side} arm of RoboTwin embodiment {embodiment!r} "
+                    "without its embodiment config; install the RoboTwin assets",
+                )
+            arm_dims = [int(d) for d in dims["arm_dim"]]
+            arms.append(Arm(arm=arm, ee=ee, dof=arm_dims[index] if len(arm_dims) > index else arm_dims[0]))
+        return arms
+
+    @staticmethod
+    def _camera_spec(args: Mapping[str, Any]) -> dict[str, Any]:
+        shapes = args["_camera_shapes"]
+        names = []
+        if args["camera"].get("collect_head_camera", True):
+            names.append("cam_head")
+        if args["camera"].get("collect_wrist_camera", True):
+            names += ["cam_left_wrist", "cam_right_wrist"]
+        spec: dict[str, Any] = {
+            name: {"sensor_type": "camera", "shape": list(shapes[name])} for name in names
+        }
+        if (args.get("data_type") or {}).get("third_view"):
+            spec["cam_third_view"] = {"sensor_type": "camera"}
+        return spec
+
+    def _base_link(self, args: Mapping[str, Any]) -> str | None:
+        """``env`` for two separately mounted arms, else the root link of the robot's URDF."""
+        if not args["dual_arm_embodied"]:
+            return "env"
+        urdf = self._urdf_path(args)
+        return parse_urdf(urdf).get("root_link") if urdf is not None else None
+
+    def _native_base_pose(self) -> np.ndarray | None:
+        """The world pose of a single-body robot's root, where native targets are planned from."""
+        if not self._task_args["dual_arm_embodied"]:
+            return None
+        origin = self._native_env.robot.left_entity_origion_pose
+        position = np.asarray(origin.p, dtype=np.float64).reshape(3)
+        return np.concatenate([position, np.asarray(origin.q, dtype=np.float64).reshape(4)])
+
+    def _urdf_path(self, args: Mapping[str, Any]) -> Path | None:
+        """The URDF of both arms when they share one embodiment and its assets are installed."""
+        cfg = args.get("left_embodiment_config")
+        if args["left_robot_file"] != args["right_robot_file"] or not cfg or not cfg.get("urdf_path"):
+            return None
+        path = self._repo_root / args["left_robot_file"] / str(cfg["urdf_path"])
+        return path if path.is_file() else None
+
     def _instantiate_native(self, task_name: str) -> Any:
         if self._native_factory is not None:
             return self._native_factory(task_name)
@@ -476,6 +421,7 @@ class RoboTwinEnv(BaseEnv):
         self._native_env = None
         self._scene_initialized = False
         self._actual_seed = None
+        self._base_pose = None
         if native is None:
             return
         close_fn = getattr(native, "close_env", None)
@@ -518,32 +464,46 @@ class RoboTwinEnv(BaseEnv):
             raise SandboxError(
                 ErrorCode.TASK_NOT_FOUND, f"unknown RoboTwin task: {task_name!r}"
             )
-        robot_key = env_cfg_type or "aloha_agilex"
-        robot_dims = self._robot_info.get(robot_key, {"arm_dim": [6, 6], "ee_dim": [1, 1]})
-        resolved_type: ActionType = action_type if action_type in ("joint", "ee") else "joint"
-        schemas = {
-            "joint": _build_robotwin_action_schema("joint", robot_dims),
-            "ee": _build_robotwin_action_schema("ee", robot_dims),
-        }
-        active_schema = schemas[resolved_type]
+        resolved_type: ActionType = action_type if action_type in ACTION_TYPES else "joint"
+        args = self._task_config(env_cfg_type)
+        arms = self._arms(args)
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_id": task_name,
             "task_name": task_name,
             "instruction": task_name.replace("_", " "),
             "max_steps": self._step_limits[task_name],
-            "robot": robot_key,
-            "is_mobile": False,
-            "cameras": list(CAMERA_NAME_MAP.values()),
-            "action_keys": dict(active_schema["keys"]),
-            "action_schema": active_schema,
-            "action_schemas": schemas,
-            "observation_schema": robot_observation_schema(schemas["joint"], schemas["ee"]),
-            "action_space": {
-                "arm_dim": list(robot_dims["arm_dim"]),
-                "ee_dim": list(robot_dims["ee_dim"]),
+            "action_type": resolved_type,
+            "action_types": list(ACTION_TYPES),
+            "metadata": {
+                # A step runs a planned trajectory of varying length, so there is
+                # no fixed control frequency.
+                "physics_dt_s": float(args.get("timestep", 1 / 250)),
+                "robot_spec": robot_spec(
+                    "+".join(map(str, args["embodiment"][:2])),
+                    "dual_arm",
+                    arms,
+                    base_link=self._base_link(args),
+                ),
+                # Native joint readings are drive targets and the commanded gripper opening.
+                "state_spec": state_spec(arms, joint_source="commanded", ee_source="commanded"),
+                "action_spec": action_spec(arms, resolved_type),
+                "camera_spec": self._camera_spec(args),
             },
-            "metadata": {"task_config": self._task_config_name},
+            "extensions": {"task_config": self._task_config_name},
         }
+
+    def _on_get_robot_description(self, spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]:
+        description = super()._on_get_robot_description(spec, env_cfg_type)
+        urdf = self._urdf_path(self._task_config(env_cfg_type))
+        if urdf is not None:
+            description["urdf"] = parse_urdf(urdf)
+        return description
+
+    def _on_get_doc(self, task_specs: list[TaskSpec], robot: RobotDescription | None) -> str:
+        return render_doc(
+            capabilities=self.capabilities(), task_specs=task_specs, robot=robot, notes=_DOC_NOTES
+        )
 
     def _resolve_single_task(self, params: Mapping[str, Any]) -> str:
         tasks = params.get("tasks")
@@ -574,6 +534,11 @@ class RoboTwinEnv(BaseEnv):
             raise SandboxError(
                 ErrorCode.UNSUPPORTED_OPERATION, "RoboTwin does not support auto_reset=True"
             )
+        action_type = params.get("action_type", "joint")
+        if action_type not in ACTION_TYPES:
+            raise SandboxError(
+                ErrorCode.INVALID_FRAME, f"action_type must be one of {list(ACTION_TYPES)}"
+            )
         task_name = self._resolve_single_task(params)
         if task_name not in self._step_limits:
             raise SandboxError(
@@ -583,7 +548,7 @@ class RoboTwinEnv(BaseEnv):
         self._close_native()
         env_cfg_type = params.get("env_cfg_type")
         self._task_name = task_name
-        self._action_type = str(params.get("action_type", "joint"))
+        self._action_type = action_type
         self._image_encoding = str(params.get("image_encoding", "raw"))
         self._jpeg_quality = int(params.get("jpeg_quality", 95))
         self._sensors = params["sensors"]
@@ -609,15 +574,14 @@ class RoboTwinEnv(BaseEnv):
         with self._obs_lock:
             self._obs_snapshot = None
 
-        active_action_type: ActionType = "ee" if self._action_type == "ee" else "joint"
-        spec = self.describe_task(task_name, env_cfg_type, action_type=active_action_type)
+        spec = self.describe_task(task_name, env_cfg_type, action_type=action_type)
+        spec["max_steps"] = self._max_steps
+        self._action_spec = spec["metadata"]["action_spec"]
         return {
             "task_names": [task_name],
             "is_heterogeneous": False,
             "num_envs": 1,
-            "is_mobile": False,
-            "action_type": active_action_type,
-            "action_schema": spec["action_schema"],
+            "action_type": action_type,
             "max_steps_per_env": [self._max_steps],
             "auto_reset": False,
             "supports_independent_reset": False,
@@ -686,6 +650,7 @@ class RoboTwinEnv(BaseEnv):
                     details={"requested_seed": seed, "actual_seed": int(actual_ep_num)},
                 )
             self._actual_seed = int(actual_ep_num) if actual_ep_num is not None else seed
+            self._base_pose = self._native_base_pose()
 
             self._native_env.step_lim = self._max_steps
             if hasattr(self._native_env, "eval_video_path"):
@@ -698,16 +663,7 @@ class RoboTwinEnv(BaseEnv):
             if callable(get_instr) and get_instr()
             else self._task_name.replace("_", " ")
         )
-        obs = robotwin_obs_to_v1(
-            raw_obs,
-            task_name=self._task_name,
-            step=0,
-            instruction=self._instruction,
-            image_encoding=self._image_encoding,
-            jpeg_quality=self._jpeg_quality,
-            include_depth=self._sensors["depth"],
-            include_calibration=self._sensors["calibration"],
-        )
+        obs = self._observation(raw_obs)
         with self._obs_lock:
             self._obs_snapshot = (obs, 0, False)
 
@@ -749,11 +705,12 @@ class RoboTwinEnv(BaseEnv):
                 "infos": [{}],
             }
 
-        flat_action, rt_action_type = action_to_robotwin_flat(
-            action, action_type=self._action_type
+        flat_action = action_to_robotwin_flat(
+            action, self._action_spec, self._action_type, self._base_pose
         )
+        action_ns = time.time_ns()
         with _push_cwd(self._repo_root):
-            succeeded = self._take_native_action(flat_action, rt_action_type)
+            succeeded = self._take_native_action(flat_action, _NATIVE_ACTION_TYPES[self._action_type])
             raw_obs = self._native_env.get_obs()
             check_fn = getattr(self._native_env, "check_success", None)
             self._success = bool(
@@ -767,16 +724,7 @@ class RoboTwinEnv(BaseEnv):
         reward = 1.0 if self._success else 0.0
         reason = ("success" if self._success else "timeout") if self._done else None
 
-        obs = robotwin_obs_to_v1(
-            raw_obs,
-            task_name=self._task_name,
-            step=self._step_count,
-            instruction=self._instruction,
-            image_encoding=self._image_encoding,
-            jpeg_quality=self._jpeg_quality,
-            include_depth=self._sensors["depth"],
-            include_calibration=self._sensors["calibration"],
-        )
+        obs = self._observation(raw_obs, action_ns)
         with self._obs_lock:
             self._obs_snapshot = (obs, self._step_count, self._done)
 
@@ -801,6 +749,18 @@ class RoboTwinEnv(BaseEnv):
             ],
             "infos": [{}],
         }
+
+    def _observation(self, raw_obs: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
+        return robotwin_obs_to_v2(
+            raw_obs,
+            instruction=self._instruction,
+            image_encoding=self._image_encoding,
+            jpeg_quality=self._jpeg_quality,
+            include_depth=self._sensors["depth"],
+            include_calibration=self._sensors["calibration"],
+            action_timestamp_ns=action_ns,
+            base_pose=self._base_pose,
+        )
 
     def _take_native_action(self, flat_action: np.ndarray, action_type: str) -> bool:
         """Run one native ``take_action``; return whether the task succeeded during it.
@@ -848,17 +808,9 @@ class RoboTwinEnv(BaseEnv):
                 ErrorCode.INVALID_ACTION, "RoboTwin expects a 1-element action_chunks list"
             )
         seq = action_chunks[0]
-        if isinstance(seq, np.ndarray):
-            if seq.ndim != 2 or seq.shape[0] < 1:
-                raise SandboxError(
-                    ErrorCode.INVALID_ACTION,
-                    f"ndarray action chunk must be 2D (chunk_len>=1, dim), got {seq.shape}",
-                )
-            steps = [seq[k] for k in range(seq.shape[0])]
-        elif isinstance(seq, (list, tuple)) and len(seq) > 0:
-            steps = list(seq)
-        else:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunk must be non-empty")
+        if not isinstance(seq, (list, tuple)) or not seq:
+            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunk must be a non-empty list of actions")
+        steps = list(seq)
 
         total_reward = 0.0
         executed = 0

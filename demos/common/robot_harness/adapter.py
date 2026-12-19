@@ -11,7 +11,7 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
-from robosandbox_api import ErrorCode, SandboxEnv, SandboxError, clone_data
+from robosandbox_api import ErrorCode, SandboxEnv, SandboxError, clone_data, iter_fields
 from robosandbox_api.access import SessionLink
 
 from .actions import make_action
@@ -87,10 +87,9 @@ class RoboSandboxAdapter(RobotHarnessTools):
         self._observations = list(observations)
         self._spec = self._specs[slot_idx] if self._specs else {}
         obs = observations[slot_idx]
-        self.step_count = int(counts[slot_idx] if counts else obs.get("step", 0))
+        self.step_count = int(counts[slot_idx] if counts else 0)
         self.task_name = str(
             (task_names[slot_idx] if task_names else None)
-            or obs.get("task_name")
             or self._spec.get("task_name")
             or self._spec.get("task_id")
             or ""
@@ -118,19 +117,14 @@ class RoboSandboxAdapter(RobotHarnessTools):
                 self.env_done = result["dones"][0]
         return self._observations[self.slot_idx]
 
-    def _schema(self, slot: int) -> dict[str, Any]:
+    def _action_spec(self, slot: int) -> dict[str, Any]:
         spec = self._specs[slot] if self._specs else {}
-        schema = spec.get("action_schema") or spec.get("action_schemas", {}).get(self.action_type)
-        if schema and schema.get("keys"):
-            return schema
-        if spec.get("action_keys"):
-            return {"keys": spec["action_keys"]}
-        return self._env.action_schema or {}
+        return (spec.get("metadata") or {}).get("action_spec") or self._env.action_spec or {}
 
-    def _step(self, target: dict[str, np.ndarray], steps: int) -> dict[str, Any]:
+    def _step(self, target: dict[str, dict[str, np.ndarray]], steps: int) -> dict[str, Any]:
         # BaseEnv advances all slots together. Hold the others at their measured positions.
         actions = [
-            target if idx == self.slot_idx else make_action(obs, self._schema(idx))
+            target if idx == self.slot_idx else make_action(obs, self._action_spec(idx))
             for idx, obs in enumerate(self._observations)
         ]
         if steps == 1:
@@ -150,36 +144,29 @@ class RoboSandboxAdapter(RobotHarnessTools):
         t0 = time.perf_counter()
         obs = self._observations[self.slot_idx]
         spec = self._spec
-        action_schema = self._schema(self.slot_idx)
-        action_keys = action_schema.get("keys", {})
-
-        vision = obs.get("vision") or {}
-        cameras = list(spec.get("cameras") or list(vision.keys()))
-        state = obs.get("state") or {}
+        metadata = spec.get("metadata") or {}
+        action_spec = self._action_spec(self.slot_idx)
+        state_spec = metadata.get("state_spec") or {}
+        cameras = metadata.get("camera_spec") or {}
         data: dict[str, Any] = {
-            "robot": spec.get("robot") or spec.get("embodiment") or "robot",
-            "task_name": self.task_name or obs.get("task_name", ""),
+            "robot": (metadata.get("robot_spec") or {}).get("name") or "robot",
+            "task_name": self.task_name,
             "instruction": self.instruction,
             "action_type": self.action_type,
-            "action_keys": {str(k): int(v) for k, v in action_keys.items()},
-            "cameras": cameras,
+            "action_paths": {f"{p}/{n}": _size(f) for p, n, f in iter_fields(action_spec)},
+            "cameras": list(cameras or obs.get("vision") or {}),
             "max_steps": spec.get("max_steps"),
-            "control_hz": spec.get("control_hz"),
+            "frequency_hz": metadata.get("frequency_hz"),
             "current_step": self.step_count,
-            "current_state": _round_state(state),
+            "current_state": _round_state(obs.get("state") or {}),
         }
-        if action_schema:
-            data["action_schema"] = clone_data(action_schema)
-        action_fields = action_schema.get("fields", {})
-        args = [
-            _field_signature(name, {**action_fields.get(name, {}), "shape": [dim]})
-            for name, dim in action_keys.items()
-        ]
+        if action_spec:
+            data["action_spec"] = clone_data(action_spec)
+        if state_spec:
+            data["state_spec"] = clone_data(state_spec)
+        args = [_field_signature(f"{p}/{n}", f) for p, n, f in iter_fields(action_spec)]
         data["action_signature"] = "act(action={" + ", ".join(args) + "})"
-        observation_schema = spec.get("observation_schema") or {}
-        if observation_schema:
-            data["observation_schema"] = clone_data(observation_schema)
-        data["observation_signature"] = _observation_signature(obs, observation_schema)
+        data["observation_signature"] = _observation_signature(obs, state_spec)
         return ToolOutput(
             tool_name="describe_robot",
             ok=True,
@@ -215,7 +202,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             )
 
         data = {
-            "task_name": obs.get("task_name", self.task_name or ""),
+            "task_name": self.task_name,
             "instruction": self.instruction,
             "step_count": self.step_count,
             "done": self.env_done,
@@ -250,7 +237,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             n_steps = max(1, min(8, int(steps)))
             target = make_action(
                 self._observations[self.slot_idx],
-                self._schema(self.slot_idx),
+                self._action_spec(self.slot_idx),
                 action=action,
                 delta=delta,
             )
@@ -329,7 +316,9 @@ def _rgb_to_lossless_bmp(rgb: np.ndarray, *, max_side: int | None = None) -> byt
 def _round_state(state: Mapping[str, Any], *, digits: int = 4) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in state.items():
-        if isinstance(v, np.ndarray):
+        if isinstance(v, Mapping):
+            out[str(k)] = _round_state(v, digits=digits)
+        elif isinstance(v, np.ndarray):
             out[str(k)] = [round(float(x), digits) for x in v.reshape(-1).tolist()]
         elif isinstance(v, (list, tuple)):
             out[str(k)] = [round(float(x), digits) if isinstance(x, (int, float)) else x for x in v]
@@ -338,6 +327,14 @@ def _round_state(state: Mapping[str, Any], *, digits: int = 4) -> dict[str, Any]
         else:
             out[str(k)] = v
     return out
+
+
+def _size(field: Mapping[str, Any]) -> int:
+    return int(np.prod(field.get("shape") or [1]))
+
+
+# Camera fields carry fixed units in Robot Data Format v2.0.
+_CAMERA_FIELDS = {"color": {"unit": "RGB"}, "depth": {"unit": "m"}, "approximate_depth": {"unit": "mm"}}
 
 
 def _field_signature(name: str, spec: Mapping[str, Any], sample: Any = None) -> str:
@@ -351,25 +348,25 @@ def _field_signature(name: str, spec: Mapping[str, Any], sample: Any = None) -> 
     if shape is None and isinstance(sample, (tuple, list)):
         shape = [len(sample)]
     dims = "[" + ", ".join(map(str, shape)) + "]" if shape is not None else ""
-    notes = [str(spec[k]) for k in ("unit", "frame", "representation") if spec.get(k)]
+    notes = [str(spec[k]) for k in ("unit", "frame", "mode") if spec.get(k)]
     if spec.get("bounds") is not None:
         notes.append(str(spec["bounds"]))
     suffix = f" ({', '.join(notes)})" if notes else ""
     return f"{name}: {dtype or 'array'}{dims}{suffix}"
 
 
-def _observation_signature(obs: Mapping[str, Any], schema: Mapping[str, Any]) -> str:
-    state = schema.get("state", {})
+def _observation_signature(obs: Mapping[str, Any], state_spec: Mapping[str, Any]) -> str:
     fields = [
-        _field_signature(f"state.{name}", state.get(name, {}), value)
-        for name, value in (obs.get("state") or {}).items()
+        _field_signature(f"state/{part}/{name}", (state_spec.get(part) or {}).get(name, {}), value)
+        for part, values in (obs.get("state") or {}).items()
+        if isinstance(values, Mapping)
+        for name, value in values.items()
         if value is not None
     ]
     for camera, values in (obs.get("vision") or {}).items():
-        camera_schema = schema.get("vision", {}).get(camera, {})
         if isinstance(values, Mapping):
             fields.extend(
-                _field_signature(f"vision.{camera}.{name}", camera_schema.get(name, {}), value)
+                _field_signature(f"vision/{camera}/{name}", _CAMERA_FIELDS.get(name, {}), value)
                 for name, value in values.items()
                 if value is not None and name != "timestamp_ns"
             )

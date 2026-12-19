@@ -11,7 +11,8 @@ import numpy as np
 
 from robosandbox_api.base_env.protocol import PROTOCOL_VERSION, ErrorCode, SandboxError
 from robosandbox_api.base_env.source import BaseEnv
-from robosandbox_api.base_env.types import ActionType, build_action_schema, encode_rgb_jpeg
+from robosandbox_api.base_env.types import ActionType, encode_rgb_jpeg
+from robosandbox_api.data_format import DATA_FORMAT_VERSION, joint_spec, pose_spec
 
 
 def _make_rgb_image(seed: int, step: int) -> np.ndarray:
@@ -81,44 +82,42 @@ class FakeRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         if task_name not in {"align_blocks", "cover_blocks"}:
             raise SandboxError(ErrorCode.TASK_NOT_FOUND, f"unknown task: {task_name}")
-        joint_schema = build_action_schema(
-            "joint",
-            {"left_arm_joint_state": 6, "right_arm_joint_state": 6},
-            fields={
-                "left_arm_joint_state": {"semantic": "joint_position", "unit": "rad"},
-                "right_arm_joint_state": {"semantic": "joint_position", "unit": "rad"},
-            },
-        )
-        ee_schema = build_action_schema(
-            "ee",
-            {"left_ee_pose": 7, "right_ee_pose": 7},
-            fields={
-                "left_ee_pose": {
-                    "semantic": "ee_pose",
-                    "representation": "xyz_wxyz",
-                    "unit": "m+quat_wxyz",
-                    "frame": "robot_base",
-                },
-                "right_ee_pose": {
-                    "semantic": "ee_pose",
-                    "representation": "xyz_wxyz",
-                    "unit": "m+quat_wxyz",
-                    "frame": "robot_base",
-                },
-            },
-        )
-        schemas = {"joint": joint_schema, "ee": ee_schema}
+        joints = [f"joint{i}" for i in range(1, 7)]
         resolved_type: ActionType = action_type if action_type in ("joint", "ee") else "joint"
-        active_schema = schemas[resolved_type]
+        if resolved_type == "ee":
+            action_spec = {
+                side: {"ee_pose": pose_spec("base", mode="absolute")}
+                for side in ("left_arm", "right_arm")
+            }
+        else:
+            action_spec = {
+                side: {"joint_state": joint_spec(joints, mode="absolute")}
+                for side in ("left_arm", "right_arm")
+            }
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
             "instruction": f"Complete {task_name}",
             "max_steps": 5,
-            "robot": env_cfg_type or "arx_x5",
-            "cameras": ["cam_head"],
-            "action_keys": dict(active_schema["keys"]),
-            "action_schema": active_schema,
-            "action_schemas": schemas,
+            "action_type": resolved_type,
+            "action_types": ["joint", "ee"],
+            "metadata": {
+                "frequency_hz": 10.0,
+                "robot_spec": {
+                    "name": env_cfg_type or "arx_x5",
+                    "embodiment": "dual_arm",
+                    "is_mobile": False,
+                    "parts": {
+                        "left_arm": {"kind": "arm", "joint_names": joints, "ee_link": "left_link6"},
+                        "right_arm": {"kind": "arm", "joint_names": joints, "ee_link": "right_link6"},
+                    },
+                },
+                "state_spec": {
+                    "left_arm": {"joint_state": joint_spec(joints, source="measured")},
+                },
+                "action_spec": action_spec,
+                "camera_spec": {"cam_head": {"sensor_type": "camera", "shape": [16, 16, 3]}},
+            },
         }
 
     def _expand_tasks(self, params: dict[str, Any]) -> list[str]:
@@ -158,11 +157,9 @@ class FakeRobotEnv(BaseEnv):
         img = _make_rgb_image(self._seeds[idx], self._step_counts[idx])
         color: Any = encode_rgb_jpeg(img, quality=95) if self._image_encoding == "jpeg" else img
         return {
-            "data_format_version": "v1.0",
-            "env_idx": idx,
-            "task_name": self._task_names[idx],
-            "step": self._step_counts[idx],
+            "data_format_version": DATA_FORMAT_VERSION,
             "instruction": f"Complete {self._task_names[idx]}",
+            "time": {"timestamp_ns": time.time_ns(), "sim_step": self._step_counts[idx]},
             "vision": {
                 "cam_head": {
                     "color": color,
@@ -175,8 +172,15 @@ class FakeRobotEnv(BaseEnv):
                 }
             },
             "state": {
-                "left_arm_joint_state": np.full(6, float(self._step_counts[idx]), dtype=np.float32),
+                "left_arm": {
+                    "joint_state": np.full(6, float(self._step_counts[idx]), dtype=np.float32),
+                },
             },
+            "privileged_info": {
+                "object_ids": ["block"],
+                "object_poses": np.zeros((1, 7), dtype=np.float64),
+            },
+            "extensions": {"scoring_key": self._secret_scoring_key},
         }
 
     def _on_reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:

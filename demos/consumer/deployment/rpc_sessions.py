@@ -22,7 +22,7 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
         sys.path.insert(0, _p)
 
 from demos.common.episode_loops import (  # noqa: E402
-    _dummy_action_from_obs,
+    hold_all,
     run_closed_book_eval,
     run_rl_rollout,
 )
@@ -49,8 +49,7 @@ async def run_async_rl_sample(
             force=True,
         )
         rst = await env.reset(seeds=[201, 202])
-        actions = [_dummy_action_from_obs(o) for o in rst["observations"]]
-        res = await env.step(actions)
+        res = await env.step(hold_all(env, rst["observations"]))
         cam_name, cam = next(iter((res["observations"][0].get("vision") or {}).items()))
         img = cam["color"]
         print(

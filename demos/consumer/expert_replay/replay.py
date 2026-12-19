@@ -25,6 +25,8 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
         sys.path.insert(0, _p)
 
 from demos.common.env_factory import add_provider_args, open_env_from_args  # noqa: E402
+from demos.common.robot_harness.actions import make_action  # noqa: E402
+from robosandbox_api import hold_action, iter_fields  # noqa: E402
 
 DEFAULT_TRACE = Path(__file__).resolve().parent / "assets" / "sample_211_pi_x5_ee_trace.json"
 
@@ -38,8 +40,8 @@ def _load_trace_actions(trace_path: Path) -> dict[str, Any]:
 
 def _load_bundle_joint_actions(
     bundle_dir: Path,
-    act_joint_names: list[str],
-    q0: np.ndarray,
+    hold: dict[str, dict[str, Any]],
+    action_spec: dict[str, Any],
     *,
     settle_steps: int = 15,
     warmup_steps: int = 5,
@@ -50,11 +52,14 @@ def _load_bundle_joint_actions(
     ticks = [t for t in align["action_native_ticks"] if isinstance(t, int) and 0 <= t < len(jp)]
 
     def _to_act(qpos: dict[str, float]) -> dict[str, Any]:
-        vec = np.asarray(q0, dtype=np.float32).copy()
-        for i, jn in enumerate(act_joint_names):
-            if jn in qpos:
-                vec[i] = float(qpos[jn])
-        return {"joint_pos": vec}
+        # Component i of a field drives the joint named names[i]; others hold.
+        action = {part: {f: np.array(v, dtype=np.float64) for f, v in fields.items()} for part, fields in hold.items()}
+        for part, name, field in iter_fields(action_spec):
+            values = action[part][name].reshape(-1)
+            for i, joint in enumerate(field.get("names") or ()):
+                if joint in qpos:
+                    values[i] = float(qpos[joint])
+        return action
 
     actions = [_to_act(jp[0][0]["qpos"])] * max(0, warmup_steps)
     actions.extend(_to_act(jp[t][0]["qpos"]) for t in ticks)
@@ -121,16 +126,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 force=True,
             )
             rst_nop = env.reset(seeds=[seed])
-            obs_nop = rst_nop["observations"][0]
-            if action_type == "ee":
-                hold_act: dict[str, Any] = {
-                    "left_ee_pose": np.asarray(obs_nop["state"]["left_ee_pose"], dtype=np.float32),
-                    "left_ee_aperture": 1.0,
-                    "right_ee_pose": np.asarray(obs_nop["state"]["right_ee_pose"], dtype=np.float32),
-                    "right_ee_aperture": 1.0,
-                }
-            else:
-                hold_act = {"joint_pos": np.asarray(obs_nop["state"]["joint_pos"], dtype=np.float32)}
+            hold_act = hold_action(rst_nop["observations"][0], env.action_spec)
             for _ in range(5):
                 env.step([hold_act])
             env.score(final_check=True)
@@ -169,21 +165,23 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         print(f"  Initial score={init_score} goal_success={init_ok}", flush=True)
 
         if trace_data is not None:
+            # A recorded step may move one arm only; complete it from the latest frame.
             actions = list(trace_data["actions"])
             if args.settle_steps > 0 and actions:
                 actions.extend([actions[-1]] * args.settle_steps)
         else:
-            meta = obs0.get("metadata") or {}
-            act_names = list((meta.get("action_spec") or meta.get("robot_spec") or {}).get("joint_names") or ())
-            q0 = np.asarray(obs0["state"]["joint_pos"], dtype=np.float32)
             actions = _load_bundle_joint_actions(
-                args.bundle_dir, act_names, q0, settle_steps=args.settle_steps
+                args.bundle_dir,
+                hold_action(obs0, env.action_spec),
+                env.action_spec,
+                settle_steps=args.settle_steps,
             )
 
         max_reward = 0.0
         first_success_step: int | None = None
+        obs = obs0
         for idx, act in enumerate(actions, start=1):
-            res = env.step([act])
+            res = env.step([make_action(obs, env.action_spec, action=act)])
             obs = res["observations"][0]
             if args.save_frames_dir is not None and (idx % args.frame_stride == 0 or res["dones"][0]):
                 _maybe_save_frame(obs, args.save_frames_dir, idx, args.camera)

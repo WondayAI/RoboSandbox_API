@@ -13,7 +13,7 @@ The code that runs this loop lives in `robot_harness/`. The [inference](../consu
 | File | What to look for |
 | --- | --- |
 | [env_factory.py](env_factory.py) | Select Source, RPC, Docker, RoboTwin or RoboDojo with `--provider`. |
-| [adapter.py](robot_harness/adapter.py) | Build a `TurnContext` from the task, initial observation and action schema for one slot. |
+| [adapter.py](robot_harness/adapter.py) | Build a `TurnContext` from the task, initial observation and action spec for one slot. |
 | [tools.py](robot_harness/tools.py) | Inspect the four tools, their arguments and the log of calls. |
 | [actions.py](robot_harness/actions.py) | Convert absolute targets or relative changes into a complete action for one slot. |
 | [harness.py](robot_harness/harness.py) | Follow the model and tool calls inside `Harness.run_turn(ctx)`. |

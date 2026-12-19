@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import threading
 
+from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
 from ..base_env.types import clone_data
+from ..data_format import robot_description
 from .grants import SessionAuth
 from .local import Local
 
@@ -49,8 +51,8 @@ class _Snapshot:
         return self._data["action_type"]
 
     @property
-    def action_schema(self):
-        return clone_data(self._data["action_schema"])
+    def action_spec(self):
+        return clone_data(self._data["action_spec"])
 
     @property
     def step_counts(self):
@@ -75,6 +77,34 @@ class _Snapshot:
             return clone_data(
                 observations if env_ids is None else [observations[i] for i in env_ids]
             )
+
+    def get_robot_description(self, slot=0):
+        """Describe the robot of one slot from the specs this link may see."""
+        self._check_open()
+        specs = self._data["task_specs"]
+        return robot_description(specs[slot] if specs else {})
+
+    def get_doc(self):
+        """Explain the formats and the calls available on this link."""
+        self._check_open()
+        specs = self._data["task_specs"]
+        with self._lock:
+            cameras = [
+                camera
+                for obs in self._data["observations"]
+                for camera in (obs.get("vision") or {}).values()
+            ]
+        # Document the camera fields this link's frames carry.
+        sensors = {
+            "supports_depth": any("depth" in camera for camera in cameras),
+            "supports_camera_meta": any("intrinsics" in camera for camera in cameras),
+        }
+        return render_doc(
+            capabilities=sensors,
+            task_specs=distinct_specs(specs),
+            robot=robot_description(specs[0]) if specs else None,
+            operations=LINK_OPERATIONS,
+        )
 
 
 class SessionLink(_Snapshot):

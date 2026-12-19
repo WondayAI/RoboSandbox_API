@@ -15,16 +15,16 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from .session import SessionState
+from .session import SessionState, session_task_specs, write_session_specs
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     ErrorCode,
     SandboxError,
 )
+from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionSchema,
     ActionType,
     CancelChunkResult,
     Capabilities,
@@ -40,8 +40,13 @@ from robosandbox_api.base_env.types import (
     StepChunkResult,
     StepResult,
     TaskSpec,
-    build_action_schema,
     clone_data,
+)
+from robosandbox_api.data_format import (
+    ActionSpec,
+    RobotDescription,
+    check_action_spec,
+    robot_description,
 )
 
 
@@ -191,7 +196,8 @@ class BaseEnv(ABC):
         self._active_session_id: str | None = None
         self._active_batch_id: str | None = None
         self._active_action_type: ActionType | None = None
-        self._active_action_schema: dict[str, Any] | None = None
+        self._active_action_spec: dict[str, Any] | None = None
+        self._active_env_cfg_type: str | None = None
         self._active_task_specs: tuple[dict[str, Any], ...] = ()
         self._closed: bool = False
 
@@ -208,8 +214,9 @@ class BaseEnv(ABC):
         return self._active_action_type
 
     @property
-    def action_schema(self) -> ActionSchema | None:
-        return clone_data(self._active_action_schema) if self._active_action_schema is not None else None
+    def action_spec(self) -> ActionSpec | None:
+        """Slot 0's action spec. Read ``task_specs[i]`` when slots differ."""
+        return clone_data(self._active_action_spec) if self._active_action_spec is not None else None
 
     @property
     def task_specs(self) -> tuple[TaskSpec, ...]:
@@ -240,7 +247,7 @@ class BaseEnv(ABC):
         *,
         action_type: ActionType | None = None,
     ) -> TaskSpec:
-        """Return static task metadata (instruction, cameras, action_schema, ...)."""
+        """Return the static TaskSpec: instruction, limits and v2.0 metadata for one slot."""
 
     @abstractmethod
     def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -317,12 +324,59 @@ class BaseEnv(ABC):
     def _on_close(self) -> None:
         return None
 
+    def _on_get_robot_description(
+        self, spec: TaskSpec, env_cfg_type: str | None
+    ) -> dict[str, Any]:
+        """Describe the robot in ``spec``. Override to add a parsed ``urdf``."""
+        return dict(robot_description(spec))
+
+    def _on_get_doc(
+        self, task_specs: list[TaskSpec], robot: RobotDescription | None
+    ) -> str:
+        """Render the formats and calls. Override to append benchmark notes."""
+        return render_doc(capabilities=self.capabilities(), task_specs=task_specs, robot=robot)
+
     # ------------------------------------------------------------------
     # Public SandboxEnv API
     # ------------------------------------------------------------------
 
     def health(self) -> HealthStatus:
         return clone_data(self._on_health())
+
+    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
+        """Describe the session's robot, or the robot of ``env_cfg_type``."""
+        self._ensure_open()
+        specs = self._active_task_specs
+        if specs and env_cfg_type in (None, self._active_env_cfg_type):
+            return clone_data(self._on_get_robot_description(specs[0], self._active_env_cfg_type))
+        task_ids = self.capabilities().get("task_ids") or []
+        if not task_ids:
+            raise SandboxError(ErrorCode.TASK_NOT_FOUND, "no task is available to describe the robot")
+        spec = _call_describe_task_compat(self.describe_task, str(task_ids[0]), env_cfg_type, None)
+        return clone_data(self._on_get_robot_description(spec, env_cfg_type))
+
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        """Explain the observation and action formats and the available calls.
+
+        With ``task_name``, document that task like ``describe_task``. Otherwise
+        document the active session, or list the tasks when there is none.
+        """
+        self._ensure_open()
+        robot: RobotDescription | None = None
+        specs: list[TaskSpec] = []
+        if task_name is not None:
+            specs = [_call_describe_task_compat(self.describe_task, task_name, env_cfg_type, action_type)]
+            robot = self._on_get_robot_description(specs[0], env_cfg_type)  # type: ignore[assignment]
+        elif self._active_task_specs:
+            specs = distinct_specs(self._active_task_specs)  # type: ignore[arg-type]
+            robot = self._on_get_robot_description(specs[0], self._active_env_cfg_type)  # type: ignore[assignment]
+        return str(self._on_get_doc(clone_data(specs), clone_data(robot)))
 
     def create_session(
         self,
@@ -396,25 +450,29 @@ class BaseEnv(ABC):
                 res.setdefault(key, params[key])
             res.setdefault("action_type", action_type)
 
-            # Resolve & cache per-slot task_specs and active action_schema for consumer tools.
-            resolved_specs = self._resolve_session_task_specs(
-                res, env_cfg_type=env_cfg_type, action_type=action_type
-            )
-            if resolved_specs:
-                res.setdefault("task_specs", list(resolved_specs))
-                res.setdefault("task_spec", dict(resolved_specs[0]))
-
-            resolved_schema = self._resolve_session_action_schema(
-                res, resolved_specs, action_type=action_type
-            )
-            if resolved_schema is not None:
-                res["action_schema"] = resolved_schema
+            # A session link must be able to send every declared action field.
+            try:
+                resolved_specs = self._resolve_session_task_specs(
+                    res, env_cfg_type=env_cfg_type, action_type=action_type
+                )
+                for spec in resolved_specs:
+                    if action_spec := (spec.get("metadata") or {}).get("action_spec"):
+                        check_action_spec(action_spec)
+            except ValueError:
+                # The provider has replaced any previous session with this one.
+                self._active_session_id = None
+                self._active_batch_id = None
+                self._clear_session_specs()
+                self._on_close_session(sid)
+                raise
+            resolved_spec = write_session_specs(res, resolved_specs)
 
             self._active_session_id = sid
             self._session.create(res)
             self._active_batch_id = None
             self._active_action_type = action_type
-            self._active_action_schema = clone_data(resolved_schema) if resolved_schema is not None else None
+            self._active_action_spec = clone_data(resolved_spec) if resolved_spec is not None else None
+            self._active_env_cfg_type = env_cfg_type
             self._active_task_specs = tuple(clone_data(s) for s in resolved_specs)
             return clone_data(res)
 
@@ -425,16 +483,11 @@ class BaseEnv(ABC):
         env_cfg_type: str | None,
         action_type: ActionType,
     ) -> list[dict[str, Any]]:
-        raw_specs = res.get("task_specs")
-        if isinstance(raw_specs, Sequence) and not isinstance(raw_specs, (str, bytes)) and raw_specs:
-            return [dict(s) for s in raw_specs if isinstance(s, Mapping)]
+        returned = session_task_specs(res)
+        if returned:
+            return returned
 
-        raw_single = res.get("task_spec")
         task_names = res.get("task_names")
-        n = len(task_names) if isinstance(task_names, Sequence) and not isinstance(task_names, (str, bytes)) else int(res.get("num_envs") or 1)
-        if isinstance(raw_single, Mapping):
-            return [dict(raw_single) for _ in range(max(1, n))]
-
         if isinstance(task_names, Sequence) and not isinstance(task_names, (str, bytes)) and task_names:
             cache: dict[str, dict[str, Any]] = {}
             specs: list[dict[str, Any]] = []
@@ -451,31 +504,6 @@ class BaseEnv(ABC):
             return specs
         return []
 
-    @staticmethod
-    def _resolve_session_action_schema(
-        res: Mapping[str, Any],
-        specs: Sequence[Mapping[str, Any]],
-        *,
-        action_type: ActionType,
-    ) -> dict[str, Any] | None:
-        explicit = res.get("action_schema")
-        if isinstance(explicit, Mapping) and explicit.get("keys"):
-            return dict(explicit)
-        if specs:
-            first = specs[0]
-            spec_schema = first.get("action_schema")
-            if isinstance(spec_schema, Mapping) and spec_schema.get("keys"):
-                return dict(spec_schema)
-            schemas_map = first.get("action_schemas")
-            if isinstance(schemas_map, Mapping):
-                selected = schemas_map.get(action_type)
-                if isinstance(selected, Mapping) and selected.get("keys"):
-                    return dict(selected)
-            raw_keys = first.get("action_keys")
-            if isinstance(raw_keys, Mapping) and raw_keys:
-                return dict(build_action_schema(action_type, raw_keys))
-        return None
-
     def close_session(self, session_id: str | None = None) -> CloseSessionResult:
         with self._write_lock:
             sid = self._resolve_session_id(session_id)
@@ -484,9 +512,7 @@ class BaseEnv(ABC):
                 self._active_session_id = None
                 self._active_batch_id = None
                 self._session.end()
-                self._active_action_type = None
-                self._active_action_schema = None
-                self._active_task_specs = ()
+                self._clear_session_specs()
             res.setdefault("ok", True)
             res.setdefault("session_id", sid)
             return clone_data(res)
@@ -702,9 +728,7 @@ class BaseEnv(ABC):
                 self._active_session_id = None
                 self._active_batch_id = None
                 self._session.end()
-                self._active_action_type = None
-                self._active_action_schema = None
-                self._active_task_specs = ()
+                self._clear_session_specs()
                 self._on_close()
 
     def __enter__(self) -> BaseEnv:
@@ -716,6 +740,12 @@ class BaseEnv(ABC):
     # ------------------------------------------------------------------
     # Internal state helpers
     # ------------------------------------------------------------------
+
+    def _clear_session_specs(self) -> None:
+        self._active_action_type = None
+        self._active_action_spec = None
+        self._active_env_cfg_type = None
+        self._active_task_specs = ()
 
     def _ensure_open(self) -> None:
         if self._closed:

@@ -1,12 +1,18 @@
 """One sliding joint, one target and six BaseEnv methods. No simulator required."""
 
+import time
+
 from robosandbox_api import (
+    DATA_FORMAT_VERSION,
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
     SandboxError,
-    build_action_schema,
+    check_action,
+    field_spec,
 )
+
+STEP_M = 0.01  # Each move shifts the slider by one centimeter.
 
 
 class ReachTargetEnv(BaseEnv):
@@ -21,10 +27,31 @@ class ReachTargetEnv(BaseEnv):
         if action_type not in (None, "joint"):
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use joint control")
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
-            "instruction": f"Move the slider to {self.target_cm} cm.",
-            "action_schema": build_action_schema("joint", {"delta_cm": 1}),
+            "instruction": f"Move the slider to {self.target_cm / 100} m.",
             "max_steps": 5,
+            "action_type": "joint",
+            "metadata": {
+                "robot_spec": {
+                    "name": "slider",
+                    "embodiment": "single_arm",
+                    "is_mobile": False,
+                    "parts": {"arm": {"kind": "arm", "joint_names": ["slider"]}},
+                },
+                "state_spec": {
+                    "arm": {"joint_state": field_spec(1, unit="m", names=["slider"], source="measured")}
+                },
+                "action_spec": {
+                    "arm": {
+                        "joint_state": field_spec(
+                            1, unit="m", names=["slider"], mode="delta", bounds=[-STEP_M, STEP_M],
+                            description="Move by -0.01, 0 or 0.01 m.",
+                        )
+                    }
+                },
+            },
+            "extensions": {"target_m": self.target_cm / 100},
         }
 
     def _on_create_session(self, params):
@@ -32,14 +59,16 @@ class ReachTargetEnv(BaseEnv):
         if not isinstance(task, str) or params.get("num_envs", 1) != 1 or params["auto_reset"]:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use one task, one slot and manual reset")
         spec = self.describe_task(task, action_type=params["action_type"])
+        self.slider_action_spec = spec["metadata"]["action_spec"]
         self.stop_on_success = params["terminate_on_success"]
         self.step_limit = params.get("max_steps", spec["max_steps"])
         return {"task_names": [task], "num_envs": 1, "task_spec": spec}
 
     def _observation(self):
         return {
-            "step": self.steps,
-            "state": {"position_cm": self.position_cm, "target_cm": self.target_cm},
+            "data_format_version": DATA_FORMAT_VERSION,
+            "time": {"timestamp_ns": time.time_ns()},
+            "state": {"arm": {"joint_state": [self.position_cm / 100]}},
         }
 
     def _on_reset(self, session_id, params):
@@ -56,13 +85,14 @@ class ReachTargetEnv(BaseEnv):
     def _on_step(self, session_id, actions, *, batch_id=None):
         if self.done:
             raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
-        if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
+        if not isinstance(actions, list) or len(actions) != 1:
             raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the slider")
-        delta = actions[0].get("delta_cm")
-        if delta not in ([-1], [0], [1]):
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Send one delta_cm value of -1, 0 or 1")
+        delta_m = float(check_action(actions[0], self.slider_action_spec)["arm"]["joint_state"][0])
+        move = round(delta_m / STEP_M)
+        if move not in (-1, 0, 1) or abs(delta_m - move * STEP_M) > 1e-9:
+            raise SandboxError(ErrorCode.INVALID_ACTION, "Move by -0.01, 0 or 0.01 m")
 
-        self.position_cm += delta[0]
+        self.position_cm += move
         self.steps += 1
         first_hit = self.position_cm == self.target_cm and not self.reached
         self.reached = self.reached or first_hit

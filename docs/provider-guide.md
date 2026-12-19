@@ -26,14 +26,21 @@ The robot has one move. Pressing the button earns 1 point. Waiting earns 0. This
 From the repository root, run `python -m pip install -e .`. Save the following code as `button.py` and run `python button.py`.
 
 ```python
+import time
+
 from robosandbox_api import (
+    DATA_FORMAT_VERSION,
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
     SandboxError,
-    build_action_schema,
+    check_action,
+    field_spec,
     open_source,
 )
+
+PRESS_M = 0.01  # A press moves the plunger 1 cm.
+PLUNGER = {"unit": "m", "names": ["plunger"], "description": "Plunger travel: 0 waits, 0.01 presses."}
 
 
 class ButtonEnv(BaseEnv):
@@ -46,10 +53,23 @@ class ButtonEnv(BaseEnv):
         if action_type not in (None, "joint"):
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use joint control")
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
-            "instruction": "Press the button in one move. Use 1 to press or 0 to wait.",
-            "action_schema": build_action_schema("joint", {"press": 1}),
+            "instruction": "Press the button in one move.",
+            "action_type": "joint",
             "max_steps": 1,
+            "metadata": {
+                "robot_spec": {
+                    "name": "plunger",
+                    "embodiment": "single_arm",
+                    "is_mobile": False,
+                    "parts": {"arm": {"kind": "arm", "joint_names": ["plunger"]}},
+                },
+                "state_spec": {"arm": {"joint_state": field_spec(1, source="measured", **PLUNGER)}},
+                "action_spec": {
+                    "arm": {"joint_state": field_spec(1, mode="absolute", bounds=[0.0, PRESS_M], **PLUNGER)}
+                },
+            },
         }
 
     def _on_create_session(self, params):
@@ -62,23 +82,34 @@ class ButtonEnv(BaseEnv):
         self.stop_on_success = params["terminate_on_success"]
         return {"task_names": [task], "num_envs": 1, "task_spec": spec}
 
+    def _observation(self):
+        return {
+            "data_format_version": DATA_FORMAT_VERSION,
+            "time": {"timestamp_ns": time.time_ns()},
+            "state": {"arm": {"joint_state": [PRESS_M if self.pressed else 0.0]}},
+        }
+
     def _on_reset(self, session_id, params):
         if params.get("max_steps", 1) != 1:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
         self.pressed = False
         self.steps = 0
-        return {"observations": [{"state": {"pressed": False}}]}
+        return {"observations": [self._observation()]}
 
     def _on_step(self, session_id, actions, *, batch_id=None):
         if self.steps:
             raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
-        if actions not in ([{"press": [0]}], [{"press": [1]}]):
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Send one press value of 0 or 1")
-        self.pressed = bool(actions[0]["press"][0])
+        if not isinstance(actions, list) or len(actions) != 1:
+            raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the button")
+        # BaseEnv resolved self.action_spec from the returned task_spec.
+        travel = float(check_action(actions[0], self.action_spec)["arm"]["joint_state"][0])
+        if travel not in (0.0, PRESS_M):
+            raise SandboxError(ErrorCode.INVALID_ACTION, "Send a plunger travel of 0 or 0.01 m")
+        self.pressed = travel == PRESS_M
         self.steps = 1
         success_stop = self.pressed and self.stop_on_success
         return {
-            "observations": [{"state": {"pressed": self.pressed}}],
+            "observations": [self._observation()],
             "rewards": [float(self.pressed)],
             "step_counts": [self.steps],
             "terminated": [success_stop],
@@ -100,9 +131,9 @@ if __name__ == "__main__":
         env.create_session(tasks="button", terminate_on_success=True)
         try:
             start = env.reset()
-            print("Before", start["observations"][0]["state"]["pressed"])
-            result = env.step([{"press": [1]}])
-            print("After", result["observations"][0]["state"]["pressed"])
+            print("Before", start["observations"][0]["state"]["arm"]["joint_state"][0])
+            result = env.step([{"arm": {"joint_state": [PRESS_M]}}])
+            print("After", result["observations"][0]["state"]["arm"]["joint_state"][0])
             print("Done", result["dones"][0])
             report = env.finish()
             print("Success", report["goal_success"][0])
@@ -111,17 +142,17 @@ if __name__ == "__main__":
             env.close_session()
 ```
 
-You should see the button change state.
+You should see the plunger move.
 
 ```text
-Before False
-After True
+Before 0.0
+After 0.01
 Done True
 Success True
 Score 1.0
 ```
 
-Change the consumer's action to `env.step([{"press": [0]}])` and run it again. You get `Done True`, `Success False` and `Score 0.0`. **Done** means the attempt ended. **Success** means the robot achieved the goal.
+Change the consumer's action to `env.step([{"arm": {"joint_state": [0.0]}}])` and run it again. You get `Done True`, `Success False` and `Score 0.0`. **Done** means the attempt ended. **Success** means the robot achieved the goal.
 
 To connect a real simulator, replace the assignments in `_on_reset` and `_on_step` with calls to your simulator. Read the resulting state from its sensors and compute the score from that state. The [slider example](../demos/provider/reach_target.py) shows a task that takes several moves.
 
@@ -152,11 +183,11 @@ The six required methods return dictionaries. Keep the keyword arguments after `
 | Method | Input | Return |
 | --- | --- | --- |
 | `capabilities` | No arguments beyond `self`. | A `Capabilities` dictionary with `task_ids` (list of strings), `max_slots` (integer) and `api_version` (`PROTOCOL_VERSION`). Advertise only features you support. |
-| `describe_task` | A task name, optional `env_cfg_type` (robot configuration) and optional `action_type` (`"joint"` or `"ee"` for end-effector control). | A `TaskSpec` with `task_name`, `instruction`, `action_schema` and a default `max_steps`. Include `cameras` and `observation_schema` when useful. |
+| `describe_task` | A task name, optional `env_cfg_type` (robot configuration) and optional `action_type` (`"joint"` or `"ee"` for end-effector control). | A `TaskSpec` with `data_format_version`, `task_name`, `instruction`, `action_type`, a default `max_steps` and `metadata`. `metadata` holds `robot_spec`, `state_spec`, `action_spec` and, for cameras, `camera_spec`. |
 
-`build_action_schema("joint", {"press": 1})` says that `press` takes **one value**. The consumer sends `[{"press": [1]}]`. The outer list contains one action per slot. The inner list contains the values for that action field.
+The button's `action_spec` declares one field, `arm/joint_state`, with **one value** in meters. The consumer sends `[{"arm": {"joint_state": [0.01]}}]`. The outer list contains one action per slot. The dictionary maps each part to its fields, and the inner list contains the values for that field. `check_action` rejects missing or unknown fields, wrong sizes and non-finite values with `INVALID_ACTION`.
 
-For a new robot, use the [recommended schemas for future integrations](base-env-api.md#robot-schemas-for-future-integrations) to choose field names, units and coordinate frames. The [single-arm example](base-env-api.md#single-arm-provider-example) shows how to describe eight measured joints and seven policy outputs.
+The state reading at the same path uses the same unit, so a consumer can send a reading back as a target. `BaseEnv` provides `get_doc()` and `get_robot_description()` from these declarations. For a new robot, choose part and field names, units and frames from [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20). The [single-arm example](base-env-api.md#single-arm-provider-example) declares six arm joints, a gripper and two cameras.
 
 ### Create a session
 
@@ -180,7 +211,7 @@ If you allocate resources per session, handle replacement too. With `force=True`
 
 **`_on_reset(self, session_id, params)`** sets the initial state. Read `seeds` and `layout_ids` as lists when supplied. Honor a supported `max_steps` override for this attempt. The flags `hard_reset` and `record_video` default to `False`. Clear previous scores, step counts and success flags. Return a `ResetResult` with one entry in `observations` per reset slot.
 
-An observation describes one slot. Put robot values under `state` and camera frames under `vision`. For example, `obs["vision"]["front"]["color"]` can hold a raw RGB array with shape `(height, width, 3)` and dtype `uint8`, or JPEG bytes when requested. See [actions and observations](environments.md#inspect-actions-and-observations) for field metadata.
+An observation describes one slot. Set `data_format_version` and `time/timestamp_ns`. Put robot readings under `state/{part}/{field}` as declared in `state_spec` and camera frames under `vision/{cam}`. For example, `obs["vision"]["cam_head"]["color"]` holds a raw RGB array with shape `(height, width, 3)` and dtype `uint8`, or JPEG bytes when requested. Put simulation truth under `privileged_info` and other Provider data under `extensions`. See the [observation format](base-env-api.md#observation) for every field.
 
 **`_on_step(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Keep the same slot order in `actions` and every list in the returned `StepResult`. For example, `actions[0]`, `observations[0]` and `rewards[0]` all refer to the first robot.
 
@@ -203,7 +234,7 @@ Return `goal_success` explicitly if success has its own rule. Otherwise `BaseEnv
 
 ## Optional methods
 
-All seven hooks have defaults. Add a hook when your simulator needs the corresponding behavior. The signatures below omit `self`.
+All nine hooks have defaults. Add a hook when your simulator needs the corresponding behavior. The signatures below omit `self`.
 
 | Hook | Default | When you override it |
 | --- | --- | --- |
@@ -214,6 +245,8 @@ All seven hooks have defaults. Add a hook when your simulator needs the correspo
 | `_on_abort(session_id, *, batch_id=None, reason="")` | Acknowledges the abort and echoes the reason. | Stop work for this batch and return `ok`, `aborted_batch_id`, `terminal_reason` and `reason`. |
 | `_on_close_session(session_id)` | Returns `ok=True` and the session ID. | Release resources owned by this session. Keep the environment available for another session. |
 | `_on_close()` | Does nothing. | Shut down resources shared across sessions. Return `None`. |
+| `_on_get_robot_description(spec, env_cfg_type)` | Builds the description from `spec["metadata"]`. | Add a parsed URDF with `robot_description(spec, urdf=parse_urdf(path))`. |
+| `_on_get_doc(task_specs, robot)` | Renders the formats and calls with `render_doc`. | Append benchmark notes with `render_doc(..., notes=...)`. |
 
 ### Advertise optional features in `capabilities()`
 
@@ -224,7 +257,7 @@ All seven hooks have defaults. Add a hook when your simulator needs the correspo
 ## Try your own simulator
 
 1. Run one successful attempt and one failed attempt with `open_source(YourEnv)`. Check the first observation, final score and success flag for each.
-2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action and verify that your adapter raises `SandboxError` with `ErrorCode.INVALID_ACTION` before changing the simulator state.
+2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action, such as a flat vector or a missing field, and verify that your adapter raises `SandboxError` with `ErrorCode.INVALID_ACTION` before changing the simulator state. Read `env.get_doc()` to check what consumers will see.
 3. When local calls work, pass an instance of your class to [`serve()`](../demos/provider/serve.py) to [accept RPC clients](../demos/README.md#local-rpc-walkthrough).
 
 See [the mock robot](../demos/provider/mock_robot.py) for cameras and parallel slots, [RoboDojo](../adapters/robodojo/env.py) for a batched simulator and [RoboTwin](../adapters/robotwin/env.py) for a single environment.

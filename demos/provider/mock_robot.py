@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import numpy as np
 
 from robosandbox_api import (
+    DATA_FORMAT_VERSION,
     PROTOCOL_VERSION,
     ActionType,
     BaseEnv,
     ErrorCode,
     SandboxError,
-    build_action_schema,
+    check_action,
     encode_rgb_jpeg,
+    gripper_spec,
+    joint_spec,
+    pose_spec,
 )
+
+JOINTS = {side: [f"{side}_joint{i}" for i in range(1, 7)] for side in ("left", "right")}
+JOINT_LIMITS = [-3.14, 3.14]
 
 
 class DemoSourceRobotEnv(BaseEnv):
@@ -29,6 +37,7 @@ class DemoSourceRobotEnv(BaseEnv):
 
         self._lock = threading.Lock()
         self._task_names: list[str] = []
+        self._action_specs: list[dict[str, Any]] = []
         self._step_counts: list[int] = []
         self._dones: list[bool] = []
         self._max_steps: int = 4
@@ -57,66 +66,62 @@ class DemoSourceRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         if task_name not in {"align_blocks", "cover_blocks"}:
             raise SandboxError(ErrorCode.TASK_NOT_FOUND, f"unknown task: {task_name}")
-        joint_schema = build_action_schema(
-            "joint",
-            {
-                "left_arm_joint_state": 6,
-                "left_ee_joint_state": 1,
-                "right_arm_joint_state": 6,
-                "right_ee_joint_state": 1,
-            },
-            fields={
-                "left_arm_joint_state": {"semantic": "joint_position", "unit": "rad"},
-                "left_ee_joint_state": {"semantic": "gripper", "unit": "normalized", "bounds": [0.0, 1.0]},
-                "right_arm_joint_state": {"semantic": "joint_position", "unit": "rad"},
-                "right_ee_joint_state": {"semantic": "gripper", "unit": "normalized", "bounds": [0.0, 1.0]},
-            },
-        )
-        ee_schema = build_action_schema(
-            "ee",
-            {
-                "left_ee_pose": 7,
-                "left_ee_joint_state": 1,
-                "right_ee_pose": 7,
-                "right_ee_joint_state": 1,
-            },
-            fields={
-                "left_ee_pose": {
-                    "semantic": "ee_pose",
-                    "representation": "xyz_wxyz",
-                    "unit": "m+quat_wxyz",
-                    "frame": "robot_base",
-                },
-                "left_ee_joint_state": {"semantic": "gripper", "unit": "normalized", "bounds": [0.0, 1.0]},
-                "right_ee_pose": {
-                    "semantic": "ee_pose",
-                    "representation": "xyz_wxyz",
-                    "unit": "m+quat_wxyz",
-                    "frame": "robot_base",
-                },
-                "right_ee_joint_state": {"semantic": "gripper", "unit": "normalized", "bounds": [0.0, 1.0]},
-            },
-        )
-        schemas = {"joint": joint_schema, "ee": ee_schema}
         resolved_type: ActionType = action_type if action_type in ("joint", "ee") else "joint"
-        active_schema = schemas[resolved_type]
+        arm_field = "ee_pose" if resolved_type == "ee" else "joint_state"
+        action_spec = {}
+        for side in ("left", "right"):
+            arm = pose_spec("base", mode="absolute") if arm_field == "ee_pose" else joint_spec(
+                JOINTS[side], mode="absolute", bounds=JOINT_LIMITS
+            )
+            action_spec[f"{side}_arm"] = {arm_field: arm}
+            action_spec[f"{side}_ee"] = {"joint_state": gripper_spec(mode="absolute")}
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
             "instruction": f"Execute {task_name}",
             "max_steps": 4,
-            "robot": env_cfg_type or "arx_x5",
-            "cameras": ["cam_head"],
-            "action_keys": dict(active_schema["keys"]),
-            "action_schema": active_schema,
-            "action_schemas": schemas,
-            "observation_schema": {
-                "state": {
-                    name: {"shape": [field["dim"]], "dtype": "float32", "unit": field["unit"]}
-                    for name, field in (joint_schema["fields"] | ee_schema["fields"]).items()
+            "action_type": resolved_type,
+            "action_types": ["joint", "ee"],
+            "metadata": {
+                "frequency_hz": 10.0,
+                "robot_spec": {
+                    "name": env_cfg_type or "arx_x5",
+                    "embodiment": "dual_arm",
+                    "is_mobile": False,
+                    "base_link": "base_link",
+                    "parts": {
+                        **{
+                            f"{side}_arm": {
+                                "kind": "arm",
+                                "joint_names": JOINTS[side],
+                                "base_link": f"{side}_base_link",
+                                "ee_link": f"{side}_link6",
+                            }
+                            for side in ("left", "right")
+                        },
+                        **{
+                            f"{side}_ee": {"kind": "gripper", "joint_names": [f"{side}_finger"]}
+                            for side in ("left", "right")
+                        },
+                    },
                 },
-                "vision": {"cam_head": {"color": {
-                    "shape": [24, 24, 3], "dtype": "uint8", "representation": "RGB",
-                }}},
+                "state_spec": {
+                    **{
+                        f"{side}_arm": {
+                            "joint_state": joint_spec(JOINTS[side], source="measured"),
+                            "ee_pose": pose_spec("base", source="estimated"),
+                        }
+                        for side in ("left", "right")
+                    },
+                    **{
+                        f"{side}_ee": {"joint_state": gripper_spec(source="measured")}
+                        for side in ("left", "right")
+                    },
+                },
+                "action_spec": action_spec,
+                "camera_spec": {
+                    "cam_head": {"sensor_type": "camera", "shape": [24, 24, 3], "mount_link": "head_camera"}
+                },
             },
         }
 
@@ -127,19 +132,21 @@ class DemoSourceRobotEnv(BaseEnv):
         img[:, 16:, 2] = 60
         color: Any = encode_rgb_jpeg(img, quality=90) if self._image_encoding == "jpeg" else img
         return {
-            "data_format_version": "v1.0",
-            "env_idx": idx,
-            "task_name": self._task_names[idx],
-            "step": self._step_counts[idx],
+            "data_format_version": DATA_FORMAT_VERSION,
             "instruction": f"Execute {self._task_names[idx]}",
-            "vision": {"cam_head": {"color": color, "depth": None}},
+            "time": {"timestamp_ns": time.time_ns(), "sim_step": self._step_counts[idx]},
+            "vision": {"cam_head": {"color": color}},
             "state": {
-                "left_arm_joint_state": np.zeros(6, dtype=np.float32),
-                "left_ee_pose": np.array([0.35, 0.2, 0.3, 1, 0, 0, 0], dtype=np.float32),
-                "left_ee_joint_state": np.ones(1, dtype=np.float32),
-                "right_arm_joint_state": np.zeros(6, dtype=np.float32),
-                "right_ee_pose": np.array([0.35, -0.2, 0.3, 1, 0, 0, 0], dtype=np.float32),
-                "right_ee_joint_state": np.ones(1, dtype=np.float32),
+                "left_arm": {
+                    "joint_state": np.zeros(6),
+                    "ee_pose": np.array([0.35, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]),
+                },
+                "left_ee": {"joint_state": np.ones(1)},
+                "right_arm": {
+                    "joint_state": np.zeros(6),
+                    "ee_pose": np.array([0.35, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0]),
+                },
+                "right_ee": {"joint_state": np.ones(1)},
             },
         }
 
@@ -153,6 +160,12 @@ class DemoSourceRobotEnv(BaseEnv):
             name = str(tasks or params["task_name"])
             expanded = [name] * int(params.get("num_envs") or 1)
         self._task_names = expanded
+        self._action_specs = [
+            self.describe_task(name, params.get("env_cfg_type"), action_type=params["action_type"])[
+                "metadata"
+            ]["action_spec"]
+            for name in expanded
+        ]
         n = len(expanded)
         self._step_counts = [0] * n
         self._dones = [False] * n
@@ -193,8 +206,7 @@ class DemoSourceRobotEnv(BaseEnv):
         rewards: list[float] = []
         for i, act in enumerate(actions):
             if not self._dones[i]:
-                if act is None:
-                    raise SandboxError(ErrorCode.INVALID_ACTION, f"active slot {i} got None")
+                check_action(act, self._action_specs[i])
                 self._step_counts[i] += 1
                 self._dones[i] = self._step_counts[i] >= self._max_steps
                 rewards.append(1.0 / self._max_steps)
