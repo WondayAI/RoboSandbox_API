@@ -18,8 +18,13 @@ from .specs import iter_fields
 from .types import ControlMapping, RobotDescription, UrdfInfo
 from .vocabulary import JOINT_FIELDS
 
-# The ``robot_spec`` part link whose pose each field reports.
-_POSE_LINKS = {"pose": "base_link", "ee_pose": "ee_link", "tcp_pose": "tcp_link"}
+# The ``robot_spec`` part links whose pose each field reports, first present
+# wins: a torso or head ``pose`` is its end link and a base ``pose`` its base link.
+_POSE_LINKS = {
+    "pose": ("ee_link", "base_link"),
+    "ee_pose": ("ee_link",),
+    "tcp_pose": ("tcp_link",),
+}
 _ROBOT_KEYS = ("name", "embodiment", "is_mobile", "base_link", "parts")
 
 
@@ -70,9 +75,12 @@ def control_mapping(
             row["names"] = list(field["names"])
         if name in JOINT_FIELDS and part_spec.get("joint_names"):
             row["joints"] = list(part_spec["joint_names"])
-        if name in _POSE_LINKS and part_spec.get(_POSE_LINKS[name]):
-            row["link"] = part_spec[_POSE_LINKS[name]]
-        row.update({attr: field[attr] for attr in ("frame", "unit") if field.get(attr)})
+        link = next((part_spec[k] for k in _POSE_LINKS.get(name, ()) if part_spec.get(k)), None)
+        if link:
+            row["link"] = link
+        row.update(
+            {attr: field[attr] for attr in ("frame", "reference_link", "unit") if field.get(attr)}
+        )
         if key in action:
             row["mode"] = field.get("mode", "absolute")
         rows.append(row)  # type: ignore[arg-type]

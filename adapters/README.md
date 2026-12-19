@@ -61,7 +61,7 @@ with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     summary = env.finish()
 ```
 
-Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. In `joint` mode an action sets `{arm}/joint_state`, in `ee` mode `{arm}/ee_pose` in the `env` frame, and both set `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
+Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. In `joint` mode an action sets `{arm}/joint_state`, in `ee` mode `{arm}/ee_pose` in the `base` frame, and both set `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
 
 ## Run the simulator as an RPC service
 

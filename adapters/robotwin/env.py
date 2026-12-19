@@ -30,6 +30,7 @@ import numpy as np
 import yaml
 
 from adapters._arm_specs import ACTION_TYPES, Arm, action_spec, arm_parts, robot_spec, state_spec
+from adapters._poses import compose_poses, invert_pose, pose_matrix
 from robosandbox_api import (
     DATA_FORMAT_VERSION,
     ActionSpec,
@@ -62,8 +63,10 @@ _DOC_NOTES = """- One slot per process. Every reset restarts it.
 - `state/{arm}/joint_state` and `state/{ee}/joint_state` report the commanded
   joint targets. `state/{arm}/ee_pose` is the current end-effector pose,
   declared `estimated` like forward kinematics on a real robot.
-- Poses and camera extrinsics use the `env` frame, which is the simulator's world
-  frame. Extrinsics follow the OpenCV camera axes of `intrinsics`."""
+- Poses and camera extrinsics use the `base` frame. A robot built as one body
+  measures it from its root link. Two separately mounted arms measure it from
+  the simulator's world origin, and `robot_spec.base_link` is `env`. Extrinsics
+  follow the OpenCV camera axes of `intrinsics`."""
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -96,27 +99,37 @@ def _push_cwd(directory: Path):
         os.chdir(prev)
 
 
-def action_to_robotwin_flat(action: Any, action_spec: ActionSpec, action_type: ActionType) -> np.ndarray:
+def action_to_robotwin_flat(
+    action: Any,
+    action_spec: ActionSpec,
+    action_type: ActionType,
+    base_pose: np.ndarray | None = None,
+) -> np.ndarray:
     """Check a v2.0 action and order it as native ``take_action`` expects.
 
     The vector is the left arm target, the left gripper opening, the right arm
     target and the right gripper opening. Arm targets are joint positions in
-    ``joint`` mode and ``[x, y, z, qw, qx, qy, qz]`` poses in ``ee`` mode.
+    ``joint`` mode and ``[x, y, z, qw, qx, qy, qz]`` poses in ``ee`` mode. Pose
+    targets move from the ``base`` frame to the world frame of native targets
+    through ``base_pose``, the robot root's world pose, when it is given.
     """
     checked = check_action(action, action_spec)
     arm_field = "ee_pose" if action_type == "ee" else "joint_state"
+    targets = {side: checked[f"{side}_arm"][arm_field].reshape(-1) for side in ("left", "right")}
+    if action_type == "ee" and base_pose is not None:
+        targets = {side: compose_poses(base_pose, pose) for side, pose in targets.items()}
     return np.concatenate(
         [
-            checked["left_arm"][arm_field].reshape(-1),
+            targets["left"],
             checked["left_ee"]["joint_state"].reshape(-1),
-            checked["right_arm"][arm_field].reshape(-1),
+            targets["right"],
             checked["right_ee"]["joint_state"].reshape(-1),
         ]
     ).astype(np.float32)
 
 
-def _camera_to_env(extrinsic_cv: Any) -> np.ndarray:
-    """Invert RoboTwin's 3x4 world-to-camera OpenCV extrinsics into ``T_env_cam``."""
+def _camera_pose(extrinsic_cv: Any) -> np.ndarray:
+    """Invert RoboTwin's 3x4 world-to-camera OpenCV extrinsics into the camera's world pose."""
     world_to_cam = np.asarray(extrinsic_cv, dtype=np.float64).reshape(3, 4)
     rotation, translation = world_to_cam[:, :3], world_to_cam[:, 3]
     matrix = np.eye(4)
@@ -139,11 +152,15 @@ def robotwin_obs_to_v2(
     include_depth: bool = False,
     include_calibration: bool = False,
     action_timestamp_ns: int | None = None,
+    base_pose: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Convert native RoboTwin ``task_env.get_obs()`` into Robot Data Format v2.0.
 
-    Depth is converted from millimeters to meters and extrinsics to ``T_env_cam``.
+    Depth is converted from millimeters to meters. End-effector poses and camera
+    extrinsics are measured from ``base_pose``, the robot root's world pose, or
+    from the world origin when it is ``None``.
     """
+    base_from_world = np.eye(4) if base_pose is None else pose_matrix(invert_pose(base_pose))
     now = time.time_ns()
     source_cams = raw_obs.get("observation") or {}
     vision: dict[str, dict[str, Any]] = {}
@@ -161,7 +178,7 @@ def robotwin_obs_to_v2(
             if cam.get("intrinsic_cv") is not None:
                 frame["intrinsics"] = np.asarray(cam["intrinsic_cv"], dtype=np.float64)
             if cam.get("extrinsic_cv") is not None:
-                frame["extrinsics"] = _camera_to_env(cam["extrinsic_cv"])
+                frame["extrinsics"] = base_from_world @ _camera_pose(cam["extrinsic_cv"])
         vision[name] = frame
     if raw_obs.get("third_view_rgb") is not None:
         vision["cam_third_view"] = {
@@ -177,7 +194,10 @@ def robotwin_obs_to_v2(
         if joints.get(f"{side}_arm") is not None:
             arm["joint_state"] = np.asarray(joints[f"{side}_arm"], dtype=np.float64).reshape(-1)
         if endpose.get(f"{side}_endpose") is not None:
-            arm["ee_pose"] = np.asarray(endpose[f"{side}_endpose"], dtype=np.float64).reshape(-1)
+            pose = np.asarray(endpose[f"{side}_endpose"], dtype=np.float64).reshape(-1)
+            if base_pose is not None:
+                pose = compose_poses(invert_pose(base_pose), pose)
+            arm["ee_pose"] = pose
         if arm:
             state[f"{side}_arm"] = arm
         gripper = joints.get(f"{side}_gripper", endpose.get(f"{side}_gripper"))
@@ -234,6 +254,8 @@ class RoboTwinEnv(BaseEnv):
         self._task_args: dict[str, Any] = {}
         self._action_type: ActionType = "joint"
         self._action_spec: dict[str, Any] = {}
+        # The world pose of a single-body robot's root, read from each native scene.
+        self._base_pose: np.ndarray | None = None
         self._image_encoding: str = "raw"
         self._jpeg_quality: int = 95
         self._sensors: dict[str, bool] = {}
@@ -360,9 +382,23 @@ class RoboTwinEnv(BaseEnv):
             spec["cam_third_view"] = {"sensor_type": "camera"}
         return spec
 
-    def _urdf_file(self, env_cfg_type: str | None) -> Path | None:
+    def _base_link(self, args: Mapping[str, Any]) -> str | None:
+        """``env`` for two separately mounted arms, else the root link of the robot's URDF."""
+        if not args["dual_arm_embodied"]:
+            return "env"
+        urdf = self._urdf_path(args)
+        return parse_urdf(urdf).get("root_link") if urdf is not None else None
+
+    def _native_base_pose(self) -> np.ndarray | None:
+        """The world pose of a single-body robot's root, where native targets are planned from."""
+        if not self._task_args["dual_arm_embodied"]:
+            return None
+        origin = self._native_env.robot.left_entity_origion_pose
+        position = np.asarray(origin.p, dtype=np.float64).reshape(3)
+        return np.concatenate([position, np.asarray(origin.q, dtype=np.float64).reshape(4)])
+
+    def _urdf_path(self, args: Mapping[str, Any]) -> Path | None:
         """The URDF of both arms when they share one embodiment and its assets are installed."""
-        args = self._task_config(env_cfg_type)
         cfg = args.get("left_embodiment_config")
         if args["left_robot_file"] != args["right_robot_file"] or not cfg or not cfg.get("urdf_path"):
             return None
@@ -385,6 +421,7 @@ class RoboTwinEnv(BaseEnv):
         self._native_env = None
         self._scene_initialized = False
         self._actual_seed = None
+        self._base_pose = None
         if native is None:
             return
         close_fn = getattr(native, "close_env", None)
@@ -442,12 +479,15 @@ class RoboTwinEnv(BaseEnv):
                 # A step runs a planned trajectory of varying length, so there is
                 # no fixed control frequency.
                 "physics_dt_s": float(args.get("timestep", 1 / 250)),
-                "robot_spec": robot_spec("+".join(map(str, args["embodiment"][:2])), "dual_arm", arms),
-                # Native joint readings are drive targets and the commanded gripper opening.
-                "state_spec": state_spec(
-                    arms, pose_frame="env", joint_source="commanded", ee_source="commanded"
+                "robot_spec": robot_spec(
+                    "+".join(map(str, args["embodiment"][:2])),
+                    "dual_arm",
+                    arms,
+                    base_link=self._base_link(args),
                 ),
-                "action_spec": action_spec(arms, resolved_type, pose_frame="env"),
+                # Native joint readings are drive targets and the commanded gripper opening.
+                "state_spec": state_spec(arms, joint_source="commanded", ee_source="commanded"),
+                "action_spec": action_spec(arms, resolved_type),
                 "camera_spec": self._camera_spec(args),
             },
             "extensions": {"task_config": self._task_config_name},
@@ -455,7 +495,7 @@ class RoboTwinEnv(BaseEnv):
 
     def _on_get_robot_description(self, spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]:
         description = super()._on_get_robot_description(spec, env_cfg_type)
-        urdf = self._urdf_file(env_cfg_type)
+        urdf = self._urdf_path(self._task_config(env_cfg_type))
         if urdf is not None:
             description["urdf"] = parse_urdf(urdf)
         return description
@@ -610,6 +650,7 @@ class RoboTwinEnv(BaseEnv):
                     details={"requested_seed": seed, "actual_seed": int(actual_ep_num)},
                 )
             self._actual_seed = int(actual_ep_num) if actual_ep_num is not None else seed
+            self._base_pose = self._native_base_pose()
 
             self._native_env.step_lim = self._max_steps
             if hasattr(self._native_env, "eval_video_path"):
@@ -664,7 +705,9 @@ class RoboTwinEnv(BaseEnv):
                 "infos": [{}],
             }
 
-        flat_action = action_to_robotwin_flat(action, self._action_spec, self._action_type)
+        flat_action = action_to_robotwin_flat(
+            action, self._action_spec, self._action_type, self._base_pose
+        )
         action_ns = time.time_ns()
         with _push_cwd(self._repo_root):
             succeeded = self._take_native_action(flat_action, _NATIVE_ACTION_TYPES[self._action_type])
@@ -716,6 +759,7 @@ class RoboTwinEnv(BaseEnv):
             include_depth=self._sensors["depth"],
             include_calibration=self._sensors["calibration"],
             action_timestamp_ns=action_ns,
+            base_pose=self._base_pose,
         )
 
     def _take_native_action(self, flat_action: np.ndarray, action_type: str) -> bool:

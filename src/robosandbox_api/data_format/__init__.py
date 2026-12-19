@@ -2,7 +2,8 @@
 
 ``types`` defines the frames and specs, ``vocabulary`` the part, field and frame
 names, ``specs`` the field builders and traversal, ``actions`` the action helpers
-and ``robot`` the robot description derived from a slot's metadata.
+and ``robot`` the robot description derived from a slot's metadata. ``normalize``
+converts WonderSim's dialect for ``RpcEnvServer``.
 """
 
 from .actions import (
@@ -67,6 +68,7 @@ from .vocabulary import (
     SIDES,
     STATE_FIELDS,
     TIME_FIELDS,
+    default_frame,
     is_action_field,
     is_state_field,
     part_kind,
@@ -90,6 +92,7 @@ __all__ = [
     "SIDES",
     "STATE_FIELDS",
     "TIME_FIELDS",
+    "default_frame",
     "is_action_field",
     "is_state_field",
     "part_kind",

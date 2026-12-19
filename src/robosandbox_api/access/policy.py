@@ -5,11 +5,14 @@ could report at decision time:
 
 - ``state/{part}/{field}`` only when the slot's ``state_spec`` declares it with a
   standard part and field name, it is not ``privileged`` and its ``source`` is
-  not ``ground_truth``. On a mobile robot, a reading in the scene-fixed ``env``
-  frame would reveal the base pose and is withheld.
+  not ``ground_truth``. On a mobile robot, a reading measured from the scene
+  would reveal the base pose and is withheld. That includes the ``env`` frame
+  and a ``reference_link`` or robot ``base_link`` of ``env``. A pose without a
+  ``frame`` is in its default frame, such as ``base``.
 - ``vision/{cam}`` color, timestamps and tactile fields, plus depth and
-  calibration when the examiner grants those sensors. Camera ``extrinsics`` is
-  ``T_env_cam``, so the links of a mobile robot never receive it.
+  calibration when the examiner grants those sensors. The links of a mobile
+  robot receive ``intrinsics`` without ``extrinsics``, because the pose of a
+  scene camera relative to the moving base would reveal the base's motion.
 - ``time/``, ``instruction`` and ``data_format_version``.
 
 ``privileged_info/``, ``extensions/``, rewards, scores and success flags never
@@ -31,6 +34,7 @@ from ..data_format import (
     DEPTH_FIELDS,
     ROBOT_FRAMES,
     TIME_FIELDS,
+    default_frame,
     is_action_field,
     is_state_field,
     iter_fields,
@@ -47,9 +51,12 @@ _TIMING_KEYS = frozenset({"frequency_hz", "physics_dt_s", "decimation"})
 _ROBOT_KEYS = frozenset({"name", "embodiment", "is_mobile", "base_link"})
 _PART_KEYS = frozenset({"kind", "joint_names", "base_link", "ee_link", "tcp_link"})
 _FIELD_KEYS = (
-    "shape", "dtype", "unit", "frame", "source", "names", "bounds", "description", "mode",
+    "shape", "dtype", "unit", "frame", "reference_link", "source", "names", "bounds",
+    "description", "mode",
 )
-_CAMERA_KEYS = frozenset({"sensor_type", "shape", "mount_link", "reference_color"})
+_CAMERA_KEYS = frozenset(
+    {"sensor_type", "shape", "mount_link", "reference_link", "reference_color"}
+)
 _DISTORTION_KEYS = frozenset({"distortion_model", "distortion_coefficients"})
 _RESULT_KEYS = frozenset({
     "task_names", "instructions", "env_ids", "step_counts", "dones", "executed_steps",
@@ -76,9 +83,10 @@ class ObservationPolicy:
         robot = metadata.get("robot_spec") or {}
         if "is_mobile" in robot:
             return bool(robot["is_mobile"])
-        # Without a declaration, a chassis reading marks the slot as mobile for good.
-        states = (metadata.get("state_spec"), (obs or {}).get("state"))
-        if any(isinstance(state, Mapping) and "base" in state for state in states):
+        # Without a declaration, a chassis in the specs or a reading marks the slot as
+        # mobile for good.
+        parts = (metadata.get("state_spec"), metadata.get("action_spec"), (obs or {}).get("state"))
+        if any(isinstance(declared, Mapping) and "base" in declared for declared in parts):
             self.mobile_slots.add(slot)
         return slot in self.mobile_slots
 
@@ -144,6 +152,7 @@ def initial_data(snapshot, config, sensors, policy=None):
 
 def _observation(obs, sensors, spec, mobile):
     state_spec = (spec.get("metadata") or {}).get("state_spec") or {}
+    base_link = _base_link(spec)
     result = _leaves(obs, _FRAME_KEYS)
     result["time"] = _leaves(obs.get("time"), TIME_FIELDS)
     result["state"] = {}
@@ -154,7 +163,7 @@ def _observation(obs, sensors, spec, mobile):
         visible = {
             name: value
             for name, value in _leaves(values, set(values)).items()
-            if _state_visible(part, name, declared.get(name), mobile)
+            if _state_visible(part, name, declared.get(name), mobile, base_link)
         }
         if visible:
             result["state"][part] = visible
@@ -165,13 +174,33 @@ def _observation(obs, sensors, spec, mobile):
     return result
 
 
-def _state_visible(part: str, name: str, field: Any, mobile: bool) -> bool:
+def _state_visible(part: str, name: str, field: Any, mobile: bool, base_link: Any) -> bool:
     if not is_state_field(part, name) or not isinstance(field, Mapping):
         return False
     if field.get("privileged") is True or field.get("source") == "ground_truth":
         return False
+    if not mobile:
+        return True
     frame = field.get("frame")
-    return not mobile or frame is None or (isinstance(frame, str) and frame in ROBOT_FRAMES)
+    if _unset(frame):
+        frame = default_frame(part, name)
+    if frame is not None and not (isinstance(frame, str) and frame in ROBOT_FRAMES):
+        return False
+    # A ``base`` value is measured from the robot's base link unless it names its own.
+    # A value measured from the scene, or from a link that is not a name, is withheld.
+    anchor = field.get("reference_link")
+    if _unset(anchor):
+        anchor = base_link if frame == "base" else None
+    return anchor is None or (isinstance(anchor, str) and anchor != "env")
+
+
+def _unset(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value)
+
+
+def _base_link(spec: Mapping[str, Any]) -> Any:
+    robot = (spec.get("metadata") or {}).get("robot_spec")
+    return robot.get("base_link") if isinstance(robot, Mapping) else None
 
 
 def _camera_fields(sensors: Mapping[str, bool], mobile: bool) -> frozenset[str]:
@@ -207,8 +236,9 @@ def _public_spec(spec, observation, sensors, mobile):
             }
 
     public["state_spec"] = {}
+    base_link = _base_link(spec)
     for part, name, field in iter_fields(metadata.get("state_spec")):
-        if _state_visible(part, name, field, mobile):
+        if _state_visible(part, name, field, mobile, base_link):
             public["state_spec"].setdefault(part, {})[name] = _public_field(field)
     public["action_spec"] = _public_action_spec(metadata.get("action_spec"))
 

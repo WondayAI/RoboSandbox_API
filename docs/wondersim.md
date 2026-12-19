@@ -35,6 +35,19 @@ In [`run_episode`](../demos/consumer/wondersim.py), the consumer gets the first 
 
 For a different task, read its `action_spec` or `env.get_doc(task_name)` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
+### How WonderSim data is converted
+
+WonderSim runs as a low-level handler behind `RpcEnvServer`, which [converts](../src/robosandbox_api/data_format/normalize.py) its task descriptions and frames before any client, session link or generated document reads them:
+
+- WonderSim declares the action fields of every control mode, either per part or under `parts` beside its controller settings. Each slot's `action_spec` keeps only the fields that `action_schema["keys"]` lists for the session's `action_type`, in the same order as WonderSim's flat vector. The schema sets each field's size, and it describes the fields of a slot that WonderSim could not describe.
+- The units `m+wxyz` and `normalized_0_1` become `m` and `normalized`, and seven-value poses gain the component names `x, y, z, qw, qx, qy, qz`. The sources `simulation`, `simulation_estimated` and `simulation_gt` become `measured`, `estimated` and `ground_truth`.
+- WonderSim's top-level `is_mobile` becomes `robot_spec.is_mobile` unless `robot_spec` declares it, so session links apply the mobile-robot rules.
+- WonderSim's `control_mapping` is removed. `get_robot_description()` builds the mapping from the converted specs.
+- Each frame repeats the task's `metadata` with the same names, but without its `action_spec` and `control_mapping`, which cover every control mode. The session's action fields are in `task_specs`.
+- Each frame's `metadata` also says how its camera `extrinsics` were measured. A camera keeps them only when the frame declares them measured from its `camera_spec` `reference_link`, or from `robot_spec.base_link` when it names none. OpenGL axes become OpenCV axes.
+
+`create_session` closes the new session when its slot list has a gap, a slot's specs cannot be read or its action fields fall outside the format. The `action_schema` stays in the results for clients that read it.
+
 ## Choose a deployment
 
 | Deployment | Entry point | Who starts the simulator? |

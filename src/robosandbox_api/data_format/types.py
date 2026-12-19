@@ -33,8 +33,10 @@ class CameraFrame(TypedDict, total=False):
 
     ``color`` is uint8 RGB ``[H, W, 3]``, or JPEG bytes before decoding.
     ``depth`` is float32 in m and ``approximate_depth`` uint16 in mm.
-    ``intrinsics`` is the 3x3 pinhole matrix and ``extrinsics`` the 4x4 camera
-    pose ``T_env_cam`` with OpenCV axes: x right, y down, z forward.
+    ``intrinsics`` is the 3x3 pinhole matrix. ``extrinsics`` is the 4x4 camera
+    pose in the robot's ``base`` frame, ``T_base_cam``, with OpenCV axes: x
+    right, y down, z forward. A camera whose ``camera_spec`` names a
+    ``reference_link`` reports its pose relative to that link instead.
     Visuotactile sensors add ``displacement_px`` float32 ``[H, W, 2]`` in pixels
     and ``indentation`` float32 ``[H, W]`` in m.
     """
@@ -95,8 +97,10 @@ class FieldSpec(TypedDict, total=False):
 
     ``shape`` excludes the slot and time axes. ``names`` labels the components
     of a vector in order, for example joint names. ``bounds`` is ``[low, high]``
-    for every component or ``[[low...], [high...]]`` per component. ``source``
-    records where a reading comes from. ``privileged=True`` or
+    for every component or ``[[low...], [high...]]`` per component. A value in
+    the ``base`` frame is measured from ``robot_spec.base_link``, or from
+    ``reference_link`` when the field names one, such as an arm's own base.
+    ``source`` records where a reading comes from. ``privileged=True`` or
     ``source="ground_truth"`` keeps a reading away from session links.
     """
 
@@ -104,6 +108,7 @@ class FieldSpec(TypedDict, total=False):
     dtype: str
     unit: str
     frame: str
+    reference_link: str
     source: DataSource
     names: list[str]
     bounds: list[float] | list[list[float]]
@@ -133,7 +138,11 @@ class PartSpec(TypedDict, total=False):
 
 
 class RobotSpec(TypedDict, total=False):
-    """``metadata/robot_spec``: morphology, parts, joint order and reference links."""
+    """``metadata/robot_spec``: morphology, parts, joint order and reference links.
+
+    ``base_link`` anchors the ``base`` frame. A robot made of separately mounted
+    parts, such as two arms on a table, has no common base and uses ``env``.
+    """
 
     name: str
     embodiment: str
@@ -145,12 +154,15 @@ class RobotSpec(TypedDict, total=False):
 class CameraSpec(TypedDict, total=False):
     """``metadata/camera_spec/{cam_name}/``. ``shape`` is ``[H, W, C]``.
 
-    ``reference_color`` is a visuotactile sensor's image without contact.
+    ``extrinsics`` is relative to ``reference_link`` when it is given and to
+    ``robot_spec.base_link`` otherwise. ``reference_color`` is a visuotactile
+    sensor's image without contact.
     """
 
     sensor_type: SensorType
     shape: list[int]
     mount_link: str
+    reference_link: str
     reference_color: np.ndarray
     distortion_model: str
     distortion_coefficients: list[float]
@@ -202,7 +214,7 @@ class ControlMapping(TypedDict, total=False):
     of a vector is labeled ``names[i]``. ``joints`` lists the part's physical
     joints that a joint-space field measures or drives, so a one-value gripper
     opening can drive two finger joints. A pose field refers to ``link`` in
-    ``frame`` instead.
+    ``frame`` instead, measured from ``reference_link`` when the field names one.
     """
 
     path: str
@@ -214,6 +226,7 @@ class ControlMapping(TypedDict, total=False):
     joints: list[str]
     link: str
     frame: str
+    reference_link: str
     unit: str
     mode: ActionMode
 

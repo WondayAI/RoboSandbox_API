@@ -140,10 +140,10 @@ Describes the robot of the active session, or the robot of `env_cfg_type` using 
 
 | Output | Type | Meaning |
 | --- | --- | --- |
-| `name`, `embodiment`, `is_mobile`, `base_link` | `str`, `str`, `bool`, `str` | Copied from `robot_spec`. `base_link` defines the `base` frame. |
+| `name`, `embodiment`, `is_mobile`, `base_link` | `str`, `str`, `bool`, `str` | Copied from `robot_spec`. `base_link` anchors the `base` frame and is `env` for a robot of separately mounted parts. |
 | `parts` | `dict[str, PartSpec]` | Per part: `kind`, `joint_names` in vector order, `base_link`, `ee_link` and `tcp_link`. |
 | `camera_links` | `dict[str, str]` | Camera name to the link it is mounted on, from `camera_spec[cam].mount_link`. |
-| `control_mapping` | `list[ControlMapping]` | One row per state or action path: `path`, `part`, `field`, `in_state`, `in_action`, component `names`, the part's `joints`, the pose `link`, `frame`, `unit` and action `mode`. Component `i` of a vector belongs to `names[i]`. |
+| `control_mapping` | `list[ControlMapping]` | One row per state or action path: `path`, `part`, `field`, `in_state`, `in_action`, component `names`, the part's `joints`, the pose `link`, `frame`, `reference_link`, `unit` and action `mode`. Component `i` of a vector belongs to `names[i]`. |
 | `urdf` | `UrdfInfo` | Optional `file`, `robot_name`, `root_link`, `links` and `joints` with type, parent, child, axis, origin, limits and mimic relations. `parse_urdf(path)` builds it. |
 
 ### `get_doc()`
@@ -178,7 +178,7 @@ Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_
 | `timestamp_ns` | `int` | Capture time in nanoseconds. |
 | `color` | RGB `uint8 (H, W, 3)` after decoding | A JPEG source or undecoded RPC response carries `bytes`. |
 | `depth`, `approximate_depth` | `float32 (H, W)` in m, `uint16 (H, W)` in mm | Collected with `SensorConfig(depth=True)`. |
-| `intrinsics`, `extrinsics` | `float64 (3, 3)`, `float64 (4, 4)` | Collected with `SensorConfig(calibration=True)`. `extrinsics` is the camera pose `T_env_cam` with the OpenCV axes of `intrinsics`: x right, y down, z forward. |
+| `intrinsics`, `extrinsics` | `float64 (3, 3)`, `float64 (4, 4)` | Collected with `SensorConfig(calibration=True)`. `extrinsics` is the camera pose in the robot's `base` frame, `T_base_cam`, or relative to the camera's `reference_link`, with the OpenCV axes of `intrinsics`: x right, y down, z forward. |
 | `displacement_px`, `indentation` | `float32 (H, W, 2)` in px, `float32 (H, W)` in m | Visuotactile pixel displacement and surface indentation. |
 
 For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default. For local JPEG output or `decode_images=False`, `decode_obs_images(observations)` converts color bytes to RGB arrays **in place** on the supplied observation or list. Use `clone_data` first if you need the encoded copy.
@@ -190,15 +190,16 @@ For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default.
 | `metadata` field | Type | Meaning |
 | --- | --- | --- |
 | `frequency_hz`, `physics_dt_s`, `decimation` | `float`, `float`, `int` | Control rate, physics step in seconds and physics steps per control step. |
-| `robot_spec` | `RobotSpec` | `name`, `embodiment`, `is_mobile`, `base_link` and `parts`. Each part has a `kind` and its `joint_names` in vector order. |
+| `robot_spec` | `RobotSpec` | `name`, `embodiment`, `is_mobile`, `base_link` and `parts`. `base_link` anchors the `base` frame and is `env` when the robot's parts are mounted separately. Each part has a `kind` and its `joint_names` in vector order. |
 | `state_spec` | `dict[str, dict[str, FieldSpec]]` | Required. One entry per `state/{part}/{field}` the slot reports. |
 | `action_spec` | `dict[str, dict[str, ActionFieldSpec]]` | The fields of one action in the session's `action_type`, in declaration order. |
-| `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, `distortion_model`, `distortion_coefficients` and, for visuotactile sensors, the no-contact `reference_color`. |
+| `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, the `reference_link` its `extrinsics` are measured from when it is not the base link, `distortion_model`, `distortion_coefficients` and, for visuotactile sensors, the no-contact `reference_color`. |
 
 | `FieldSpec` attribute | Type | Meaning |
 | --- | --- | --- |
 | `shape`, `dtype` | `list[int]`, `str` | Dimensions of one value without slot or time axes, and its element type. |
 | `unit`, `frame` | `str` each | For example `rad`, `m`, `normalized`, and a [frame](#conventions) for poses, twists and wrenches. |
+| `reference_link` | `str` | The link a `base`-frame value is measured from when it is not `robot_spec.base_link`, such as an arm's own base. |
 | `source` | `str` | `measured`, `estimated`, `commanded` or `ground_truth`. |
 | `names` | `list[str]` | Component labels, such as joint names in vector order. |
 | `bounds` | Two floats or two lists | Lower and upper limits, overall or per component. |
@@ -221,15 +222,15 @@ An absolute action field and the state field at the same path share shape, unit 
 
 The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as `{"arm": {"joint_state": [0.01]}}`, `[0.0]` or `[-0.01]`. The mock robot's joint mode has two six-value arms and two one-value grippers (`action_dim == 14`). Its end-effector mode has two seven-value poses and the same grippers (`16`).
 
-**Check the frame before replaying a pose.** Both bundled adapters report and accept poses in `env`. [RoboDojo](../adapters/robodojo/env.py) subtracts each parallel environment's origin from the world pose. [RoboTwin](../adapters/robotwin/env.py) runs one scene, so its world frame is `env`. A matching path and size alone cannot establish that the same numbers describe the same pose.
+**Check the frame before replaying a pose.** Both bundled adapters report and accept poses and camera extrinsics in `base`. [RoboDojo](../adapters/robodojo/env.py) measures them from each parallel environment's origin, so its `base_link` is `env`. [RoboTwin](../adapters/robotwin/env.py) measures them from the root link of a robot built as one body, and from the world origin for two separately mounted arms. A matching path and size alone cannot establish that the same numbers describe the same pose.
 
 ### Candidate access
 
 The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the last delivered observations and `observe()` asks the Provider for a current snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
 
-- **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
+- **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. A slot that does not declare `is_mobile` counts as mobile once its specs or frames contain a `base` part. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
 - **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.
-- **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass, because a pose fixed to the scene reveals where the robot is. For the same reason, links of a mobile robot never receive camera `extrinsics` (`T_env_cam`). Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
+- **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass, because a pose fixed to the scene reveals where the robot is. A field measured from `env` is withheld as well: one whose `reference_link` is `env`, or a `base` value when `robot_spec.base_link` is `env`. A pose without a `frame` is in its [default frame](#conventions). Links of a mobile robot also never receive camera `extrinsics`, because the pose of a scene camera relative to the moving base reveals the base's motion. Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
 
 The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules to the initial snapshot, later frames, intermediate frames, `infos[i]["final_observation"]` and each slot's `TaskSpec`. `privileged_info`, `extensions`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
 
@@ -309,8 +310,8 @@ The slider advertises no reward modes, so `reward_mode` is absent. The hook retu
 
 **How `BaseEnv` resolves missing specs**
 
-1. Use a nonempty `task_specs` list. Otherwise repeat `task_spec` across slots, or look up each distinct entry of `task_names` with `describe_task` and the session's `action_type`. A failed lookup can leave the session without specs.
-2. Write the resolved slots into `task_specs` and set the session-level `action_spec` to the first slot's nonempty `metadata.action_spec`, replacing any values the Provider returned. `BaseEnv`, the RPC client and session links then report the same slots and spec. If a slot declares an action field outside the [format](#parts-and-fields), `create_session` closes the new session and raises `ValueError` from `check_action_spec`.
+1. Use a nonempty `task_specs` list, with one `TaskSpec` mapping per slot. Otherwise repeat `task_spec` across slots, or look up each distinct entry of `task_names` with `describe_task` and the session's `action_type`. A failed lookup can leave the session without specs.
+2. Write the resolved slots into `task_specs` and set the session-level `action_spec` to the first slot's nonempty `metadata.action_spec`, replacing any values the Provider returned. `BaseEnv`, the RPC client and session links then report the same slots and spec. If an entry of `task_specs` is not a mapping, or a slot declares an action field outside the [format](#parts-and-fields), `create_session` closes the new session and raises `ValueError`. Skipping an entry would give later slots the wrong declarations.
 3. For different robots or tasks, use `env.task_specs[i]["metadata"]["action_spec"]` for slot `i`. The session-level `action_spec` describes slot 0.
 
 ### Session properties
@@ -683,7 +684,7 @@ The tree shows one recorded episode. Online data omits the time axis, so `state/
 │   ├── depth                   float32[V,H,W]     [opt] depth, m, simulated or estimated
 │   ├── approximate_depth       uint16[V,H,W]      [low] quantized depth, mm
 │   ├── intrinsics              float64[V,3,3]     [opt] camera intrinsics
-│   ├── extrinsics              float64[V,4,4]     [opt] camera extrinsics, T_env_cam
+│   ├── extrinsics              float64[V,4,4]     [opt] camera extrinsics, T_base_cam
 │   ├── displacement_px         float32[V,H,W,2]   [low] visuotactile pixel displacement
 │   └── indentation             float32[V,H,W]     [low] visuotactile surface indentation, m
 │
@@ -761,16 +762,16 @@ Cameras are named `cam_head`, `cam_chest`, `cam_top`, `cam_third_view` and `cam_
 ### Conventions
 
 - `pose` = `[x, y, z, qw, qx, qy, qz]`, `twist` = `[vx, vy, vz, wx, wy, wz]` and `wrench` = `[fx, fy, fz, tx, ty, tz]`. Units are SI unless a field states otherwise.
-- Part poses default to `base`. `base/pose` defaults to `odom` and `base/twist` to the base axes. `state_spec` and `action_spec` state the frame of each field.
+- Part poses default to `base`. `base/pose` defaults to `odom` and `base/twist` to the base axes. `state_spec` and `action_spec` state the frame of each field. A `base` value is measured from `robot_spec.base_link`, or from the field's `reference_link`, such as an arm's own base.
 - Each part configures its actions independently as `absolute`, `delta` or `velocity` through `mode` in `action_spec`.
 - Grippers use `joint_state` with 0 closed and 1 fully open. Dexterous hands use `joint_state` in rad.
-- Camera `extrinsics` is `T_env_cam`, the camera pose in `env`, with the OpenCV axes of `intrinsics`: x right, y down, z forward. `intrinsics` is the 3x3 pinhole matrix.
+- Camera `extrinsics` is `T_base_cam`, the camera pose in `base`, or relative to `camera_spec[cam].reference_link` when declared, with the OpenCV axes of `intrinsics`: x right, y down, z forward. `intrinsics` is the 3x3 pinhole matrix.
 
 | Frame | Origin and axes |
 | --- | --- |
 | `env` | Fixed origin of the current task environment |
 | `odom` | Fixed horizontal frame set by the base position in the first frame |
-| `base` | Current base origin, moving with the robot |
+| `base` | Current origin of `robot_spec.base_link`, moving with the robot |
 | `heading` | Current base origin, rotating only with the base yaw |
 | `ee` | End flange origin of an arm |
 | `tcp` | Tool center point, where the tool acts |

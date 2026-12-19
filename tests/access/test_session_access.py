@@ -39,6 +39,7 @@ from robosandbox_api.access import (
     revoke_token,
     revoke_token_async,
 )
+from robosandbox_api.access.policy import ObservationPolicy, public_result
 from robosandbox_api.base_env.rpc import RpcFrame, decode_frame, encode_frame
 from robosandbox_api.data_format import TIME_FIELDS
 from tests.fake_env import FakeRobotEnv
@@ -198,13 +199,16 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
         "left_arm": {
             "joint_state": joint_spec(JOINTS, source="measured"),
             "joint_vel": field_spec(6, unit="rad/s", source="measured"),
-            "ee_pose": pose_spec("base", source="estimated"),
+            # Measured from the arm's own base, which moves with the robot.
+            "ee_pose": pose_spec("base", reference_link="left_base", source="estimated"),
             # A pose fixed to the scene reveals where the robot is.
             "tcp_pose": pose_spec("env", source="estimated"),
         },
         "right_arm": {
             "joint_state": joint_spec(JOINTS, source="measured"),
             "ee_pose": pose_spec("base", source="estimated"),
+            # So does a base-frame pose measured from the scene origin.
+            "tcp_pose": pose_spec("base", reference_link="env", source="estimated"),
             "ee_wrench": field_spec(6, frame="ee", source="ground_truth"),
         },
         "left_ee": {"joint_state": gripper_spec(source="commanded")},
@@ -225,7 +229,10 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
         "right_ee": {"joint_state"},
         "base": {"pose", "twist"},
     }
-    wrist_camera = {"sensor_type": "camera", "shape": [16, 16, 3], "mount_link": "left_camera_link"}
+    wrist_camera = {
+        "sensor_type": "camera", "shape": [16, 16, 3], "mount_link": "left_camera_link",
+        "reference_link": "left_base",
+    }
 
     class MobileEnv(RichEnv):
         def describe_task(self, *args, **kwargs):
@@ -254,7 +261,8 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
     def check(obs):
         assert paths(obs["state"]) == visible
         np.testing.assert_array_equal(obs["state"]["base"]["pose"], np.arange(7))
-        # Extrinsics is T_env_cam, so even a wrist camera would reveal the base pose.
+        # A scene camera's pose from the moving base would reveal its motion, so links of a
+        # mobile robot receive no extrinsics at all.
         for camera in ("cam_head", "cam_left_wrist"):
             assert {"depth", "intrinsics"} <= obs["vision"][camera].keys()
             assert "extrinsics" not in obs["vision"][camera]
@@ -269,6 +277,8 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
             async with await exam_view_async(**kwargs) as view:
                 metadata = view.task_specs[0]["metadata"]
                 assert paths(metadata["state_spec"]) == visible
+                ee_pose = metadata["state_spec"]["left_arm"]["ee_pose"]
+                assert ee_pose["reference_link"] == "left_base"
                 assert metadata["frequency_hz"] == 25.0
                 assert metadata["robot_spec"]["parts"]["base"] == {"kind": "base"}
                 assert metadata["action_spec"]["base"]["twist"] == field_spec(3, frame="base", mode="velocity")
@@ -285,6 +295,73 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
         assert set(owner["state"]) == set(state_spec) | {"head"}
         assert "extrinsics" in owner["vision"]["cam_head"]
         assert set(env.task_specs[0]["metadata"]["state_spec"]) == set(state_spec)
+
+
+def test_mobile_robot_measured_from_the_scene_origin_keeps_only_its_own_frames():
+    # A robot of separately mounted parts measures its base frame from the scene origin.
+    unframed = {"shape": [7], "unit": "m", "source": "estimated"}
+    state_spec = {
+        "left_arm": {
+            "joint_state": joint_spec(JOINTS, source="measured"),
+            "ee_pose": pose_spec("base", source="estimated"),
+            "tcp_pose": pose_spec("base", reference_link="left_base", source="estimated"),
+        },
+        # Poses default to the base frame, and only a link name can replace its anchor.
+        "right_arm": {
+            "ee_pose": unframed,
+            "tcp_pose": {**pose_spec("base", source="estimated"), "reference_link": ""},
+        },
+        "head": {"pose": {**pose_spec("base", source="estimated"), "reference_link": 5}},
+        "torso": {"pose": {**pose_spec("base", source="estimated"), "reference_link": False}},
+        "left_foot": {"ee_pose": {**unframed, "frame": 0}},
+        "right_foot": {"ee_pose": {**pose_spec("base", source="estimated"), "reference_link": []}},
+        "base": {"pose": {**unframed, "frame": None}},
+    }
+    obs = {"state": {
+        "left_arm": {"joint_state": np.zeros(6), "ee_pose": np.zeros(7), "tcp_pose": np.zeros(7)},
+        "right_arm": {"ee_pose": np.zeros(7), "tcp_pose": np.zeros(7)},
+        "head": {"pose": np.zeros(7)},
+        "torso": {"pose": np.zeros(7)},
+        "left_foot": {"ee_pose": np.zeros(7)},
+        "right_foot": {"ee_pose": np.zeros(7)},
+        "base": {"pose": np.zeros(7)},
+    }}
+    sensors = {"depth": False, "calibration": False}
+
+    def visible(base_link):
+        spec = {"metadata": {
+            "robot_spec": {"name": "pair", "is_mobile": True, "base_link": base_link},
+            "state_spec": state_spec,
+        }}
+        policy = ObservationPolicy({"task_specs": [spec]})
+        public = public_result({"observations": [obs]}, sensors, policy)
+        return paths(public["observations"][0]["state"])
+
+    # base/pose defaults to odom, which starts at the robot.
+    assert visible("env") == {"left_arm": {"joint_state", "tcp_pose"}, "base": {"pose"}}
+    assert visible("chassis") == {
+        "left_arm": {"joint_state", "ee_pose", "tcp_pose"},
+        "right_arm": {"ee_pose", "tcp_pose"},
+        "base": {"pose"},
+    }
+
+
+def test_slot_that_drives_a_base_counts_as_mobile_without_a_declaration():
+    # A first frame may not carry the chassis reading yet.
+    obs = {"state": {}, "vision": {"cam_head": {
+        "color": np.zeros((2, 2, 3), np.uint8), "intrinsics": np.eye(3), "extrinsics": np.eye(4),
+    }}}
+    sensors = {"depth": False, "calibration": True}
+
+    def camera(action_spec):
+        policy = ObservationPolicy({"task_specs": [{"metadata": {"action_spec": action_spec}}]})
+        return set(public_result({"observations": [obs]}, sensors, policy)["observations"][0][
+            "vision"]["cam_head"])
+
+    assert camera({"base": {"twist": field_spec(3, mode="velocity")}}) == {"color", "intrinsics"}
+    assert camera({"arm": {"joint_state": joint_spec(JOINTS)}}) == {
+        "color", "intrinsics", "extrinsics",
+    }
 
 
 def test_slot_specific_declarations_and_frames_follow_subset_order():

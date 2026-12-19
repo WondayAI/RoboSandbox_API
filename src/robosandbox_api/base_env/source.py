@@ -450,11 +450,11 @@ class BaseEnv(ABC):
                 res.setdefault(key, params[key])
             res.setdefault("action_type", action_type)
 
-            resolved_specs = self._resolve_session_task_specs(
-                res, env_cfg_type=env_cfg_type, action_type=action_type
-            )
             # A session link must be able to send every declared action field.
             try:
+                resolved_specs = self._resolve_session_task_specs(
+                    res, env_cfg_type=env_cfg_type, action_type=action_type
+                )
                 for spec in resolved_specs:
                     if action_spec := (spec.get("metadata") or {}).get("action_spec"):
                         check_action_spec(action_spec)

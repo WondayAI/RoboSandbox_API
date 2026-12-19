@@ -54,9 +54,12 @@ _CONVENTIONS = (
     "`[vx, vy, vz, wx, wy, wz]`. `wrench` = `[fx, fy, fz, tx, ty, tz]`.",
     "- Frames: `env` is the task's fixed origin, `odom` is fixed at the first base pose, `base` "
     "moves with the robot and `heading` follows only its yaw. Part poses default to `base`, "
-    "`base/pose` to `odom` and `base/twist` to the base axes. Each field states its frame.",
-    "- Camera `extrinsics` is the camera pose `T_env_cam`, with the OpenCV axes of `intrinsics`: "
-    "x right, y down, z forward.",
+    "`base/pose` to `odom` and `base/twist` to the base axes. Each field states its frame. A "
+    "`base` value is measured from the robot's base link, or from the reference link shown in "
+    "parentheses.",
+    "- Camera `extrinsics` is the camera pose in the `base` frame, `T_base_cam`, or relative to "
+    "the camera's reference link, with the OpenCV axes of `intrinsics`: x right, y down, z "
+    "forward.",
     "- Gripper `joint_state`: 0 closed, 1 fully open. Dexterous hand `joint_state`: rad.",
 )
 
@@ -154,7 +157,7 @@ def _observation_section(
         header = ("Path", "Shape", "Dtype", "Unit", "Frame", "Source", "Notes")
         rows = [
             (f"`state/{part}/{name}`", field.get("shape"), field.get("dtype"), field.get("unit"),
-             field.get("frame"), field.get("source"), _notes(field))
+             _frame(field), field.get("source"), _notes(field))
             for part, name, field in iter_fields(state_spec)
         ]
         lines += ["", *_table(header, rows)]
@@ -172,7 +175,7 @@ def _action_section(action_spec: Mapping[str, Any]) -> list[str]:
         return [*lines, "This task declares no action fields."]
     header = ("Path", "Shape", "Unit", "Frame", "Mode", "Bounds", "Notes")
     rows = [
-        (f"`action/{part}/{name}`", field.get("shape"), field.get("unit"), field.get("frame"),
+        (f"`action/{part}/{name}`", field.get("shape"), field.get("unit"), _frame(field),
          field.get("mode", "absolute"), _bounds(field), _notes(field))
         for part, name, field in iter_fields(action_spec)
     ]
@@ -199,11 +202,16 @@ def _action_section(action_spec: Mapping[str, Any]) -> list[str]:
 
 def _robot_section(robot: Mapping[str, Any]) -> list[str]:
     mobility = "mobile base" if robot.get("is_mobile") else "fixed base"
+    base = robot.get("base_link")
+    anchor = (
+        "Its parts are mounted separately, so the `base` frame is the `env` origin."
+        if base == "env"
+        else f"Base link `{_fmt(base)}` defines the `base` frame."
+    )
     lines = [
         "## Robot",
         "",
-        f"`{_fmt(robot.get('name'))}`: {_fmt(robot.get('embodiment'))}, {mobility}. "
-        f"Base link `{_fmt(robot.get('base_link'))}` defines the `base` frame.",
+        f"`{_fmt(robot.get('name'))}`: {_fmt(robot.get('embodiment'))}, {mobility}. {anchor}",
     ]
     parts = robot.get("parts") or {}
     if parts:
@@ -288,8 +296,10 @@ def _camera_row(name: str, camera: Any, caps: Mapping[str, Any]) -> tuple[Any, .
     if caps.get("supports_depth"):
         fields.append("`depth` float32 [H, W] m when the depth sensor is enabled")
     if caps.get("supports_camera_meta"):
+        reference = camera.get("reference_link")
+        pose = f"pose relative to `{reference}`" if reference else "`T_base_cam`"
         fields.append(
-            "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_env_cam`, not sent to the links "
+            f"`intrinsics` [3, 3] and `extrinsics` [4, 4] ({pose}, not sent to the links "
             "of a mobile robot) when calibration is enabled"
         )
     sensor = camera.get("sensor_type", "camera")
@@ -331,8 +341,14 @@ def _limits(joint: Mapping[str, Any]) -> str:
     return ", ".join(f"{key} {_fmt(value)}" for key, value in (joint.get("limit") or {}).items())
 
 
+def _frame(field: Mapping[str, Any]) -> str | None:
+    """The field's frame and, in parentheses, the link it is measured from if not the base link."""
+    frame, reference = field.get("frame"), field.get("reference_link")
+    return f"{frame or 'base'} ({reference})" if reference else frame
+
+
 def _link(row: Mapping[str, Any]) -> str:
-    return f"{row['link']} in {row.get('frame', '-')}" if row.get("link") else "-"
+    return f"{row['link']} in {_frame(row) or '-'}" if row.get("link") else "-"
 
 
 def _yes(flag: Any) -> str:

@@ -83,3 +83,11 @@ def is_state_field(part: str, field: str) -> bool:
 def is_action_field(part: str, field: str) -> bool:
     kind = part_kind(part)
     return kind is not None and field in ACTION_FIELDS[kind]
+
+
+def default_frame(part: str, field: str) -> str | None:
+    """The frame of a field whose spec names none: ``base`` for part poses, ``odom`` for
+    ``base/pose`` and the base axes for ``base/twist``."""
+    if part_kind(part) == "base":
+        return {"pose": "odom", "twist": "base"}.get(field)
+    return "base" if field in POSE_FIELDS else None

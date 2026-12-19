@@ -61,7 +61,7 @@ with open_source(DemoSourceRobotEnv) as env:
 
 `state_spec` describes `obs["state"][part][field]` and `camera_spec` describes `obs["vision"][camera]`. Each field states its `shape`, `dtype`, `unit`, `frame`, `source`, component `names` and `bounds`. Action fields also state `mode`. See [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) for all parts, fields and frames.
 
-Both simulator adapters report end-effector poses as `[x, y, z, qw, qx, qy, qz]` in the `env` frame. RoboDojo subtracts the origin of each parallel environment from the world pose. RoboTwin runs one scene, so its world frame is `env`.
+Both simulator adapters report end-effector poses as `[x, y, z, qw, qx, qy, qz]` in the `base` frame. RoboDojo measures them from the origin of each parallel environment and declares `base_link` as `env`. RoboTwin measures them from the root link of a robot built as one body, and from the world origin for two separately mounted arms.
 
 ## Implement an environment
 

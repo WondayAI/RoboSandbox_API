@@ -24,9 +24,15 @@ def session_task_specs(result: Mapping[str, Any]) -> list[dict[str, Any]]:
 
     ``task_specs`` lists one per slot. Otherwise a single ``task_spec`` describes
     every slot. Clients, servers and session links all read slots this way.
+    Raises ``ValueError`` when an entry of ``task_specs`` is not a mapping,
+    because skipping it would give later slots the wrong declarations.
     """
     if _is_list(result.get("task_specs")):
-        return [dict(spec) for spec in result["task_specs"] if isinstance(spec, Mapping)]
+        specs = result["task_specs"]
+        invalid = [slot for slot, spec in enumerate(specs) if not isinstance(spec, Mapping)]
+        if invalid:
+            raise ValueError(f"task_specs entries {invalid} are not TaskSpec mappings")
+        return [dict(spec) for spec in specs]
     single = result.get("task_spec")
     if not isinstance(single, Mapping):
         return []

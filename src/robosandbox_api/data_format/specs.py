@@ -27,6 +27,7 @@ def field_spec(
     dtype: str = "float64",
     unit: str | None = None,
     frame: str | None = None,
+    reference_link: str | None = None,
     source: DataSource | None = None,
     names: Sequence[str] | None = None,
     bounds: Sequence[float] | Sequence[Sequence[float]] | None = None,
@@ -34,7 +35,11 @@ def field_spec(
     privileged: bool | None = None,
     mode: ActionMode | None = None,
 ) -> ActionFieldSpec:
-    """Describe one field, omitting attributes that are not given."""
+    """Describe one field, omitting attributes that are not given.
+
+    ``reference_link`` names the link a ``base``-frame value is measured from
+    when it is not ``robot_spec.base_link``.
+    """
     dims = [int(shape)] if isinstance(shape, (int, np.integer)) else [int(d) for d in shape]
     if not dims or any(d <= 0 for d in dims):
         raise ValueError(f"field shape must contain positive dimensions, got {shape!r}")
@@ -49,6 +54,7 @@ def field_spec(
     optional = {
         "unit": unit,
         "frame": frame,
+        "reference_link": reference_link,
         "source": source,
         "names": list(names) if names is not None else None,
         "bounds": _plain(bounds),
@@ -80,14 +86,15 @@ def joint_spec(
 def pose_spec(
     frame: str,
     *,
+    reference_link: str | None = None,
     source: DataSource | None = None,
     mode: ActionMode | None = None,
     description: str | None = None,
 ) -> ActionFieldSpec:
     """A ``[x, y, z, qw, qx, qy, qz]`` pose in ``frame`` with translation in m."""
     return field_spec(
-        len(POSE_NAMES), unit="m", frame=frame, source=source, mode=mode, names=POSE_NAMES,
-        description=description,
+        len(POSE_NAMES), unit="m", frame=frame, reference_link=reference_link, source=source,
+        mode=mode, names=POSE_NAMES, description=description,
     )
 
 

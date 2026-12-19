@@ -387,6 +387,140 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
         await server.stop()
 
 
+async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> None:
+    def declared(size: int, unit: str, **extra: Any) -> dict[str, Any]:
+        return {"shape": [size], "dtype": "float64", "unit": unit, "mode": "absolute", **extra}
+
+    # WonderSim declares every action field once and lists the fields of each action_type in
+    # a schema. It has its own unit and source names and describes extrinsics in each frame.
+    parts = {
+        "arm": {
+            "joint_state": declared(1, "rad", frame="base", names=["j1"]),
+            "ee_pose": declared(7, "m+wxyz", frame="base", reference_link="arm_base"),
+        },
+        "ee": {"joint_state": declared(1, "normalized_0_1")},
+    }
+    schemas = {
+        "joint": {"keys": {"arm/joint_state": 1, "ee/joint_state": 1}},
+        "ee": {"keys": {"arm/ee_pose": 7, "ee/joint_state": 1}},
+        "legs": {"keys": {"leg/joint_state": 6}},
+        "broken": {"keys": {"arm/joint_state": "one"}},
+        "gap": {"keys": {"arm/joint_state": 1, "ee/joint_state": 1}},
+    }
+    created: list[str] = []
+    closed: list[str] = []
+
+    class WonderSimLike:
+        _session = None
+
+        def get_health(self) -> dict[str, Any]:
+            return {"ok": True, "ready": True, "status": "ready"}
+
+        def get_capabilities(self) -> dict[str, Any]:
+            return {"task_ids": ["demo"], "max_slots": 1}
+
+        def describe_task(
+            self, task_name: str, env_cfg_type: str | None = None, *, action_type: str | None = None
+        ) -> dict[str, Any]:
+            ee_pose = declared(7, "m+wxyz", frame="base", source="simulation")
+            return {
+                "task_name": task_name,
+                "metadata": {
+                    "robot_spec": {"name": "demo", "base_link": "base_link"},
+                    "state_spec": {"arm": {"ee_pose": ee_pose}},
+                    "action_spec": parts,
+                },
+                "action_schema": schemas[action_type or "joint"],
+            }
+
+        def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+            spec = self.describe_task("demo", action_type=params.get("action_type"))
+            spec["metadata"]["action_spec"] = {"control_mode": "joint", "parts": parts}
+            created.append(f"ws-{len(created)}")
+            slots = [None, spec] if params.get("action_type") == "gap" else [spec]
+            return {
+                "session_id": created[-1], "num_envs": len(slots), "terminate_on_success": False,
+                "task_spec": spec, "task_specs": slots, "action_schema": spec["action_schema"],
+            }
+
+        def close_session(self, session_id: str) -> dict[str, Any]:
+            closed.append(session_id)
+            return {"ok": True, "session_id": session_id}
+
+        def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+            camera = {"color": np.zeros((4, 4, 3), np.uint8), "extrinsics": np.eye(4)}
+            opengl = {"frame": "base", "convention": "opengl"}
+            frame = {
+                "state": {"arm": {"ee_pose": np.array([0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0])}},
+                "vision": {"cam_head": camera},
+                "metadata": {
+                    "robot_spec": {"base_link": "base_link"},
+                    "state_spec": {"vision": {"cam_head": {"extrinsics": opengl}}},
+                    "action_spec": {"control_mode": "joint", "parts": parts},
+                },
+            }
+            return {"batch_id": "b-1", "observations": [frame]}
+
+        def step(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
+            return {**self.reset(session_id, {}), "dones": [False], "step_counts": [1]}
+
+        def step_chunk(self, session_id: str, action_chunks: Any, **kwargs: Any) -> dict[str, Any]:
+            return self.step(session_id, action_chunks)
+
+        def score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            return {"scores": [0.0]}
+
+        def finish(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            return {"scores": [0.0]}
+
+        def abort(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def shutdown(self) -> None:
+            return None
+
+    pose_names = ["x", "y", "z", "qw", "qx", "qy", "qz"]
+    ee_spec = {
+        "arm": {"ee_pose": {**parts["arm"]["ee_pose"], "unit": "m", "names": pose_names}},
+        "ee": {"joint_state": {**parts["ee"]["joint_state"], "unit": "normalized"}},
+    }
+    server = RpcEnvServer(WonderSimLike(), ServerConfig(port=0, auth_token="control"))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url, auth_token="control") as env:
+            described = await env.describe_task("demo", action_type="ee")
+            assert described["metadata"]["action_spec"] == ee_spec
+            assert described["metadata"]["state_spec"]["arm"]["ee_pose"]["source"] == "measured"
+            assert described["action_schema"] == schemas["ee"]
+            doc = await env.get_doc("demo", action_type="ee")
+            assert "| `action/arm/ee_pose` | [7] | m | base (arm_base) | absolute |" in doc
+
+            sess = await env.create_session(tasks="demo", action_type="ee")
+            assert env.action_spec == sess["action_spec"] == ee_spec
+            assert sess["task_spec"]["metadata"]["action_spec"] == ee_spec
+            assert sess["task_specs"] == list(env.task_specs)
+            # The legacy OpenGL camera pose arrives with OpenCV axes.
+            obs = (await env.reset())["observations"][0]
+            extrinsics = obs["vision"]["cam_head"]["extrinsics"]
+            np.testing.assert_allclose(extrinsics, np.diag([1.0, -1.0, -1.0, 1.0]))
+            # The frame's copy of every control mode's fields gives way to the task's.
+            assert set(obs["metadata"]) == {"robot_spec", "state_spec"}
+            async with await exam_view_async(auth=await issue_token_async(env)) as exam:
+                assert exam.action_spec == ee_spec
+                assert set(exam.get_obs()[0]["state"]["arm"]) == {"ee_pose"}
+
+            # A schema path outside the format, a schema that cannot be read, or a slot
+            # list with a gap closes the new session.
+            for action_type in ("legs", "broken", "gap"):
+                with pytest.raises(SandboxError) as err:
+                    await env.create_session(tasks="demo", action_type=action_type, force=True)
+                assert err.value.code is ErrorCode.INTERNAL
+            assert created == ["ws-0", "ws-1", "ws-2", "ws-3"]
+            assert closed == ["ws-1", "ws-2", "ws-3"]
+    finally:
+        await server.stop()
+
+
 @pytest.mark.asyncio
 async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() -> None:
     backend = FakeRobotEnv()

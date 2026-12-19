@@ -53,7 +53,8 @@ from robosandbox_api.base_env.rpc.wire import (
 from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.source import _call_describe_task_compat
 from robosandbox_api.base_env.types import ActionType
-from robosandbox_api.data_format import robot_description
+from robosandbox_api.data_format import check_action_spec, robot_description
+from robosandbox_api.data_format.normalize import normalize_frames, normalize_task_spec
 from ..session import SessionState, expected_episode, session_task_specs, write_session_specs
 from .auth import authenticates, resolve_server_auth_token
 
@@ -915,9 +916,37 @@ class RpcEnvServer:
         return session_task_specs(state.config) if state is not None else []
 
     def _spec_for(self, task_name: str, env_cfg_type: str | None, action_type: str | None) -> dict[str, Any]:
-        return dict(
+        return self._format_spec(
             _call_describe_task_compat(self._handler.describe_task, task_name, env_cfg_type, action_type)
         )
+
+    def _format_spec(self, spec: Mapping[str, Any]) -> dict[str, Any]:
+        """A handler's task description in the format. ``BaseEnv`` already returns one."""
+        return normalize_task_spec(spec) if self._source_state is None else dict(spec)
+
+    def _format_frames(self, res: dict[str, Any]) -> dict[str, Any]:
+        """A handler's reset, step or observe result with its frames in the format."""
+        return normalize_frames(res) if self._source_state is None else res
+
+    async def _adopt_handler_specs(self, res: dict[str, Any]) -> None:
+        """Report a handler's slots and ``action_spec`` in the format, as ``BaseEnv`` does.
+
+        Specs that cannot be read, or a slot that declares an action path outside
+        the format, close the new session and raise.
+        """
+        try:
+            specs = [normalize_task_spec(spec) for spec in session_task_specs(res)]
+            for spec in specs:
+                if action_spec := (spec.get("metadata") or {}).get("action_spec"):
+                    check_action_spec(action_spec)
+            if isinstance(res.get("task_spec"), Mapping):
+                res["task_spec"] = normalize_task_spec(res["task_spec"])
+        except Exception:
+            sid = res.get("session_id")
+            if isinstance(sid, str) and sid:
+                await self._call_sim(self._handler.close_session, sid, session_id=sid)
+            raise
+        write_session_specs(res, specs)
 
     def _derived_doc(
         self,
@@ -1027,7 +1056,7 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INVALID_FRAME, "describe_task requires 'task_name'")
             env_cfg_type = frame.payload.get("env_cfg_type")
             action_type = frame.payload.get("action_type")
-            res = dict(
+            res = self._format_spec(
                 await self._describe(
                     _call_describe_task_compat,
                     self._handler.describe_task,
@@ -1066,16 +1095,16 @@ class RpcEnvServer:
             start = time.perf_counter()
             res = dict(await self._call_sim(self._handler.create_session, params))
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
-            if self._source_state is None:
-                # Report a handler's slots and action_spec the way BaseEnv does.
-                write_session_specs(res, session_task_specs(res))
             sid = res.get("session_id")
-            if isinstance(sid, str) and sid:
-                if self._source_state is None:
-                    if params.get("force"):
-                        for old in list(self._states):
-                            self._forget_session(old)
+            if self._source_state is None:
+                if params.get("force"):
+                    # The handler has replaced every earlier session.
+                    for old in list(self._states):
+                        self._forget_session(old)
+                await self._adopt_handler_specs(res)
+                if isinstance(sid, str) and sid:
                     self._states.setdefault(sid, SessionState()).create(res)
+            if isinstance(sid, str) and sid:
                 self._touch_session(sid)
             reply = self._reply(frame, MessageType.CREATE_SESSION_RESULT.value, res)
             if isinstance(sid, str):
@@ -1095,7 +1124,9 @@ class RpcEnvServer:
             self._touch_session(sid)
             params = {k: v for k, v in frame.payload.items() if k != "session_id"}
             start = time.perf_counter()
-            res = dict(await self._call_sim(self._handler.reset, sid, params, session_id=sid))
+            res = self._format_frames(
+                dict(await self._call_sim(self._handler.reset, sid, params, session_id=sid))
+            )
             self._touch_session(sid)
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
             if sid in self._states and res.get("batch_id"):
@@ -1115,13 +1146,15 @@ class RpcEnvServer:
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             start = time.perf_counter()
-            res = dict(
-                await self._call_sim(
-                    self._handler.step,
-                    sid,
-                    frame.payload["actions"],
-                    batch_id=bid,
-                    session_id=sid,
+            res = self._format_frames(
+                dict(
+                    await self._call_sim(
+                        self._handler.step,
+                        sid,
+                        frame.payload["actions"],
+                        batch_id=bid,
+                        session_id=sid,
+                    )
                 )
             )
             self._touch_session(sid)
@@ -1142,14 +1175,16 @@ class RpcEnvServer:
             bid = self._optional_batch_id(frame)
             ret_inter = bool(frame.payload.get("return_intermediate_obs", False))
             start = time.perf_counter()
-            res = dict(
-                await self._call_sim(
-                    self._handler.step_chunk,
-                    sid,
-                    frame.payload["action_chunks"],
-                    batch_id=bid,
-                    return_intermediate_obs=ret_inter,
-                    session_id=sid,
+            res = self._format_frames(
+                dict(
+                    await self._call_sim(
+                        self._handler.step_chunk,
+                        sid,
+                        frame.payload["action_chunks"],
+                        batch_id=bid,
+                        return_intermediate_obs=ret_inter,
+                        session_id=sid,
+                    )
                 )
             )
             self._touch_session(sid)
@@ -1178,6 +1213,7 @@ class RpcEnvServer:
                 res = dict(await observe_fn(sid, batch_id=bid, env_ids=env_ids))
             else:
                 res = dict(await asyncio.to_thread(observe_fn, sid, batch_id=bid, env_ids=env_ids))
+            res = self._format_frames(res)
             self._touch_session(sid)
             res.setdefault("session_id", sid)
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)

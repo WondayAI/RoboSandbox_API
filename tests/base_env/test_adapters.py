@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -45,6 +46,9 @@ def _joint_action(left_gripper: float = 1.0, right_gripper: float = 0.0) -> dict
 
 # RoboTwin reports world-to-camera OpenCV extrinsics: a quarter turn about z, then [1, 2, 3].
 _WORLD_TO_CAM = np.array([[0.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 2.0], [0.0, 0.0, 1.0, 3.0]])
+# RoboTwin's default root pose of a one-body robot: 0.65 m toward -y, a quarter turn about z,
+# with the quaternion left unnormalized as in its embodiment configs.
+_ROOT_POSE = [0.0, -0.65, 0.0, 1.0, 0.0, 0.0, 1.0]
 
 
 class UnStableError(RuntimeError):
@@ -92,6 +96,9 @@ class _FakeNativeRoboTwinTask:
         self.eval_success = False
         self.take_action_cnt = 0
         self.substeps_per_action = []
+        # Native setup loads the robot, whose root stays where its config places it.
+        origin = SimpleNamespace(p=np.array(_ROOT_POSE[:3]), q=np.array(_ROOT_POSE[3:]))
+        self.robot = SimpleNamespace(left_entity_origion_pose=origin)
 
     def set_instruction(self, text: str) -> None:
         self.custom_instruction = text
@@ -272,14 +279,16 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         assert ee_spec["action_type"] == "ee"
         assert action_dim(ee_spec["metadata"]["action_spec"]) == 16
         ee_pose = ee_spec["metadata"]["action_spec"]["left_arm"]["ee_pose"]
-        assert ee_pose["frame"] == "env" and ee_pose["mode"] == "absolute"
+        assert ee_pose["frame"] == "base" and ee_pose["mode"] == "absolute"
         assert ee_pose["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
         state = meta["state_spec"]
         assert state == ee_spec["metadata"]["state_spec"]
         assert state["left_arm"]["joint_state"]["unit"] == "rad"
         assert state["left_arm"]["joint_state"]["source"] == "commanded"
         assert state["left_ee"]["joint_state"]["bounds"] == [0.0, 1.0]
-        assert state["left_arm"]["ee_pose"]["frame"] == "env"
+        assert state["left_arm"]["ee_pose"]["frame"] == "base"
+        # One body: the base is its URDF root link, which needs the robot assets.
+        assert "base_link" not in meta["robot_spec"]
 
         # Reject multi-slot / heterogeneous requests honestly.
         with pytest.raises(SandboxError) as cap_err:
@@ -384,6 +393,37 @@ def test_robotwin_action_validation_rejects_bad_fields_flat_vectors_and_nan() ->
         assert err.value.code is ErrorCode.INVALID_ACTION
 
 
+def test_robotwin_one_body_robot_reports_and_takes_poses_in_its_base_frame() -> None:
+    created: list[_FakeNativeRoboTwinTask] = []
+
+    def _factory(task_name: str) -> _FakeNativeRoboTwinTask:
+        created.append(_FakeNativeRoboTwinTask(task_name))
+        return created[-1]
+
+    with RoboTwinEnv(native_factory=_factory) as env:
+        sess = env.create_session(
+            tasks="beat_block_hammer", action_type="ee", sensors=SensorConfig(calibration=True)
+        )
+        obs = env.reset(seeds=[7])["observations"][0]
+        # The native left end pose [0.1, 0.2, 0.3] with no rotation, seen from the root.
+        half = np.sqrt(0.5)
+        expected = [0.85, -0.1, 0.3, half, 0.0, 0.0, -half]
+        np.testing.assert_allclose(obs["state"]["left_arm"]["ee_pose"], expected, atol=1e-12)
+        # The camera's world pose is rotation W.T at [-2, 1, -3]; the root undoes its own turn.
+        base_from_world = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        extrinsics = obs["vision"]["cam_head"]["extrinsics"]
+        np.testing.assert_allclose(
+            extrinsics[:3, :3], base_from_world @ _WORLD_TO_CAM[:, :3].T, atol=1e-12
+        )
+        np.testing.assert_allclose(extrinsics[:3, 3], [1.65, 2.0, -3.0], atol=1e-12)
+
+        # Readings sent back as targets reach native planning as the same world poses.
+        env.step([hold_action(obs, sess["action_spec"])])
+        sent = created[-1].last_action
+        np.testing.assert_allclose(sent[:7], [0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(sent[8:15], [-0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # RoboDojo adapter tests (backed by real third_party/RoboDojo YAML configs)
 # ---------------------------------------------------------------------------
@@ -424,11 +464,13 @@ def test_robodojo_real_submodule_discovery_and_batched_lifecycle() -> None:
         ee_spec = env.describe_task("align_blocks", env_cfg_type="arx_x5", action_type="ee")
         assert ee_spec["action_type"] == "ee"
         assert action_dim(ee_spec["metadata"]["action_spec"]) == 16
-        assert ee_spec["metadata"]["action_spec"]["left_arm"]["ee_pose"]["frame"] == "env"
+        assert ee_spec["metadata"]["action_spec"]["left_arm"]["ee_pose"]["frame"] == "base"
+        # Two separately mounted arms: poses are measured from the slot's scene origin.
+        assert meta["robot_spec"]["base_link"] == "env"
         state = meta["state_spec"]
         assert state == ee_spec["metadata"]["state_spec"]
         assert state["left_arm"]["joint_state"]["shape"] == [6]
-        assert state["left_arm"]["ee_pose"]["frame"] == "env"
+        assert state["left_arm"]["ee_pose"]["frame"] == "base"
         assert state["left_ee"]["joint_state"]["source"] == "commanded"
 
         # Reject heterogeneous session & partial reset honestly.
@@ -626,10 +668,8 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert head_priv["depth"].dtype == np.float32
         np.testing.assert_allclose(head_priv["depth"], 1.25)
         assert head_priv["intrinsics"].shape == (3, 3)
-        # The 3x4 world-to-camera matrix becomes the camera pose T_env_cam.
-        rotation = _WORLD_TO_CAM[:, :3]
-        np.testing.assert_allclose(head_priv["extrinsics"][:3, :3], rotation.T)
-        np.testing.assert_allclose(head_priv["extrinsics"][:3, 3], [-2.0, 1.0, -3.0])
+        # The camera pose in the robot's base frame; values are checked in the base-frame test.
+        assert head_priv["extrinsics"].shape == (4, 4)
         np.testing.assert_allclose(head_priv["extrinsics"][3], [0.0, 0.0, 0.0, 1.0])
         assert isinstance(head_priv["timestamp_ns"], int)
 

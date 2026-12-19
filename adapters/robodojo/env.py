@@ -35,6 +35,7 @@ import numpy as np
 import yaml
 
 from adapters._arm_specs import ACTION_TYPES, Arm, action_spec, arm_parts, robot_spec, state_spec
+from adapters._poses import pose_matrix
 from robosandbox_api import (
     DATA_FORMAT_VERSION,
     ActionType,
@@ -60,8 +61,9 @@ _DOC_NOTES = """\
   solution exists, the arm keeps its previous joint target and the end effector
   still moves.
 - `state/{ee}/joint_state` reports the last commanded end-effector target.
-- Poses and camera extrinsics use the `env` frame: world axes with the origin of
-  the slot's scene. Extrinsics follow the OpenCV camera axes of `intrinsics`."""
+- The `base` frame is the origin of the slot's scene with world axes, and
+  `robot_spec.base_link` is `env`. Poses and camera extrinsics use it, and
+  extrinsics follow the OpenCV camera axes of `intrinsics`."""
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -98,19 +100,6 @@ def _to_numpy(value: Any) -> np.ndarray:
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
     return np.asarray(value, dtype=np.float64)
-
-
-def _pose_matrix(position: Any, quat_wxyz: Any) -> np.ndarray:
-    """4x4 transform from a translation and a ``[qw, qx, qy, qz]`` rotation."""
-    w, x, y, z = _to_numpy(quat_wxyz).reshape(4) / np.linalg.norm(_to_numpy(quat_wxyz))
-    matrix = np.eye(4)
-    matrix[:3, :3] = [
-        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
-        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
-        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
-    ]
-    matrix[:3, 3] = _to_numpy(position).reshape(3)
-    return matrix
 
 
 def _native_state_path(key: str) -> tuple[str, str] | None:
@@ -153,8 +142,9 @@ def robodojo_obs_to_v2(
     Native ``{arm}_joint_state``, ``{side}_ee_pose`` and ``{ee}_joint_state`` become
     ``state/{arm}/joint_state``, ``state/{arm}/ee_pose`` and ``state/{ee}/joint_state``.
     Camera ``intrinsic_matrix`` and ``extrinsic_matrix`` become ``intrinsics`` and
-    ``extrinsics``. The native runtime has already expressed extrinsics in the
-    ``env`` frame. ``sim_step`` counts physics steps since the last reset.
+    ``extrinsics``. The native runtime has already expressed extrinsics from the
+    slot's scene origin, which the adapter declares as the ``base`` frame.
+    ``sim_step`` counts physics steps since the last reset.
     """
     now = time.time_ns()
     vision: dict[str, dict[str, Any]] = {}
@@ -398,7 +388,7 @@ def _build_native_robodojo_runtime(
             return self._frames()
 
         def _frames(self) -> list[dict[str, Any]]:
-            """Capture every slot with env-frame camera poses and the physics step count."""
+            """Capture every slot with scene-origin camera poses and the physics step count."""
             self.obs_manager.render_for_capture()
             raw = self.obs_manager.get_obs(env_idx_list=list(range(self.num_envs)))
             frames = []
@@ -412,15 +402,20 @@ def _build_native_robodojo_runtime(
 
         def _env_frame_extrinsics(self, env_idx: int, vision: dict[str, Any]) -> None:
             # ObsManager reports each camera's parent xform in world coordinates.
-            # Report T_env_cam of the camera itself, with the OpenCV axes that the
-            # intrinsics assume (Isaac Sim calls them "ros" axes).
+            # Report the camera itself from the slot's scene origin, the declared base
+            # frame, with the OpenCV axes that the intrinsics assume (Isaac Sim calls
+            # them "ros" axes).
             origin = _to_numpy(self.scene_manager.env_origins[env_idx]).reshape(-1)[:3]
             cameras = self.camera_manager.cameras[env_idx]
             for cam_id, name in enumerate(self.camera_manager.camera_names[env_idx]):
                 frame = vision.get(name)
                 if isinstance(frame, dict) and "extrinsic_matrix" in frame:
                     position, quat = cameras[cam_id].get_world_pose(camera_axes="ros")
-                    frame["extrinsic_matrix"] = _pose_matrix(_to_numpy(position) - origin, quat)
+                    frame["extrinsic_matrix"] = pose_matrix(
+                        np.concatenate(
+                            [_to_numpy(position).reshape(3) - origin, _to_numpy(quat).reshape(4)]
+                        )
+                    )
 
         def _build_control_seq(self, control_info: dict[str, Any], env_idx: int) -> list[dict[str, Any]]:
             steps = int(self.obs_manager.collect_interval)
@@ -802,20 +797,21 @@ class RoboDojoEnv(BaseEnv):
             "action_types": list(ACTION_TYPES),
             "metadata": {
                 **self._timing(bundle),
+                # RoboDojo measures poses from the slot's scene origin.
                 "robot_spec": robot_spec(
                     bundle["eval_cfg"]["config"]["robot"],
                     "dual_arm" if len(arms) == 2 else "single_arm",
                     arms,
+                    base_link="env",
                 ),
                 # End-effector joint readings repeat the last command (ObsManager.prev_control).
                 "state_spec": state_spec(
                     arms,
-                    pose_frame="env",
                     joints=bool(robot_obs.get("joint_states", False)),
                     poses=bool(robot_obs.get("world_ee_state", False)),
                     ee_source="commanded",
                 ),
-                "action_spec": action_spec(arms, resolved_type, pose_frame="env"),
+                "action_spec": action_spec(arms, resolved_type),
                 "camera_spec": self._camera_spec(bundle, targets),
             },
             "extensions": {

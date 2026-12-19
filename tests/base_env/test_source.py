@@ -134,6 +134,9 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
         {"task_name": "t"}, {"task_name": "t"},
     ]
     assert session_action_spec([{"metadata": {"action_spec": {}}}]) is None
+    # Skipping a malformed slot would shift later slots onto other declarations.
+    with pytest.raises(ValueError, match=r"task_specs entries \[1\]"):
+        session_task_specs({"task_specs": [{"task_name": "t"}, None, {"task_name": "u"}]})
     # The slots replace a stale action_spec, and a Provider's summary task_spec stays.
     arm = {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
     slot = {"task_name": "t", "metadata": {"action_spec": arm}}
@@ -146,6 +149,7 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
         def __init__(self) -> None:
             super().__init__()
             self.extra_fields: dict = {}
+            self.returned_specs: list = []
             self.closed: list[str] = []
 
         def describe_task(self, *args, **kwargs):
@@ -156,7 +160,11 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
         def _on_create_session(self, params):
             # Neither an empty list nor a session-level spec from the hook overrides the slots.
             stale = {"left_arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
-            return {**super()._on_create_session(params), "task_specs": [], "action_spec": stale}
+            return {
+                **super()._on_create_session(params),
+                "task_specs": self.returned_specs,
+                "action_spec": stale,
+            }
 
         def _on_close_session(self, session_id):
             self.closed.append(session_id)
@@ -183,6 +191,11 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
             env.create_session(tasks="align_blocks", action_type="ee", force=True)
         assert env.action_spec is None and len(env.closed) == 1
         env.extra_fields = {}
+        env.returned_specs = [None, env.describe_task("align_blocks", action_type="ee")]
+        with pytest.raises(ValueError, match="not TaskSpec mappings"):
+            env.create_session(tasks={"align_blocks": 2}, action_type="ee", force=True)
+        assert env.action_spec is None and len(env.closed) == 2
+        env.returned_specs = []
         env.create_session(tasks="align_blocks", action_type="ee")
         assert env.action_spec == ee_spec
 
