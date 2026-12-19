@@ -937,7 +937,6 @@ class RoboDojoEnv(BaseEnv):
             "is_heterogeneous": False,
             "num_envs": num_envs,
             "action_type": action_type,
-            "action_spec": self._action_spec,
             "max_steps_per_env": [self._max_steps] * num_envs,
             "auto_reset": False,
             "supports_independent_reset": False,

@@ -11,6 +11,7 @@ from robosandbox_api import (
     SensorConfig,
     action_dim,
     check_action,
+    check_action_spec,
     field_spec,
     flatten_action,
     get_field,
@@ -76,6 +77,7 @@ def test_check_action_requires_every_declared_field_by_path():
     assert "left_arm/ee_pose" in _invalid({**ACTION, "left_arm": {**ACTION["left_arm"], "ee_pose": [0] * 7}})
     assert "maps parts to fields" in _invalid(np.zeros(10))
     assert "must map field names" in _invalid({"left_arm_joint_state": [0.0] * 6})
+    assert "unexpected action paths ['wheel']" in _invalid({**ACTION, "wheel": {}})
     assert "expects shape [6]" in _invalid({**ACTION, "left_arm": {"joint_state": [0.0] * 7}})
     assert "NaN or Inf" in _invalid({**ACTION, "left_ee": {"joint_state": [float("nan")]}})
     assert "must be numeric" in _invalid({**ACTION, "left_ee": {"joint_state": ["open"]}})
@@ -116,6 +118,18 @@ def test_vocabulary_and_field_builders():
     assert is_state_field("left_ee", "fingertip_pose") and not is_action_field("left_ee", "fingertip_pose")
     assert is_state_field("left_foot", "contact") and not is_action_field("left_foot", "contact")
     assert not is_action_field("locomotion", "velocity") and not is_state_field("object", "pose")
+
+    # An action spec may declare only action fields of the format, each with a field spec.
+    check_action_spec(SPEC)
+    for bad, path in (
+        ({"locomotion": {"velocity": field_spec(3, mode="velocity")}}, "locomotion"),
+        ({"locomotion": {}}, "locomotion"),
+        ({"left_ee": {"fingertip_pose": pose_spec("base")}}, "left_ee/fingertip_pose"),
+        ({"control_mode": "joint", "parts": SPEC}, "control_mode"),
+        ({"left_arm": {"joint_state": 6}}, "left_arm/joint_state"),
+    ):
+        with pytest.raises(ValueError, match=path):
+            check_action_spec(bad)
 
     pose = pose_spec("odom", source="estimated")
     assert pose == {

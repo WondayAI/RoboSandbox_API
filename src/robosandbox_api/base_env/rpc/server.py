@@ -54,7 +54,7 @@ from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.source import _call_describe_task_compat
 from robosandbox_api.base_env.types import ActionType
 from robosandbox_api.data_format import robot_description
-from ..session import SessionState, expected_episode
+from ..session import SessionState, expected_episode, session_task_specs, write_session_specs
 from .auth import authenticates, resolve_server_auth_token
 
 logger = logging.getLogger(__name__)
@@ -912,8 +912,7 @@ class RpcEnvServer:
 
     def _session_specs(self, session_id: str | None) -> list[dict[str, Any]]:
         state = self._source_state or self._states.get(session_id or "")
-        specs = state.config.get("task_specs") if state is not None else None
-        return [dict(s) for s in specs or () if isinstance(s, Mapping)]
+        return session_task_specs(state.config) if state is not None else []
 
     def _spec_for(self, task_name: str, env_cfg_type: str | None, action_type: str | None) -> dict[str, Any]:
         return dict(
@@ -1067,6 +1066,9 @@ class RpcEnvServer:
             start = time.perf_counter()
             res = dict(await self._call_sim(self._handler.create_session, params))
             res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
+            if self._source_state is None:
+                # Report a handler's slots and action_spec the way BaseEnv does.
+                write_session_specs(res, session_task_specs(res))
             sid = res.get("session_id")
             if isinstance(sid, str) and sid:
                 if self._source_state is None:

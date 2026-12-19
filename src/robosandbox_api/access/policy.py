@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 
+from ..base_env.session import session_action_spec, session_task_specs
 from ..base_env.types import clone_data
 from ..data_format import (
     CALIBRATION_FIELDS,
@@ -126,15 +127,11 @@ def initial_data(snapshot, config, sensors, policy=None):
     specs = [
         _public_spec(spec, observations[slot] if slot < len(observations) else {}, sensors,
                      policy.mobile(slot, spec))
-        for slot, spec in enumerate(config.get("task_specs", []))
+        for slot, spec in enumerate(session_task_specs(config))
     ]
     result["task_specs"] = specs
     result["action_type"] = config.get("action_type")
-    if specs:
-        action_spec = specs[0]["metadata"]["action_spec"]
-    else:
-        action_spec = _public_action_spec(config.get("action_spec"))
-    result["action_spec"] = action_spec or None
+    result["action_spec"] = session_action_spec(specs)
     result.setdefault("task_names", list(config.get("task_names", [])))
     result.setdefault("instructions", [obs.get("instruction", "") for obs in observations])
     return result

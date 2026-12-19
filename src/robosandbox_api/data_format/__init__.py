@@ -5,7 +5,14 @@ names, ``specs`` the field builders and traversal, ``actions`` the action helper
 and ``robot`` the robot description derived from a slot's metadata.
 """
 
-from .actions import action_dim, check_action, flatten_action, hold_action, unflatten_action
+from .actions import (
+    action_dim,
+    check_action,
+    check_action_spec,
+    flatten_action,
+    hold_action,
+    unflatten_action,
+)
 from .robot import control_mapping, parse_urdf, robot_description
 from .specs import (
     field_shape,
@@ -119,6 +126,7 @@ __all__ = [
     # Actions
     "action_dim",
     "check_action",
+    "check_action_spec",
     "flatten_action",
     "hold_action",
     "unflatten_action",

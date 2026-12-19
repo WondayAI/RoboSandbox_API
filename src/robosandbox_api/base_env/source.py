@@ -15,7 +15,7 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from .session import SessionState
+from .session import SessionState, session_task_specs, write_session_specs
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     ErrorCode,
@@ -42,7 +42,12 @@ from robosandbox_api.base_env.types import (
     TaskSpec,
     clone_data,
 )
-from robosandbox_api.data_format import ActionSpec, RobotDescription, robot_description
+from robosandbox_api.data_format import (
+    ActionSpec,
+    RobotDescription,
+    check_action_spec,
+    robot_description,
+)
 
 
 def serialize_tasks(
@@ -445,17 +450,22 @@ class BaseEnv(ABC):
                 res.setdefault(key, params[key])
             res.setdefault("action_type", action_type)
 
-            # Cache per-slot task_specs and the session action_spec for consumer tools.
             resolved_specs = self._resolve_session_task_specs(
                 res, env_cfg_type=env_cfg_type, action_type=action_type
             )
-            if resolved_specs:
-                res.setdefault("task_specs", list(resolved_specs))
-                res.setdefault("task_spec", dict(resolved_specs[0]))
-
-            resolved_spec = self._resolve_session_action_spec(res, resolved_specs)
-            if resolved_spec is not None:
-                res["action_spec"] = resolved_spec
+            # A session link must be able to send every declared action field.
+            try:
+                for spec in resolved_specs:
+                    if action_spec := (spec.get("metadata") or {}).get("action_spec"):
+                        check_action_spec(action_spec)
+            except ValueError:
+                # The provider has replaced any previous session with this one.
+                self._active_session_id = None
+                self._active_batch_id = None
+                self._clear_session_specs()
+                self._on_close_session(sid)
+                raise
+            resolved_spec = write_session_specs(res, resolved_specs)
 
             self._active_session_id = sid
             self._session.create(res)
@@ -473,16 +483,11 @@ class BaseEnv(ABC):
         env_cfg_type: str | None,
         action_type: ActionType,
     ) -> list[dict[str, Any]]:
-        raw_specs = res.get("task_specs")
-        if isinstance(raw_specs, Sequence) and not isinstance(raw_specs, (str, bytes)) and raw_specs:
-            return [dict(s) for s in raw_specs if isinstance(s, Mapping)]
+        returned = session_task_specs(res)
+        if returned:
+            return returned
 
-        raw_single = res.get("task_spec")
         task_names = res.get("task_names")
-        n = len(task_names) if isinstance(task_names, Sequence) and not isinstance(task_names, (str, bytes)) else int(res.get("num_envs") or 1)
-        if isinstance(raw_single, Mapping):
-            return [dict(raw_single) for _ in range(max(1, n))]
-
         if isinstance(task_names, Sequence) and not isinstance(task_names, (str, bytes)) and task_names:
             cache: dict[str, dict[str, Any]] = {}
             specs: list[dict[str, Any]] = []
@@ -498,20 +503,6 @@ class BaseEnv(ABC):
                 specs.append(dict(cache[key]))
             return specs
         return []
-
-    @staticmethod
-    def _resolve_session_action_spec(
-        res: Mapping[str, Any],
-        specs: Sequence[Mapping[str, Any]],
-    ) -> dict[str, Any] | None:
-        explicit = res.get("action_spec")
-        if isinstance(explicit, Mapping) and explicit:
-            return dict(explicit)
-        if specs:
-            spec = (specs[0].get("metadata") or {}).get("action_spec")
-            if isinstance(spec, Mapping) and spec:
-                return dict(spec)
-        return None
 
     def close_session(self, session_id: str | None = None) -> CloseSessionResult:
         with self._write_lock:

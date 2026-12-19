@@ -542,7 +542,6 @@ class RoboTwinEnv(BaseEnv):
             "is_heterogeneous": False,
             "num_envs": 1,
             "action_type": action_type,
-            "action_spec": self._action_spec,
             "max_steps_per_env": [self._max_steps],
             "auto_reset": False,
             "supports_independent_reset": False,

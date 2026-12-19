@@ -15,9 +15,15 @@ from robosandbox_api import (
     decode_obs_images,
     decode_rgb_jpeg,
     encode_rgb_jpeg,
+    field_spec,
     joint_spec,
 )
 from robosandbox_api.access import exam_view
+from robosandbox_api.base_env.session import (
+    session_action_spec,
+    session_task_specs,
+    write_session_specs,
+)
 from tests.fake_env import FakeRobotEnv
 
 
@@ -121,6 +127,64 @@ def test_action_spec_follows_action_type_and_exam_view_copies_metadata() -> None
         view.task_specs[0]["metadata"].clear()
         assert "tampered" not in view.action_spec["left_arm"]
         assert view.task_specs[0]["metadata"]["action_spec"] == ee_spec
+
+
+def test_create_session_reports_resolved_slots_with_format_action_specs() -> None:
+    assert session_task_specs({"task_spec": {"task_name": "t"}, "num_envs": 2}) == [
+        {"task_name": "t"}, {"task_name": "t"},
+    ]
+    assert session_action_spec([{"metadata": {"action_spec": {}}}]) is None
+    # The slots replace a stale action_spec, and a Provider's summary task_spec stays.
+    arm = {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
+    slot = {"task_name": "t", "metadata": {"action_spec": arm}}
+    summary = {"task_names": ["t", "t"], "default_max_steps": 5}
+    result = {"task_spec": summary, "task_specs": [slot, slot], "action_spec": {"stale": {}}}
+    assert write_session_specs(result, session_task_specs(result)) == arm
+    assert result == {"task_spec": summary, "task_specs": [slot, slot], "action_spec": arm}
+
+    class HookSpecEnv(FakeRobotEnv):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extra_fields: dict = {}
+            self.closed: list[str] = []
+
+        def describe_task(self, *args, **kwargs):
+            spec = super().describe_task(*args, **kwargs)
+            spec["metadata"]["action_spec"].update(self.extra_fields)
+            return spec
+
+        def _on_create_session(self, params):
+            # Neither an empty list nor a session-level spec from the hook overrides the slots.
+            stale = {"left_arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
+            return {**super()._on_create_session(params), "task_specs": [], "action_spec": stale}
+
+        def _on_close_session(self, session_id):
+            self.closed.append(session_id)
+            return super()._on_close_session(session_id)
+
+    with HookSpecEnv() as env:
+        ee_spec = env.describe_task("align_blocks", action_type="ee")["metadata"]["action_spec"]
+        sess = env.create_session(tasks="align_blocks", action_type="ee")
+        assert sess["action_spec"] == env.action_spec == ee_spec
+        env.reset(seeds=[1])
+        assert exam_view(env=env).action_spec == ee_spec
+
+        # Every reader of the result sees the slots that BaseEnv looked up, in order.
+        names = ["align_blocks", "cover_blocks"]
+        sess = env.create_session(tasks=dict.fromkeys(names, 1), force=True)
+        assert session_task_specs(sess) == list(env.task_specs)
+        assert [spec["task_name"] for spec in env.task_specs] == names
+        env.reset(seeds=[1, 2])
+        assert [spec["task_name"] for spec in exam_view(env=env).task_specs] == names
+
+        # A forced replacement that declares a field outside the format leaves no session.
+        env.extra_fields = {"locomotion": {"velocity": field_spec(3, mode="velocity")}}
+        with pytest.raises(ValueError, match="locomotion"):
+            env.create_session(tasks="align_blocks", action_type="ee", force=True)
+        assert env.action_spec is None and len(env.closed) == 1
+        env.extra_fields = {}
+        env.create_session(tasks="align_blocks", action_type="ee")
+        assert env.action_spec == ee_spec
 
 
 def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:

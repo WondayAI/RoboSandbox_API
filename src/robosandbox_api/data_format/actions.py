@@ -15,7 +15,29 @@ import numpy as np
 from ..base_env.errors import ErrorCode, SandboxError
 from .specs import field_shape, field_size, iter_fields, spec_paths
 from .types import Action, ActionSpec
-from .vocabulary import POSE_DIM, POSE_FIELDS
+from .vocabulary import POSE_DIM, POSE_FIELDS, is_action_field, part_kind
+
+
+def check_action_spec(action_spec: Any) -> None:
+    """Raise ``ValueError`` unless ``action_spec`` maps format action paths to field specs.
+
+    A session link must be able to send every declared field, so unlike
+    ``state_spec`` an ``action_spec`` cannot declare names outside the format.
+    """
+    if not isinstance(action_spec, Mapping):
+        raise ValueError(f"action_spec must map parts to fields, got {type(action_spec).__name__}")
+    invalid: list[str] = []
+    for part, fields in action_spec.items():
+        if part_kind(str(part)) is None or not isinstance(fields, Mapping):
+            invalid.append(str(part))
+            continue
+        invalid.extend(
+            f"{part}/{name}"
+            for name, field in fields.items()
+            if not (is_action_field(str(part), str(name)) and isinstance(field, Mapping))
+        )
+    if invalid:
+        raise ValueError(f"action_spec declares paths outside Robot Data Format v2.0: {invalid}")
 
 
 def check_action(action: Any, action_spec: ActionSpec) -> dict[str, dict[str, np.ndarray]]:
@@ -29,14 +51,16 @@ def check_action(action: Any, action_spec: ActionSpec) -> dict[str, dict[str, np
     for part, fields in action.items():
         if not isinstance(fields, Mapping):
             raise _invalid(f"action/{part} must map field names to values")
-    unknown = [
+    unknown = [str(part) for part in action if part not in action_spec]
+    unknown += [
         f"{part}/{name}"
         for part, fields in action.items()
+        if part in action_spec
         for name in fields
-        if name not in (action_spec.get(part) or {})
+        if name not in action_spec[part]
     ]
     if unknown:
-        raise _invalid(f"unexpected action fields {unknown}; expected {spec_paths(action_spec)}")
+        raise _invalid(f"unexpected action paths {unknown}; expected {spec_paths(action_spec)}")
     checked: dict[str, dict[str, np.ndarray]] = {}
     for part, name, field in iter_fields(action_spec):
         if name not in (action.get(part) or {}):

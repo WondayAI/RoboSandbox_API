@@ -291,7 +291,14 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 },
             }
         def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
-            return {"session_id": "ll-1", "terminate_on_success": False}
+            # One task_spec covers every slot, and only slot 0 defines the session action_spec.
+            return {
+                "session_id": "ll-1",
+                "terminate_on_success": False,
+                "num_envs": 1,
+                "task_spec": self.describe_task("demo"),
+                "action_spec": {"arm": {"joint_state": joint_spec(["stale"], mode="absolute")}},
+            }
         def close_session(self, session_id: str) -> dict[str, Any]:
             return {"ok": True, "session_id": session_id}
         def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -354,7 +361,10 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 }
             ]
             assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc("demo")
-            await env.create_session(tasks="demo")
+            sess = await env.create_session(tasks="demo")
+            assert env.action_spec == {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
+            assert sess["action_spec"] == env.action_spec
+            assert sess["task_specs"] == list(env.task_specs) and len(env.task_specs) == 1
             rst = await env.reset()
             cam0 = rst["observations"][0]["vision"]["cam_head"]
             assert cam0["depth"] is not None and "intrinsics" in cam0
@@ -365,6 +375,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             assert cam1["depth"] is not None and "extrinsics" in cam1
             await env.reset()
             async with await exam_view_async(auth=await issue_token_async(env)) as exam:
+                assert exam.action_spec == env.action_spec and len(exam.task_specs) == 1
                 assert set(exam.get_obs()[0]["vision"]["cam_head"]) == {"color"}
                 assert "rewards" not in await exam.step([{}])
             # Even a handler without observe() can share its latest committed step.

@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from .errors import ErrorCode, SandboxError
@@ -13,6 +13,56 @@ from .types import clone_data
 
 # Carries a caller's expected generation across a scheduling boundary.
 expected_episode: ContextVar[str | None] = ContextVar("expected_episode", default=None)
+
+
+def _is_list(value: Any) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value)
+
+
+def session_task_specs(result: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Each slot's ``TaskSpec`` from a ``create_session`` result.
+
+    ``task_specs`` lists one per slot. Otherwise a single ``task_spec`` describes
+    every slot. Clients, servers and session links all read slots this way.
+    """
+    if _is_list(result.get("task_specs")):
+        return [dict(spec) for spec in result["task_specs"] if isinstance(spec, Mapping)]
+    single = result.get("task_spec")
+    if not isinstance(single, Mapping):
+        return []
+    names = result.get("task_names")
+    count = len(names) if _is_list(names) else int(result.get("num_envs") or 1)
+    return [dict(single) for _ in range(max(1, count))]
+
+
+def session_action_spec(task_specs: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Slot 0's ``metadata.action_spec``, which the session-level ``action_spec`` mirrors.
+
+    An empty spec counts as absent.
+    """
+    spec = (task_specs[0].get("metadata") or {}).get("action_spec") if task_specs else None
+    return dict(spec) if isinstance(spec, Mapping) and spec else None
+
+
+def write_session_specs(
+    result: dict[str, Any], task_specs: Sequence[Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """Record the specs a session uses in its ``create_session`` result.
+
+    Replaces any ``task_specs`` and ``action_spec`` the Provider returned with
+    the slots in order and the derived ``action_spec``, so every reader of the
+    result sees the same slots. A Provider's own ``task_spec`` may summarize the
+    session and stays; without one it defaults to slot 0. Returns the session
+    ``action_spec``.
+    """
+    result.pop("action_spec", None)
+    if task_specs:
+        result["task_specs"] = [dict(spec) for spec in task_specs]
+        result.setdefault("task_spec", dict(task_specs[0]))
+    action_spec = session_action_spec(task_specs)
+    if action_spec is not None:
+        result["action_spec"] = action_spec
+    return action_spec
 
 
 @dataclass

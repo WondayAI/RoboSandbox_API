@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from robosandbox_api import iter_fields
+from robosandbox_api import hold_action, iter_fields
 
 _POSES = frozenset({"ee_pose", "tcp_pose", "pose"})
 
@@ -39,7 +39,8 @@ def make_action(obs, action_spec, *, action=None, delta=None) -> dict[str, dict[
     """Fill every field of ``action_spec``, then add deltas.
 
     An absolute field without a target holds its ``state`` reading. Delta and
-    velocity fields default to zero, which stops motion.
+    velocity fields default to no motion, and a pose increment to the identity
+    rotation.
     """
     if not action_spec:
         raise ValueError("The task declares no action fields.")
@@ -55,7 +56,8 @@ def make_action(obs, action_spec, *, action=None, delta=None) -> dict[str, dict[
         if (part, name) in targets:
             current = targets[(part, name)]
         elif not absolute:
-            current = np.zeros(size)
+            # Zero motion: a pose increment keeps the identity rotation.
+            current = hold_action({}, {part: {name: field}}, fill_missing=True)[part][name]
         elif (state.get(part) or {}).get(name) is not None:
             current = state[part][name]
         else:

@@ -15,7 +15,12 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import CloseCode
 
-from ..session import SessionState, expected_episode
+from ..session import (
+    SessionState,
+    expected_episode,
+    session_action_spec,
+    session_task_specs,
+)
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     VALID_FAULT_OWNERS,
@@ -499,18 +504,9 @@ class AsyncRpcEnv:
         self._session.create(res)
         self.batch_id = None
         self.action_type = res.get("action_type", action_type)
-        raw_specs = res.get("task_specs")
-        if isinstance(raw_specs, Sequence) and not isinstance(raw_specs, (str, bytes)) and raw_specs:
-            self.task_specs = tuple(clone_data(dict(s)) for s in raw_specs if isinstance(s, Mapping))
-        elif isinstance(res.get("task_spec"), Mapping):
-            n_slots = int(res.get("num_envs") or len(res.get("task_names") or ()) or 1)
-            self.task_specs = tuple(clone_data(dict(res["task_spec"])) for _ in range(max(1, n_slots)))
-        else:
-            self.task_specs = ()
-        raw_spec = res.get("action_spec")
-        if not isinstance(raw_spec, Mapping) and self.task_specs:
-            raw_spec = (self.task_specs[0].get("metadata") or {}).get("action_spec")
-        self.action_spec = clone_data(dict(raw_spec)) if isinstance(raw_spec, Mapping) else None
+        self.task_specs = tuple(clone_data(spec) for spec in session_task_specs(res))
+        spec = session_action_spec(self.task_specs)
+        self.action_spec = clone_data(spec) if spec is not None else None
         return res  # type: ignore[return-value]
 
     async def close_session(self, session_id: str | None = None) -> CloseSessionResult:
