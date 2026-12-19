@@ -18,16 +18,16 @@ from .types import TaskSpec
 # are the observation and action calls that higher-level tools name get_obs
 # and take_action.
 OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
-    ("observe", "observe(env_ids=None)", "supports_observe",
+    ("observe", "observe(env_ids=None)", None,
      "get_obs: read the latest observations without advancing the simulation"),
     ("step", "step(actions)", None,
-     "take_action: apply one action per slot and return the next observations"),
-    ("step_chunk", "step_chunk(action_chunks, return_intermediate_obs=False)",
-     "supports_action_chunk", "apply K actions per slot in one call"),
-    ("cancel_chunk", "cancel_chunk()", "supports_cancel_chunk",
-     "stop a running step_chunk at the next step boundary"),
+     "take_action: apply one action per slot and return step_counts, dones and executed"),
+    ("step_chunk", "step_chunk(action_chunks)",
+     "supports_action_chunk", "run an action sequence per slot and report executed_steps, step_counts, dones and cancelled"),
+    ("cancel_chunk", "cancel_chunk(env_ids=None)", "supports_cancel_chunk",
+     "stop selected slots in a running step_chunk at the next step boundary"),
     ("get_obs", "get_obs(env_ids=None)", None,
-     "copy the observations already delivered to this link"),
+     "copy the initial frames from this link"),
     ("get_doc", "get_doc()", None, "this document"),
     ("get_robot_description", "get_robot_description()", None,
      "robot name, links, cameras, control mapping and parsed URDF"),
@@ -38,7 +38,7 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
      "create_session(tasks=..., env_cfg_type=None, num_envs=None, action_type='joint', ...)",
      None, "reserve slots"),
     ("reset", "reset(env_ids=None, seeds=None, layout_ids=None, max_steps=None)", None,
-     "start an attempt in every slot or in the selected slots"),
+     "start an attempt, then read initial frames with observe()"),
     ("score", "score(final_check=False)", None, "read scores without ending the batch"),
     ("finish", "finish()", None, "end the batch and return the final scores"),
     ("abort", "abort(reason='')", None, "end the batch without a score"),
@@ -144,11 +144,11 @@ def _task_section(
 def _observation_section(
     metadata: Mapping[str, Any], caps: Mapping[str, Any], allowed: Sequence[str]
 ) -> list[str]:
-    readers = [f"`{name}()`" for name in ("reset", "get_obs", "observe", "step") if name in allowed]
+    readers = [f"`{name}()`" for name in ("get_obs", "observe") if name in allowed]
     lines = [
         "### Observation",
         "",
-        f"{_join(readers)} return observations, one per slot. Each frame has "
+        f"Read one observation per slot with {_join(readers)}. Each frame has "
         f"`data_format_version` (`{DATA_FORMAT_VERSION}`), `instruction`, `time/timestamp_ns` "
         "and optionally `time/action_timestamp_ns`, `time/sim_step` and `time/sim_time_s`.",
     ]

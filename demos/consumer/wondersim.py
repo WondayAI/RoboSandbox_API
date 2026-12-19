@@ -38,12 +38,12 @@ def run_episode(env, trace, policy=None):
         force=False,
     )
     try:
-        obs = env.reset(seeds=[trace["seed"]])["observations"][0]
-        print("First observation received. Running up to", len(trace["actions"]), "steps.", flush=True)
+        env.reset(seeds=[trace["seed"]])
+        print("Running up to", len(trace["actions"]), "steps.", flush=True)
         for step, recorded_action in enumerate(trace["actions"], start=1):
+            obs = env.observe()["observations"][0]
             action = make_action(obs, env.action_spec, action=recorded_action) if policy is None else policy(obs)
             result = env.step([action])
-            obs = result["observations"][0]
             if result["dones"][0]:
                 break
             if step % 50 == 0:

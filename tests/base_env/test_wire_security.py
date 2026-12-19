@@ -117,20 +117,23 @@ async def test_client_message_limit_applies_to_handshake_and_observations() -> N
     try:
         async with connect_rpc_async(server.url) as env:
             await env.create_session(tasks="align_blocks")
-            obs = (await env.reset())["observations"][0]
+            await env.reset()
+            obs = (await env.observe())["observations"][0]
             assert obs["vision"]["cam_head"]["color"].shape == (768, 1024, 3)
             await env.close_session()
 
         async with connect_rpc_async(server.url, max_message_bytes=64 * 1024) as env:
             await env.create_session(tasks="align_blocks")
+            assert "observations" not in await env.reset()
             with pytest.raises(SandboxError, match="max_message_bytes=65536") as err:
-                await env.reset()
+                await env.observe()
             assert err.value.code is ErrorCode.CAPACITY_EXCEEDED
             assert not err.value.retryable
 
         async with connect_rpc_async(server.url, max_message_bytes=4 * 1024**2) as env:
             await env.create_session(tasks="align_blocks", force=True)
-            assert (await env.reset())["observations"]
+            await env.reset()
+            assert (await env.observe())["observations"]
 
         with pytest.raises(SandboxError, match="max_message_bytes=32") as err:
             async with connect_rpc_async(server.url, max_message_bytes=32, max_connect_attempts=1):

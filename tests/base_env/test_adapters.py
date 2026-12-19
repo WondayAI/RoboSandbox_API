@@ -303,7 +303,8 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         sess = env.create_session(tasks="beat_block_hammer", terminate_on_success=True, action_type="joint")
         assert sess["num_envs"] == 1
         rst = env.reset(seeds=[42])
-        obs0 = rst["observations"][0]
+        assert rst["seeds"] == [42]
+        obs0 = env.observe()["observations"][0]
         assert set(obs0["vision"].keys()) == {"cam_head", "cam_left_wrist", "cam_right_wrist"}
         assert obs0["state"]["left_arm"]["joint_state"].shape == (6,)
         assert obs0["state"]["left_arm"]["ee_pose"].shape == (7,)
@@ -314,7 +315,8 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
             assert field["shape"] == list(value.shape)
             assert field["dtype"] == str(value.dtype)
         # Holding still is an absolute target equal to the current readings.
-        assert hold_action(obs0, sess["action_spec"])["left_ee"]["joint_state"].tolist() == [0.8]
+        action_spec = sess["task_specs"][0]["metadata"]["action_spec"]
+        assert hold_action(obs0, action_spec)["left_ee"]["joint_state"].tolist() == [0.8]
 
         res1 = env.step([_joint_action(left_gripper=1.0, right_gripper=0.0)])
         assert res1["step_counts"] == [1]
@@ -323,12 +325,13 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         # Native order: left arm, left gripper, right arm, right gripper.
         assert created[0].last_action is not None and created[0].last_action.shape == (14,)
         assert created[0].last_action[6] == 1.0 and created[0].last_action[13] == 0.0
-        assert "action_timestamp_ns" in res1["observations"][0]["time"]
+        assert "action_timestamp_ns" in env.observe()["observations"][0]["time"]
         act = _joint_action()
 
         res2 = env.step([act])
         assert res2["dones"] == [True]
-        assert res2["rewards"] == [1.0]
+        assert res2["executed"] == [True]
+        assert env.step([None]) == {"step_counts": [2], "dones": [True], "executed": [False]}
 
         fin = env.finish()
         assert fin["scores"] == [1.0]
@@ -404,7 +407,8 @@ def test_robotwin_one_body_robot_reports_and_takes_poses_in_its_base_frame() -> 
         sess = env.create_session(
             tasks="beat_block_hammer", action_type="ee", sensors=SensorConfig(calibration=True)
         )
-        obs = env.reset(seeds=[7])["observations"][0]
+        env.reset(seeds=[7])
+        obs = env.observe()["observations"][0]
         # The native left end pose [0.1, 0.2, 0.3] with no rotation, seen from the root.
         half = np.sqrt(0.5)
         expected = [0.85, -0.1, 0.3, half, 0.0, 0.0, -half]
@@ -418,7 +422,7 @@ def test_robotwin_one_body_robot_reports_and_takes_poses_in_its_base_frame() -> 
         np.testing.assert_allclose(extrinsics[:3, 3], [1.65, 2.0, -3.0], atol=1e-12)
 
         # Readings sent back as targets reach native planning as the same world poses.
-        env.step([hold_action(obs, sess["action_spec"])])
+        env.step([hold_action(obs, sess["task_specs"][0]["metadata"]["action_spec"])])
         sent = created[-1].last_action
         np.testing.assert_allclose(sent[:7], [0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
         np.testing.assert_allclose(sent[8:15], [-0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
@@ -492,20 +496,26 @@ def test_robodojo_real_submodule_discovery_and_batched_lifecycle() -> None:
         assert pr_err.value.code is ErrorCode.UNSUPPORTED_OPERATION
 
         rst = env.reset(seeds=[10, 11])
-        assert len(rst["observations"]) == 2
-        assert rst["observations"][0]["time"]["sim_step"] == 0
+        assert rst["seeds"] == [10, 11]
+        observations = env.observe()["observations"]
+        assert len(observations) == 2
+        assert observations[0]["time"]["sim_step"] == 0
 
-        res1 = env.step([hold_action(o, sess["action_spec"]) for o in rst["observations"]])
+        res1 = env.step([
+            hold_action(obs, spec["metadata"]["action_spec"])
+            for obs, spec in zip(observations, sess["task_specs"])
+        ])
         assert res1["step_counts"] == [1, 1]
-        assert res1["rewards"] == [0.5, 0.5]
+        assert res1["executed"] == [True, True]
+        assert env.score()["scores"] == [0.5, 0.5]
         assert res1["dones"] == [False, False]
         sent = created[0].last_actions[0]
         assert sent["left_ee"]["joint_state"].tolist() == [0.5]
         assert sent["right_arm"]["joint_state"].shape == (6,)
-        assert res1["observations"][0]["time"]["sim_time_s"] == pytest.approx(0.04)
+        assert env.observe()["observations"][0]["time"]["sim_time_s"] == pytest.approx(0.04)
 
         res2 = env.step([_joint_action()] * 2)
-        assert res2["rewards"] == [0.5, 0.5]
+        assert res2["executed"] == [True, True]
         assert res2["dones"] == [True, True]
 
         fin = env.finish()
@@ -577,9 +587,9 @@ async def test_both_adapters_serve_over_rpc_with_session_link_isolation() -> Non
                 num_envs=2,
                 image_encoding="jpeg",
             )
-            rst = await examiner.reset(seeds=[1, 2])
+            await examiner.reset(seeds=[1, 2])
             # JPEG automatically decoded to RGB uint8 ndarray over RPC.
-            img = rst["observations"][0]["vision"]["cam_head"]["color"]
+            img = (await examiner.observe())["observations"][0]["vision"]["cam_head"]["color"]
             assert isinstance(img, np.ndarray) and img.shape == (16, 16, 3)
             assert img[:, :5, 0].mean() > 170
 
@@ -623,8 +633,8 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert native.setup_demo_calls[0]["now_ep_num"] == 101
         assert native.setup_demo_calls[0]["seed"] == 101
         assert native.setup_demo_calls[0]["kwargs"]["data_type"]["depth"] is False
-        assert rst0["infos"][0]["actual_seed"] == 101
-        head0 = rst0["observations"][0]["vision"]["cam_head"]
+        assert rst0["seeds"] == [101]
+        head0 = env.observe()["observations"][0]["vision"]["cam_head"]
         assert "depth" not in head0
         assert "intrinsics" not in head0 and "extrinsics" not in head0
 
@@ -634,9 +644,9 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert native.close_env_calls == [False, False, False, False, True]
 
         fin = env.finish()
-        assert fin["actual_seed"] == 106
-        assert fin["step_lim"] == 400
-        assert fin["take_action_cnt"] == 0
+        assert set(fin) == {
+            "scores", "goal_success", "dones", "step_counts", "reward_breakdown", "summary",
+        }
 
         # terminate_on_success=True validates supported reward_mode and still strips depth/calibration.
         with pytest.raises(SandboxError) as bad_rm:
@@ -649,8 +659,8 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert bad_rm.value.code is ErrorCode.UNSUPPORTED_OPERATION
 
         env.create_session(tasks="beat_block_hammer", terminate_on_success=True, force=True)
-        rst_train = env.reset(seeds=[150])
-        head_train = rst_train["observations"][0]["vision"]["cam_head"]
+        env.reset(seeds=[150])
+        head_train = env.observe()["observations"][0]["vision"]["cam_head"]
         assert "depth" not in head_train
         assert "intrinsics" not in head_train and "extrinsics" not in head_train
 
@@ -661,9 +671,9 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
             max_steps=20,
             force=True,
         )
-        rst_priv = env.reset(seeds=[200])
+        env.reset(seeds=[200])
         assert created[-1].setup_demo_calls[0]["kwargs"]["data_type"]["depth"] is True
-        head_priv = rst_priv["observations"][0]["vision"]["cam_head"]
+        head_priv = env.observe()["observations"][0]["vision"]["cam_head"]
         # Native millimeters become float32 meters.
         assert head_priv["depth"].dtype == np.float32
         np.testing.assert_allclose(head_priv["depth"], 1.25)
@@ -684,6 +694,7 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
             time.sleep(0.04)
             env.cancel_chunk()
             chunk_res = fut.result(timeout=5.0)
+        assert set(chunk_res) == {"step_counts", "dones", "executed_steps", "cancelled"}
         assert chunk_res["cancelled"] is True
         assert 1 <= chunk_res["executed_steps"][0] < 8
 
@@ -731,8 +742,8 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
             assert vis["approximate_depth"] is False
             assert vis["intrinsic_matrix"] is False
             assert vis["extrinsic_matrix"] is False
-            rst_rgb = env.reset(seeds=[0, 0])
-            head_rgb = rst_rgb["observations"][0]["vision"]["cam_head"]
+            env.reset(seeds=[0, 0])
+            head_rgb = env.observe()["observations"][0]["vision"]["cam_head"]
             assert "depth" not in head_rgb
             assert "intrinsics" not in head_rgb and "extrinsics" not in head_rgb
 
@@ -753,10 +764,10 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
         rt = created[-1]
         assert rt.last_seeds == [0, 0]
         assert rt.last_layout_ids == [3, 7]
-        assert rst["layout_ids"] == [3, 7]
-        assert rst["infos"] == [{"layout_id": 3}, {"layout_id": 7}]
+        assert set(rst) == {"episode_id", "is_partial", "max_steps_per_env", "seeds"}
+        assert rst["seeds"] == [0, 0] and rst["max_steps_per_env"] == [20, 20]
 
-        head = rst["observations"][0]["vision"]["cam_head"]
+        head = env.observe()["observations"][0]["vision"]["cam_head"]
         assert isinstance(head["depth"], np.ndarray)
         assert head["intrinsics"].shape == (3, 3)
         assert head["extrinsics"].shape == (4, 4)
@@ -773,6 +784,7 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
             time.sleep(0.04)
             env.cancel_chunk()
             chunk_res = fut.result(timeout=5.0)
+        assert set(chunk_res) == {"step_counts", "dones", "executed_steps", "cancelled"}
         assert chunk_res["cancelled"] is True
         assert 1 <= chunk_res["executed_steps"][0] < 8
 
@@ -782,7 +794,7 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
 # Eval surface: success stays hidden until the step limit (terminate_on_success)
 # ---------------------------------------------------------------------------
 
-_OUTCOME_FIELDS = {"rewards","chunk_rewards","reward_breakdown","terminated","truncated","terminal_reasons"}
+_OUTCOME_FIELDS = {"rewards","reward_breakdown","terminated","truncated","terminal_reasons"}
 
 def _robotwin_eval_episode(
     *, terminate_on_success: bool | None
@@ -841,7 +853,10 @@ def test_robotwin_explicit_early_stop() -> None:
         second = env.step([_joint_action()])
         assert first["dones"] == [False]
         assert second["dones"] == [True]
-        assert second["terminated"] == [True] and second["terminal_reasons"] == ["success"]
+        assert second["executed"] == [True]
+        score = env.score()
+        assert set(score) == {"scores", "goal_success", "dones", "step_counts", "reward_breakdown"}
+        assert score["goal_success"] == [True] and score["dones"] == [True]
 
 
 @pytest.mark.asyncio
@@ -864,7 +879,7 @@ async def test_robodojo_exam_link_over_rpc_sees_schema_but_not_success() -> None
                 tasks="align_blocks", env_cfg_type="arx_x5", num_envs=2, max_steps=4
             )
             spec = await examiner.describe_task("align_blocks", env_cfg_type="arx_x5")
-            assert spec["metadata"]["action_spec"] == sess["action_spec"]
+            assert spec["metadata"]["action_spec"] == sess["task_specs"][0]["metadata"]["action_spec"]
             for bad in ("../arx_x5", "missing_robot"):
                 with pytest.raises(SandboxError) as exc:
                     await examiner.describe_task("align_blocks", env_cfg_type=bad)
@@ -951,7 +966,8 @@ def test_robodojo_link_frames_keep_declared_state_and_drop_extensions() -> None:
         )
     ) as env:
         env.create_session(tasks="align_blocks", num_envs=1, sensors=SensorConfig(calibration=True))
-        examiner_obs = env.reset(seeds=[0])["observations"][0]
+        env.reset(seeds=[0])
+        examiner_obs = env.observe()["observations"][0]
         assert "extensions" in examiner_obs
         link_obs = exam_view(env=env, sensors=SensorConfig(calibration=True)).get_obs()[0]
         assert set(link_obs) == {"data_format_version", "instruction", "time", "state", "vision"}

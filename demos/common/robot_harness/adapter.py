@@ -22,18 +22,11 @@ from .tools import RobotHarnessTools, ToolOutput
 def build_context(
     env: SandboxEnv | SessionLink,
     *,
-    reset_result: Mapping[str, Any] | None = None,
     slot_idx: int = 0,
     episode_id: str | None = None,
-    record_train_rewards: bool = False,
 ) -> TurnContext:
     """Bind one task without creating, resetting, scoring or closing the environment."""
-    tools = RoboSandboxAdapter(
-        env,
-        slot_idx=slot_idx,
-        reset_result=reset_result,
-        record_train_rewards=record_train_rewards,
-    )
+    tools = RoboSandboxAdapter(env, slot_idx=slot_idx)
     return TurnContext(
         task_name=tools.task_name,
         instruction=tools.instruction,
@@ -50,17 +43,14 @@ class RoboSandboxAdapter(RobotHarnessTools):
         env: SandboxEnv | SessionLink,
         *,
         slot_idx: int = 0,
-        reset_result: Mapping[str, Any] | None = None,
         default_cameras: Sequence[str] | None = ("cam_head", "cam_third_view"),
         image_max_side: int | None = 384,
-        record_train_rewards: bool = False,
     ) -> None:
         super().__init__()
         self._env = env
         self.slot_idx = slot_idx
         self._default_cameras = default_cameras
         self._image_max_side = image_max_side
-        self._record_train_rewards = record_train_rewards and not isinstance(env, SessionLink)
         self.action_type = env.action_type
         self._specs = env.task_specs
 
@@ -71,15 +61,12 @@ class RoboSandboxAdapter(RobotHarnessTools):
             counts = env.step_counts
             self.env_done = slot_idx not in env.active_env_ids
         else:
-            snapshot = reset_result if reset_result is not None else env.observe()
-            if snapshot.get("is_partial"):
-                raise ValueError("The harness requires a full reset result")
+            snapshot = env.observe()
             observations = snapshot["observations"]
-            task_names = snapshot.get("task_names", ())
-            instructions = snapshot.get("instructions", ())
-            counts = snapshot.get("step_counts", ())
-            if 0 <= slot_idx < len(snapshot.get("dones", ())):
-                self.env_done = bool(snapshot["dones"][slot_idx])
+            task_names, instructions = (), ()
+            counts = snapshot["step_counts"]
+            if 0 <= slot_idx < len(observations):
+                self.env_done = snapshot["dones"][slot_idx]
         if not 0 <= slot_idx < len(observations) or (
             self._specs and len(self._specs) != len(observations)
         ):
@@ -111,11 +98,28 @@ class RoboSandboxAdapter(RobotHarnessTools):
                 self._observations[self.slot_idx] = self._env.get_obs([self.slot_idx])[0]
         else:
             self._observations[self.slot_idx] = result["observations"][0]
-            if result.get("step_counts"):
-                self.step_count = result["step_counts"][0]
-            if result.get("dones"):
-                self.env_done = result["dones"][0]
+            self.step_count = result["step_counts"][0]
+            self.env_done = result["dones"][0]
         return self._observations[self.slot_idx]
+
+    def _refresh_after_step(self) -> None:
+        """Refresh all cached slots after a control call.
+
+        ``step()`` and ``step_chunk()`` intentionally return execution status only.
+        The next action still needs a current observation, especially when this
+        adapter is holding the other slots at their measured positions.
+        """
+        result = self._env.observe()
+        observations = result["observations"]
+        if len(observations) != len(self._observations):
+            raise ValueError("observe() returned a different number of slots after step()")
+        self._observations = list(observations)
+        counts = result["step_counts"]
+        dones = result["dones"]
+        if len(counts) <= self.slot_idx or len(dones) <= self.slot_idx:
+            raise ValueError("observe() returned incomplete slot status after step()")
+        self.step_count = int(counts[self.slot_idx])
+        self.env_done = bool(dones[self.slot_idx])
 
     def _action_spec(self, slot: int) -> dict[str, Any]:
         spec = self._specs[slot] if self._specs else {}
@@ -134,11 +138,14 @@ class RoboSandboxAdapter(RobotHarnessTools):
         except SandboxError as exc:
             if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
                 raise
-        for count in range(1, steps + 1):
+        counts = [0] * len(actions)
+        for _ in range(steps):
             result = self._env.step(actions)
+            for i, executed in enumerate(result["executed"]):
+                counts[i] += int(executed)
             if result["dones"][self.slot_idx]:
                 break
-        return {**result, "executed_steps": [count] * len(actions)}
+        return {**result, "executed_steps": counts}
 
     def describe_robot(self) -> ToolOutput:
         t0 = time.perf_counter()
@@ -242,6 +249,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
                 delta=delta,
             )
             res = self._step(target, n_steps)
+            self._refresh_after_step()
         except (TypeError, ValueError) as err:
             return ToolOutput(
                 tool_name="act",
@@ -259,27 +267,8 @@ class RoboSandboxAdapter(RobotHarnessTools):
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        obs_list = res.get("observations") or []
-        if len(obs_list) > self.slot_idx:
-            self._observations = list(obs_list)
-        counts = res.get("step_counts") or []
-        if len(counts) > self.slot_idx:
-            self.step_count = int(counts[self.slot_idx])
-        dones = res.get("dones") or []
-        if len(dones) > self.slot_idx:
-            self.env_done = bool(dones[self.slot_idx])
-
-        # Optionally record step rewards for outer RL telemetry (NEVER returned to the LLM!).
-        if self._record_train_rewards:
-            chunk_rews = res.get("chunk_rewards")
-            step_rews = res.get("rewards")
-            if isinstance(chunk_rews, list) and len(chunk_rews) > self.slot_idx:
-                self.step_rewards.append(float(chunk_rews[self.slot_idx]))
-            elif isinstance(step_rews, list) and len(step_rews) > self.slot_idx:
-                self.step_rewards.append(float(step_rews[self.slot_idx]))
-
         is_noop_hold = action is None and delta is None
-        executed = res.get("executed_steps")
+        executed = res.get("executed" if n_steps == 1 else "executed_steps")
         exec_n = (
             int(executed[self.slot_idx])
             if isinstance(executed, list) and len(executed) > self.slot_idx

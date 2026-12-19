@@ -52,6 +52,7 @@ class DemoSourceRobotEnv(BaseEnv):
             "supports_heterogeneous_tasks": True,
             "supports_independent_reset": True,
             "supports_action_chunk": True,
+            "supports_cancel_chunk": True,
             "supports_observe": True,
             "supported_reward_modes": ["progress_delta", "progress", "sparse"],
             "supported_image_encodings": ["raw", "jpeg"],
@@ -173,8 +174,11 @@ class DemoSourceRobotEnv(BaseEnv):
         self._max_steps = int(raw_max) if isinstance(raw_max, int) else 4
         self._image_encoding = str(params.get("image_encoding", "raw"))
         return {
-            "task_names": list(self._task_names),
-            "is_heterogeneous": len(set(self._task_names)) > 1,
+            "task_specs": [
+                self.describe_task(name, params.get("env_cfg_type"), action_type=params["action_type"])
+                for name in self._task_names
+            ],
+            "max_steps_per_env": [self._max_steps] * n,
             "num_envs": n,
         }
 
@@ -192,8 +196,7 @@ class DemoSourceRobotEnv(BaseEnv):
         return {
             "is_partial": is_partial,
             "env_ids": env_ids,
-            "task_names": [self._task_names[i] for i in env_ids],
-            "instructions": [f"Execute {self._task_names[i]}" for i in env_ids],
+            "seeds": params.get("seeds", env_ids),
             "observations": subset,
         }
 
@@ -203,27 +206,20 @@ class DemoSourceRobotEnv(BaseEnv):
         n = len(self._task_names)
         if not isinstance(actions, list) or len(actions) != n:
             raise SandboxError(ErrorCode.INVALID_ACTION, f"expected {n} actions")
-        rewards: list[float] = []
         for i, act in enumerate(actions):
+            if self.is_cancel_requested(i):
+                continue
             if not self._dones[i]:
                 check_action(act, self._action_specs[i])
                 self._step_counts[i] += 1
                 self._dones[i] = self._step_counts[i] >= self._max_steps
-                rewards.append(1.0 / self._max_steps)
-            else:
-                rewards.append(0.0)
         with self._lock:
             self._latest_obs = [self._make_obs(i) for i in range(n)]
             obs = list(self._latest_obs)
         return {
-            "task_names": list(self._task_names),
             "step_counts": list(self._step_counts),
             "observations": obs,
-            "rewards": rewards,
-            "terminated": list(self._dones),
-            "truncated": [False] * n,
             "dones": list(self._dones),
-            "reward_breakdown": [{"progress": c / self._max_steps} for c in self._step_counts],
         }
 
     def _on_step_chunk(
@@ -232,24 +228,37 @@ class DemoSourceRobotEnv(BaseEnv):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
         n = len(self._task_names)
-        chunk_len = len(action_chunks[0])
-        chunk_rewards = [0.0] * n
-        inter: list[list[dict[str, Any]]] = []
-        last: dict[str, Any] = {}
-        for k in range(chunk_len):
-            last = self._on_step(session_id, [action_chunks[i][k] for i in range(n)], batch_id=batch_id)
-            for i, r in enumerate(last["rewards"]):
-                chunk_rewards[i] += r
-            if return_intermediate_obs:
-                inter.append(last["observations"])
-        last["executed_steps"] = [chunk_len] * n
-        last["chunk_rewards"] = chunk_rewards
-        if return_intermediate_obs:
-            last["intermediate_observations"] = inter
-        return last
+        if not isinstance(action_chunks, (list, tuple)) or len(action_chunks) != n:
+            raise SandboxError(ErrorCode.INVALID_ACTION, "invalid action_chunks")
+        if not all(
+            isinstance(seq, (list, tuple)) and seq and len(seq) == len(action_chunks[0])
+            for seq in action_chunks
+        ):
+            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must be nonempty and equally long")
+        before = list(self._step_counts)
+        last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
+        cancelled = False
+        for actions in zip(*action_chunks):
+            self._capture_cancel_boundary(n)
+            try:
+                if any(
+                    not self._dones[i] and self.is_cancel_requested(i)
+                    for i in range(n)
+                ):
+                    cancelled = True
+                if all(
+                    self._dones[i] or self.is_cancel_requested(i)
+                    for i in range(n)
+                ):
+                    break
+                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+            finally:
+                self._clear_cancel_boundary()
+        last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
+        last_res["cancelled"] = cancelled
+        return last_res
 
     def _on_observe(
         self,
@@ -261,9 +270,6 @@ class DemoSourceRobotEnv(BaseEnv):
         with self._lock:
             ids = list(range(len(self._latest_obs))) if env_ids is None else list(env_ids)
             return {
-                "session_id": session_id,
-                "batch_id": batch_id,
-                "env_ids": ids,
                 "step_counts": [self._step_counts[i] for i in ids],
                 "dones": [self._dones[i] for i in ids],
                 "observations": [self._latest_obs[i] for i in ids],
@@ -276,15 +282,20 @@ class DemoSourceRobotEnv(BaseEnv):
         batch_id: str | None = None,
         final_check: bool = False,
     ) -> dict[str, Any]:
-        del session_id, batch_id, final_check
         scores = [float(c) / float(self._max_steps) for c in self._step_counts]
         return {
             "scores": scores,
             "goal_success": [c >= self._max_steps for c in self._step_counts],
+            "dones": list(self._dones),
             "step_counts": list(self._step_counts),
             "reward_breakdown": [
-                {"progress": float(c) / float(self._max_steps), "goal_success": c >= self._max_steps}
-                for c in self._step_counts
+                {
+                    "total": score,
+                    "progress": float(count) / float(self._max_steps),
+                    "success": score >= 1.0,
+                    "goal_success": score >= 1.0,
+                }
+                for score, count in zip(scores, self._step_counts)
             ],
         }
 

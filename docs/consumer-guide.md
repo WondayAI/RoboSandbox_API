@@ -1,6 +1,6 @@
 # Use robot environments through one protocol
 
-As an **Environment Consumer**, you use the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) to run a policy, evaluate a model or train an agent. The same `reset()` and `step()` calls work across environments. Each task describes the observations you can read and the actions you can send.
+As an **Environment Consumer**, you use the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) to run a policy, evaluate a model or train an agent. The same `reset()`, `observe()` and `step()` calls work across environments. Each task describes the observations you can read and the actions you can send.
 
 [Run a first episode](#run-a-first-episode) · [Write a policy](#write-a-policy) · [Connect to an environment](#connect-to-an-environment) · [Reuse the loop](#reuse-the-same-episode-loop) · [Inspect a robot](#check-the-robots-inputs-and-outputs) · [Join an evaluation](#join-an-evaluation)
 
@@ -43,11 +43,11 @@ def policy(obs):
 def run_episode(env: SandboxEnv, task, policy):
     env.create_session(tasks=task, num_envs=1, terminate_on_success=True)
     try:
-        obs = env.reset()["observations"][0]
+        env.reset()
         while True:
+            obs = env.observe()["observations"][0]
             action = policy(obs)
             result = env.step([action])
-            obs = result["observations"][0]
             if result["dones"][0]:
                 break
         return env.finish()
@@ -65,11 +65,11 @@ if __name__ == "__main__":
 
 | During the first move | Value |
 | --- | --- |
-| `obs["state"]` from `reset()` | `{"arm": {"joint_state": [0.0]}}`, the slider position in meters |
+| `obs["state"]` from `observe()` after reset | `{"arm": {"joint_state": [0.0]}}`, the slider position in meters |
 | `policy(obs)` | `{"arm": {"joint_state": [0.01]}}`, a move of 1 cm |
 | Argument to `step()` | `[{"arm": {"joint_state": [0.01]}}]` |
-| `result["observations"][0]["state"]` | `{"arm": {"joint_state": [0.01]}}` |
-| `result["rewards"][0]` | `0.0` because the slider has yet to reach the target |
+| `result` from `step()` | `{"step_counts": [1], "dones": [False], "executed": [True]}` |
+| `env.observe()["observations"][0]["state"]` | `{"arm": {"joint_state": [0.01]}}` |
 
 The task's `action_spec` declares `arm/joint_state` as a `delta` in meters. Print `env.get_doc()` to read every field with its shape, unit and mode.
 
@@ -129,7 +129,8 @@ with open_source(DemoSourceRobotEnv) as env:
         print(f"{part}/{name}", field["shape"], field.get("unit"), field.get("mode"))
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1)
     try:
-        obs = env.reset()["observations"][0]
+        env.reset()
+        obs = env.observe()["observations"][0]
         print(obs["state"]["left_arm"]["joint_state"].shape)  # (6,)
         print(obs["vision"]["cam_head"]["color"].shape)  # (24, 24, 3)
         env.abort(reason="Inspection complete")
@@ -142,12 +143,12 @@ The mock robot accepts six joint targets and one gripper opening per arm, for ex
 If your recording combines both arms in one vector, follow the [dual-arm replay example](base-env-api.md#dual-arm-replay-example) to map it to the fields this robot accepts. [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) lists every part and field an environment can declare.
 
 - **One slot.** Read `env.action_spec` after creating the session. To control end-effectors, use `action_type="ee"` in both `describe_task` and `create_session` if supported.
-- **Several slots.** Send `env.step([a, b])` for two robots. Read `result["observations"][i]` for slot `i`. Each slot can have its own task and `env.task_specs[i]["metadata"]["action_spec"]`.
-- **Several steps.** If `supports_action_chunk` is enabled, send `env.step_chunk([[a, b, c]])` for three moves in one slot. Check `executed_steps` for early stops. The [two-slot example](base-env-api.md#two-slot-example) also shows how to read intermediate frames.
+- **Several slots.** Send `env.step([a, b])` for two robots. Check `result["executed"][i]` and read `env.observe()["observations"][i]` for slot `i`. Each slot can have its own task and `env.task_specs[i]["metadata"]["action_spec"]`.
+- **Several steps.** If `supports_action_chunk` is enabled, send `env.step_chunk([[a, b, c]])` for three moves in one slot. Check `executed_steps` and `cancelled` for early stops as in the [two-slot example](base-env-api.md#two-slot-example). Call `observe()` to read the current frames.
 
 ## Join an evaluation
 
-If an examiner gave you a candidate credential, join with `link_session(auth=auth)`. The examiner has already started the episode. Your policy reads `view.get_obs()`, sends actions with `view.step(...)` and stops when `view.is_done` or when it chooses to exit. Only the examiner receives the score.
+If an examiner gave you a candidate credential, join with `link_session(auth=auth)`. The examiner has already started the episode. Your policy reads `view.observe()["observations"]`, sends actions with `view.step(...)` and stops when `view.is_done` or when it chooses to exit. Only the examiner receives the score.
 
 Run `python demos/consumer/evaluation/examiner.py` to launch a [candidate](../demos/consumer/evaluation/candidate.py) locally. It takes two steps. The examiner prints `Examiner scores [0.5]`. See [session access](session-access.md) for credentials and visible sensor data.
 

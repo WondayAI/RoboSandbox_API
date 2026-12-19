@@ -264,10 +264,10 @@ def test_docker_sandbox_managed_and_persistent_with_exam_isolation(tmp_path: Pat
         assert not env_file_path.exists()
 
         env.create_session(tasks="align_blocks", num_envs=2, terminate_on_success=True, max_steps=2)
-        rst = env.reset(seeds=[1, 2])
-        assert len(rst["observations"]) == 2
+        env.reset(seeds=[1, 2])
+        assert len(env.observe()["observations"]) == 2
         res = env.step([{"a": 1}, {"a": 1}])
-        assert "rewards" in res
+        assert res == {"step_counts": [1, 1], "dones": [False, False], "executed": [True, True]}
 
     removed_markers = list(state_dir.glob("*.removed"))
     assert len(removed_markers) == 1

@@ -231,6 +231,27 @@ async def test_single_connection_async_rpc_lock_free_cancel_chunk() -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_rpc_cancel_chunk_can_target_one_slot() -> None:
+    backend = FakeRobotEnv(step_delay_s=0.03)
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url) as env:
+            await env.create_session(tasks="align_blocks", num_envs=2, max_steps=10)
+            await env.reset()
+            chunk = asyncio.create_task(env.step_chunk([[{}] * 4, [{}] * 4]))
+            await asyncio.sleep(0.01)
+            assert await env.cancel_chunk(env_ids=[0]) == {"ok": True}
+            result = await asyncio.wait_for(chunk, 2.0)
+            assert result["cancelled"] is True
+            assert 0 <= result["executed_steps"][0] < 4
+            assert result["executed_steps"][1] == 4
+    finally:
+        await server.stop()
+        backend.close()
+
+
+@pytest.mark.asyncio
 async def test_single_connection_async_rpc_abort_interrupts_inflight_chunk() -> None:
     """abort() signals cancel lock-free first so it does not stall behind a long step_chunk."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.12)

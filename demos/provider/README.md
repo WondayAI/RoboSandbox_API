@@ -14,7 +14,7 @@ Run `python demos/consumer/first_episode.py` from the repository root after `pyt
 | `env.describe_task(...)` | `describe_task` | Describes the goal and one action field, `arm/joint_state`: a move in meters. |
 | `env.create_session(...)` | `_on_create_session` | Selects the task, step limit and whether to stop on success. |
 | `env.reset()` | `_on_reset` | Starts at 0 cm with a target of 3 cm. |
-| `env.step([{"arm": {"joint_state": [0.01]}}])` | `_on_step` | Moves one centimeter and returns the new position in meters. |
+| `env.step([{"arm": {"joint_state": [0.01]}}])` | `_on_step` | Moves one centimeter. Read the new position with `env.observe()`. |
 | `env.score()` or `env.finish()` | `_on_score` | Awards 1 if the slider reached the target, otherwise 0. |
 
 Try changing `target_cm` in the provider from `3` to `-2`. Run the consumer again. The same policy now moves left twice because it reads the target from the task's `extensions`.

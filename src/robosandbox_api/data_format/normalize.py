@@ -86,11 +86,6 @@ def normalize_frames(result: dict[str, Any]) -> dict[str, Any]:
     """
     if isinstance(result.get("observations"), (list, tuple)):
         result["observations"] = [_frame(obs) for obs in result["observations"]]
-    if isinstance(result.get("intermediate_observations"), (list, tuple)):
-        result["intermediate_observations"] = [
-            [_frame(obs) for obs in batch] if isinstance(batch, (list, tuple)) else batch
-            for batch in result["intermediate_observations"]
-        ]
     if isinstance(result.get("infos"), (list, tuple)):
         result["infos"] = [
             {**info, "final_observation": _frame(info["final_observation"])}

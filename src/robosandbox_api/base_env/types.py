@@ -12,7 +12,8 @@ from typing import Any, Literal, TypedDict
 
 import numpy as np
 
-from ..data_format.types import ActionSpec, EpisodeMetadata, Observation
+from ..data_format.types import EpisodeMetadata, Observation
+from .observations import SensorConfig
 
 ImageEncoding = Literal["raw", "jpeg"]
 RewardMode = Literal["progress_delta", "progress", "sparse"]
@@ -96,21 +97,16 @@ class RewardBreakdown(TypedDict, total=False):
     terminal_reason: TerminalReason | None
 
 
-class CreateSessionResult(TypedDict, total=False):
-    sensors: dict[str, bool]
+class CreateSessionResult(TypedDict):
     session_id: str
-    task_names: list[str]
     num_envs: int
-    is_heterogeneous: bool
-    action_type: ActionType
-    action_spec: ActionSpec
-    task_spec: TaskSpec
+
     task_specs: list[TaskSpec]
-    max_steps_per_env: list[int]
+
+    sensors: SensorConfig
     auto_reset: bool
     terminate_on_success: bool
-    supports_independent_reset: bool
-    latency_ms: float
+    max_steps_per_env: list[int]
 
 
 class CloseSessionResult(TypedDict, total=False):
@@ -118,72 +114,41 @@ class CloseSessionResult(TypedDict, total=False):
     session_id: str
 
 
-class ResetResult(TypedDict, total=False):
+class ResetResult(TypedDict):
     episode_id: str
-    session_id: str
-    batch_id: str
     is_partial: bool
-    env_ids: list[int]
-    task_names: list[str]
     max_steps_per_env: list[int]
     seeds: list[int]
-    instructions: list[str]
-    observations: list[Observation]
-    infos: list[dict[str, Any]]
-    latency_ms: float
 
 
-class StepResult(TypedDict, total=False):
-    session_id: str
-    batch_id: str
-    task_names: list[str]
+class StepResult(TypedDict):
     step_counts: list[int]
-    observations: list[Observation]
-    rewards: list[float]
-    terminated: list[bool]
-    truncated: list[bool]
     dones: list[bool]
-    terminal_reasons: list[TerminalReason | None]
-    reward_breakdown: list[RewardBreakdown]
-    infos: list[dict[str, Any]]
-    latency_ms: float
+    executed: list[bool]
 
 
-class StepChunkResult(StepResult, total=False):
+class StepChunkResult(TypedDict):
+    step_counts: list[int]
+    dones: list[bool]
     executed_steps: list[int]
-    chunk_rewards: list[float]
     cancelled: bool
-    intermediate_observations: list[list[Observation]]
 
 
-class CancelChunkResult(TypedDict, total=False):
+class CancelChunkResult(TypedDict):
     ok: bool
-    cancelled: bool
-    session_id: str
-    batch_id: str | None
 
 
-class ObserveResult(TypedDict, total=False):
-    session_id: str
-    batch_id: str | None
-    env_ids: list[int]
-    task_names: list[str]
+class ObserveResult(TypedDict):
+    observations: list[Observation]
     step_counts: list[int]
     dones: list[bool]
-    observations: list[Observation]
-    timestamp_ns: int
-    latency_ms: float
 
 
-class ScoreResult(TypedDict, total=False):
-    session_id: str
-    batch_id: str
-    final_check: bool
+class ScoreResult(TypedDict):
     scores: list[float]
     goal_success: list[bool]
     dones: list[bool]
     step_counts: list[int]
-    terminal_reasons: list[TerminalReason | None]
     reward_breakdown: list[RewardBreakdown]
 
 

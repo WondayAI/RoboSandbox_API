@@ -23,7 +23,7 @@ The code that runs this loop lives in `robot_harness/`. The [inference](../consu
 
 The **examiner** creates the session, calls `reset()` and controls scoring. A trusted policy in the same process can use `exam_view(env=env)`. A candidate in a separate process receives a credential and passes the view from `link_session(auth=auth)` to the same `build_context` function. See the [examiner demo](../consumer/evaluation/examiner.py).
 
-The **trainer** can use the full environment and record rewards. In the following example, `model` is the model you want to run.
+The **trainer** can use the full environment to read episode scores. In the following example, `model` is the model you want to run.
 
 ```python
 from demos.common.robot_harness import Harness, build_context
@@ -39,9 +39,9 @@ async def evaluate(env):
     return trajectory, env.finish()
 
 async def rollout(env):
-    # The trainer has created the session. Reuse the initial observation from reset().
-    reset = env.reset()
-    ctx = build_context(env, reset_result=reset, record_train_rewards=True)
+    # The trainer has created the session. The harness reads the first frame with observe().
+    env.reset()
+    ctx = build_context(env)
     trajectory = await harness.run_turn(ctx)
     return trajectory, env.finish()
 ```

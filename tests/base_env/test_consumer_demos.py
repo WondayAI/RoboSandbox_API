@@ -61,11 +61,11 @@ def test_parse_react_reply_xml_and_json_fallback() -> None:
 def test_robot_harness_tools_over_exam_view() -> None:
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=1, action_type="joint", max_steps=5)
-        rst = env.reset(seeds=[42])
+        env.reset(seeds=[42])
         view = exam_view(env=env)
 
         # The tools read the link's action_spec and task_specs. No examiner data is passed in.
-        tools = RoboSandboxAdapter(view, reset_result=rst)
+        tools = RoboSandboxAdapter(view)
 
         # 1) describe_robot
         desc = tools.execute("describe_robot")
@@ -131,12 +131,7 @@ async def test_run_turn_runs_the_whole_agent_loop_using_only_link_input() -> Non
         env.reset()
         with exam_view(env=env) as view:
             harness = Harness(RecordingModel(action_turns=1))
-            ctx = build_context(
-                view,
-                slot_idx=1,
-                reset_result={"instructions": ["private", "private"], "observations": []},
-                record_train_rewards=True,
-            )
+            ctx = build_context(view, slot_idx=1)
             assert ctx.task_name == "cover_blocks"
             assert ctx.instruction == view.instructions[1] == "Execute cover_blocks"
             assert [spec.name for spec in ctx.tools.declarations()] == [
@@ -214,11 +209,10 @@ async def test_run_turn_handles_a_missing_call_and_stops_dispatch_at_finish():
 async def test_run_turn_stops_at_turn_or_environment_limit(limit, reason, steps):
     with DemoSourceRobotEnv() as env:
         env.create_session(tasks="align_blocks", max_steps=1)
-        reset = env.reset()
-        reset["instructions"] = ["A new instruction for this reset"]
+        env.reset()
         harness = Harness(MockReActModel(), max_turns=limit)
-        ctx = build_context(env, reset_result=reset)
-        assert ctx.instruction == reset["instructions"][0]
+        ctx = build_context(env)
+        assert ctx.instruction == env.observe()["observations"][0]["instruction"]
         result = await harness.run_turn(ctx)
         assert result.stop_reason == reason
         assert not result.agent_finished
@@ -445,13 +439,32 @@ def test_describe_robot_reads_signatures_from_the_active_slot() -> None:
 def test_robot_harness_act_empty_args_marks_noop_hold() -> None:
     with DemoSourceRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, max_steps=5, force=True)
-        rst = env.reset(seeds=[7])
-        tools = RoboSandboxAdapter(env, reset_result=rst)
-        out = tools.act()
+        env.reset(seeds=[7])
+        tools = RoboSandboxAdapter(env)
+        with patch.object(env, "observe", wraps=env.observe) as observe:
+            out = tools.act()
+            observe.assert_called_once_with()
         assert out.ok is True
         assert out.data.get("noop_hold") is True
         assert "held its current pose" in out.data.get("note", "")
         env.close_session()
+
+
+def test_robot_harness_act_refreshes_state_after_step() -> None:
+    with FakeRobotEnv() as env:
+        env.create_session(tasks="align_blocks", num_envs=1, action_type="joint", max_steps=5)
+        env.reset(seeds=[7])
+        tools = RoboSandboxAdapter(env)
+        action = {
+            "left_arm": {"joint_state": [0.0] * 6},
+            "right_arm": {"joint_state": [0.0] * 6},
+        }
+
+        out = tools.act(action=action)
+
+        assert out.ok is True
+        assert out.data["step_count"] == 1
+        assert out.data["state"]["left_arm"]["joint_state"][0] == 1.0
 
 
 def test_env_factory_docker_wspkg_cli_args(tmp_path: Path) -> None:
@@ -516,14 +529,15 @@ def test_replay_uses_same_robot_for_docker_and_session(
     with patch("robosandbox_api.open_docker") as launch:
         env = launch.return_value.__enter__.return_value
         env.action_spec = sample["metadata"]["action_spec"]
-        env.reset.return_value = {"observations": [{"state": state}]}
+        env.observe.return_value = {"observations": [{"state": state}]}
         env.score.side_effect = [
             {"scores": [0.0], "goal_success": [False]},
             {"scores": [1.0], "goal_success": [True]},
         ]
-        env.step.return_value = {"observations": [{"state": state}], "step_counts": [1], "rewards": [1.0], "dones": [True]}
+        env.step.return_value = {"step_counts": [1], "executed": [True], "dones": [True]}
         env.finish.return_value = {"scores": [1.0], "goal_success": [True], "step_counts": [1]}
         replay.main()
+        env.observe.assert_called_once_with()
 
     startup_args = launch.call_args.args[0].extra_args
     assert startup_args[startup_args.index("--env_cfg_type") + 1] == expected

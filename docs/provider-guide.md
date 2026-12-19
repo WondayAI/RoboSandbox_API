@@ -15,7 +15,7 @@ Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capa
 | `env.capabilities()` | `capabilities` | List available tasks, supported features and how many environments can run together. |
 | `env.describe_task(...)` | `describe_task` | Tell the consumer what to do and which actions the robot accepts. |
 | `env.create_session(...)` | `_on_create_session` | Check the requested settings and allocate the simulator resources. |
-| `env.reset(...)` | `_on_reset` | Set the starting state and return the first observation. |
+| `env.reset(...)` | `_on_reset` | Initialize the slots and supply the first frames to the internal snapshot. |
 | `env.step(actions)` | `_on_step` | Apply one action per environment and return the result. |
 | `env.score()` or `env.finish()` | `_on_score` | Report progress and whether the goal was reached. By default, `finish()` calls this hook with `final_check=True`. |
 
@@ -45,7 +45,7 @@ PLUNGER = {"unit": "m", "names": ["plunger"], "description": "Plunger travel: 0 
 
 class ButtonEnv(BaseEnv):
     def capabilities(self):
-        return {"api_version": PROTOCOL_VERSION, "task_ids": ["button"], "max_slots": 1}
+        return {"api_version": PROTOCOL_VERSION, "task_ids": ["button"], "max_slots": 1, "supports_observe": True}
 
     def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
         if task_name != "button":
@@ -79,8 +79,7 @@ class ButtonEnv(BaseEnv):
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use one slot and manual reset")
         if params.get("max_steps", 1) != 1:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
-        self.stop_on_success = params["terminate_on_success"]
-        return {"task_names": [task], "num_envs": 1, "task_spec": spec}
+        return {"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [1]}
 
     def _observation(self):
         return {
@@ -101,19 +100,16 @@ class ButtonEnv(BaseEnv):
             raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
         if not isinstance(actions, list) or len(actions) != 1:
             raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the button")
-        # BaseEnv resolved self.action_spec from the returned task_spec.
+        # BaseEnv resolved self.action_spec from the first slot in task_specs.
         travel = float(check_action(actions[0], self.action_spec)["arm"]["joint_state"][0])
         if travel not in (0.0, PRESS_M):
             raise SandboxError(ErrorCode.INVALID_ACTION, "Send a plunger travel of 0 or 0.01 m")
         self.pressed = travel == PRESS_M
         self.steps = 1
-        success_stop = self.pressed and self.stop_on_success
         return {
             "observations": [self._observation()],
-            "rewards": [float(self.pressed)],
+            "executed": [True],
             "step_counts": [self.steps],
-            "terminated": [success_stop],
-            "truncated": [not success_stop],
             "dones": [True],
         }
 
@@ -130,10 +126,10 @@ if __name__ == "__main__":
     with open_source(ButtonEnv) as env:
         env.create_session(tasks="button", terminate_on_success=True)
         try:
-            start = env.reset()
-            print("Before", start["observations"][0]["state"]["arm"]["joint_state"][0])
+            env.reset()
+            print("Before", env.observe()["observations"][0]["state"]["arm"]["joint_state"][0])
             result = env.step([{"arm": {"joint_state": [PRESS_M]}}])
-            print("After", result["observations"][0]["state"]["arm"]["joint_state"][0])
+            print("After", env.observe()["observations"][0]["state"]["arm"]["joint_state"][0])
             print("Done", result["dones"][0])
             report = env.finish()
             print("Success", report["goal_success"][0])
@@ -169,7 +165,7 @@ close_session()
 
 1. **Discover the task.** Consumers can call `capabilities()` and `describe_task()` before allocating a simulator.
 2. **Create a session.** `BaseEnv` supplies a `session_id` if you omit it. A second request while the session is active raises `SLOT_BUSY` by default.
-3. **Reset before acting.** A full reset starts a batch and returns the first observations. `BaseEnv` supplies a `batch_id` if you omit it and generates a fresh `episode_id` on each reset. Consumers can omit IDs when acting on the active batch.
+3. **Reset before acting.** A full reset starts a batch. Read the first observations with `observe()`. `BaseEnv` supplies a `batch_id` if you omit it and generates a fresh `episode_id` on each reset. Consumers can omit IDs when acting on the active batch.
 4. **Act and measure.** `step()` advances the simulation. `score()` reads progress without ending the batch. Even when every slot reports `done`, the consumer can still call `finish()` to get the final report.
 5. **End the batch.** `finish()` returns scores. `abort()` discards the attempt. Either leaves the session open. Call `reset()` again to reuse it. Stepping or scoring without an active batch raises `STALE_EPISODE`.
 6. **Release resources.** `close_session()` frees the session so the consumer can choose a different task. Leaving `with open_source(...)` calls `close()`, which closes any remaining session and then the environment.
@@ -203,26 +199,32 @@ The state reading at the same path uses the same unit, so a consumer can send a 
 | `reward_mode` | One of the advertised `supported_reward_modes`, such as `"sparse"`. If the caller omits it, `BaseEnv` selects the first advertised mode, or leaves the key out if none are listed. |
 | `output_subdir` and custom options | An optional output directory name. If the consumer passes `extra`, its keys appear directly in `params`. |
 
-Return a `CreateSessionResult` with `num_envs` and one entry in `task_names` per slot. Use `task_spec` when all slots share a task, or `task_specs` for a list in slot order. If you supply only the names, `BaseEnv` can look up the specs through `describe_task()`.
+Return a hook dictionary with `num_envs` and one `TaskSpec` per slot in `task_specs`.
+
+Return the effective step limit for each slot in `max_steps_per_env`. `BaseEnv` fills in `sensors`, `auto_reset` and `terminate_on_success` from the request unless the hook reports different settings. It builds the [seven-field public result](base-env-api.md#create_session) and discards extra top-level keys.
+
+Low-level RPC handlers should explicitly report `terminate_on_success` and the captured `sensors`. To preserve session access restrictions, a missing early-stop flag defaults to `True` and missing sensor settings default to disabled. RPC encodes `sensors` as a dictionary of booleans and the Python client returns a `SensorConfig` instance.
 
 If you allocate resources per session, handle replacement too. With `force=True`, `BaseEnv` can call `_on_create_session` again without calling `_on_close_session` first.
 
 ### Reset and step
 
-**`_on_reset(self, session_id, params)`** sets the initial state. Read `seeds` and `layout_ids` as lists when supplied. Honor a supported `max_steps` override for this attempt. The flags `hard_reset` and `record_video` default to `False`. Clear previous scores, step counts and success flags. Return a `ResetResult` with one entry in `observations` per reset slot.
+**`_on_reset(self, session_id, params)`** sets the initial state. Read `seeds` and `layout_ids` as lists when supplied. Honor a supported `max_steps` override for this attempt. The flags `hard_reset` and `record_video` default to `False`. Clear previous scores, step counts and success flags. Return a hook dictionary with one initial frame in `observations` per reset slot and the actual `seeds` if used. Include `max_steps_per_env` for a per-attempt override. For a partial reset, include `is_partial=True` and `env_ids` in the same order as the frames.
+
+`BaseEnv` saves those frames for `observe()` and session links. The public [`ResetResult`](base-env-api.md#reset) contains only `episode_id`, `is_partial`, `max_steps_per_env` and `seeds`.
 
 An observation describes one slot. Set `data_format_version` and `time/timestamp_ns`. Put robot readings under `state/{part}/{field}` as declared in `state_spec` and camera frames under `vision/{cam}`. For example, `obs["vision"]["cam_head"]["color"]` holds a raw RGB array with shape `(height, width, 3)` and dtype `uint8`, or JPEG bytes when requested. Put simulation truth under `privileged_info` and other Provider data under `extensions`. See the [observation format](base-env-api.md#observation) for every field.
 
-**`_on_step(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Keep the same slot order in `actions` and every list in the returned `StepResult`. For example, `actions[0]`, `observations[0]` and `rewards[0]` all refer to the first robot.
+**`_on_step(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Return these lists in the same slot order as `actions`. The public [`StepResult`](base-env-api.md#step) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `observe()` and new session links.
 
-| Field | One value per slot |
+| Hook field | One value per slot |
 | --- | --- |
-| `observations` | A dictionary with the state after the action. |
-| `rewards` | A float for this step. The episode score is reported separately. |
+| `observations` | Optional frames for the internal snapshot. Omitting them or returning an empty list keeps the last frames. Supply fresh frames here if you rely on the default `observe()`. |
 | `step_counts` | An integer counting steps since reset. |
-| `terminated` | A boolean indicating that a task condition ended the episode. |
-| `truncated` | A boolean indicating that a limit, such as the step budget, ended the episode. |
-| `dones` | A boolean indicating that the slot has stopped. For the button, this is `terminated[i] or truncated[i]`. |
+| `dones` | Whether the slot has stopped. |
+| `executed` | Whether the slot executed this action, including the last action before stopping. |
+
+If the hook omits `executed`, the environment checks whether each step count increased. Supply the flags explicitly whenever the counter can reset during the call or advance without applying the requested action.
 
 Your adapter decides when to stop. With `terminate_on_success=False`, remember a success even if the robot moves away later and continue to the step limit unless another terminal condition occurs. With `True`, stop the slot on success.
 
@@ -239,8 +241,8 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 | Hook | Default | When you override it |
 | --- | --- | --- |
 | `_on_health()` | Reports ready until the environment closes. | Return `ok`, `ready` and `status` to reflect simulator startup or failure. |
-| `_on_observe(session_id, *, batch_id=None, env_ids=None)` | Raises `UNSUPPORTED_OPERATION`. | Return the latest `observations` for the requested slots without stepping. Include `env_ids`, `step_counts` and `dones`. |
-| `_on_step_chunk(session_id, action_chunks, *, batch_id=None, return_intermediate_obs=False)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return the final step fields plus `executed_steps` and `chunk_rewards` per slot. Include `intermediate_observations[step][slot]` when requested. |
+| `_on_observe(session_id, *, batch_id=None, env_ids=None)` | Returns `None` to use the latest committed snapshot. | Return `observations`, `step_counts` and `dones` as three lists in the requested slot order without stepping. Use session order when `env_ids` is `None`. |
+| `_on_step_chunk(session_id, action_chunks, *, batch_id=None)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return `step_counts`, `dones` and the actual `executed_steps` per slot, plus one `cancelled` flag for the chunk. |
 | `_on_finish(session_id, *, batch_id=None)` | Calls `_on_score` with `final_check=True`. | Return the final score fields and any extra `artifacts` or `video_paths`. |
 | `_on_abort(session_id, *, batch_id=None, reason="")` | Acknowledges the abort and echoes the reason. | Stop work for this batch and return `ok`, `aborted_batch_id`, `terminal_reason` and `reason`. |
 | `_on_close_session(session_id)` | Returns `ok=True` and the session ID. | Release resources owned by this session. Keep the environment available for another session. |
@@ -251,8 +253,8 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 ### Advertise optional features in `capabilities()`
 
 - **Partial resets.** Advertise `supports_independent_reset`. If `params["env_ids"]` is `[2, 0]`, reset only those slots. Return `is_partial=True`, `env_ids=[2, 0]` and the two observations in that order. `BaseEnv` preserves the active batch ID if you omit it.
-- **Reading during a step.** Advertise `supports_observe` when `_on_observe` works. It can run concurrently with `_on_step`. Return a consistent snapshot of the latest completed step.
-- **Action sequences.** Advertise `supports_action_chunk` for `step_chunk()`. To support cancellation, check `self.is_cancel_requested()` between steps, stop at the next boundary and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk()`.
+- **Reading during a step.** By default, `observe()` reads the cached frames. A custom hook can run concurrently with `_on_step`. Return a consistent snapshot of the latest completed step.
+- **Action sequences.** Advertise `supports_action_chunk` for `step_chunk()`. To support cancellation, check `self.is_cancel_requested(slot)` between steps, skip selected slots while the other slots continue, and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk(env_ids=None)`.
 
 ## Try your own simulator
 

@@ -48,6 +48,19 @@ def _move(cm):
     return {"arm": {"joint_state": [cm / 100]}}
 
 
+def test_slider_reset_limits_and_cached_first_frame():
+    with ReachTargetEnv() as env:
+        env.create_session(tasks="reach_target", max_steps=4)
+        result = env.reset(max_steps=2)
+        assert result["max_steps_per_env"] == [2] and result["seeds"] == []
+        initial = env.observe()["observations"][0]
+        initial["state"]["arm"]["joint_state"][0] = 9.0
+        assert env.observe()["observations"][0]["state"]["arm"]["joint_state"] == [0.0]
+        env.step([_move(1)])
+        assert env.observe()["step_counts"] == [1]
+        assert env.reset()["max_steps_per_env"] == [4]
+
+
 def test_slider_keeps_success_until_reset_in_a_fixed_length_episode():
     with ReachTargetEnv() as env:
         env.create_session(tasks="reach_target", max_steps=4)
@@ -56,7 +69,7 @@ def test_slider_keeps_success_until_reset_in_a_fixed_length_episode():
             assert env.step([_move(move)])["dones"] == [False]
         assert env.score()["scores"] == [1.0]
         final = env.step([_move(-1)])
-        assert final["observations"][0]["state"]["arm"]["joint_state"] == pytest.approx([0.02])
+        assert env.observe()["observations"][0]["state"]["arm"]["joint_state"] == pytest.approx([0.02])
         assert final["dones"] == [True]
         assert env.finish()["goal_success"] == [True]
         env.reset()

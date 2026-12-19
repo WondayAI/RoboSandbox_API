@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
@@ -51,11 +51,11 @@ from robosandbox_api.base_env.rpc.wire import (
     normalize_keepalive,
 )
 from robosandbox_api.base_env.doc import distinct_specs, render_doc
-from robosandbox_api.base_env.source import _call_describe_task_compat
-from robosandbox_api.base_env.types import ActionType
-from robosandbox_api.data_format import check_action_spec, robot_description
+from robosandbox_api.base_env.source import _normalize_finish_result, _normalize_score_result
+from robosandbox_api.base_env.types import ActionType, CreateSessionResult
+from robosandbox_api.data_format import robot_description
 from robosandbox_api.data_format.normalize import normalize_frames, normalize_task_spec
-from ..session import SessionState, expected_episode, session_task_specs, write_session_specs
+from ..session import SessionState, build_session_result, expected_episode, session_task_specs
 from .auth import authenticates, resolve_server_auth_token
 
 logger = logging.getLogger(__name__)
@@ -91,7 +91,13 @@ class SimEnvHandler(Protocol):
 
     def get_health(self) -> dict[str, Any]: ...
     def get_capabilities(self) -> dict[str, Any]: ...
-    def describe_task(self, task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]: ...
+    def describe_task(
+        self,
+        task_name: str,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> dict[str, Any]: ...
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def close_session(self, session_id: str) -> dict[str, Any]: ...
     def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]: ...
@@ -102,7 +108,6 @@ class SimEnvHandler(Protocol):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]: ...
     def score(
         self, session_id: str, *, batch_id: str | None = None, final_check: bool = False
@@ -133,9 +138,7 @@ class _SandboxEnvHandlerAdapter:
         *,
         action_type: ActionType | None = None,
     ) -> dict[str, Any]:
-        return _call_describe_task_compat(
-            self._env.describe_task, task_name, env_cfg_type, action_type
-        )
+        return dict(self._env.describe_task(task_name, env_cfg_type, action_type=action_type))
 
     def get_doc(
         self,
@@ -199,14 +202,8 @@ class _SandboxEnvHandlerAdapter:
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
-        return self._env.step_chunk(
-            action_chunks,
-            return_intermediate_obs=return_intermediate_obs,
-            session_id=session_id,
-            batch_id=batch_id,
-        )
+        return self._env.step_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
 
     def observe(
         self,
@@ -223,9 +220,12 @@ class _SandboxEnvHandlerAdapter:
         self,
         session_id: str,
         *,
+        env_ids: list[int] | None = None,
         batch_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._env.cancel_chunk(session_id=session_id, batch_id=batch_id)
+        return self._env.cancel_chunk(
+            env_ids=env_ids, session_id=session_id, batch_id=batch_id
+        )
 
     def score(
         self,
@@ -898,11 +898,11 @@ class RpcEnvServer:
             },
         )
 
-    async def _describe(self, fn: Callable[..., T], *args: Any) -> T:
+    async def _describe(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Run a read-only description call where the backend wants it."""
         if getattr(self._handler, "describe_task_on_main_thread", False):
-            return await self._call_sim(fn, *args)
-        return await asyncio.to_thread(fn, *args)
+            return await self._call_sim(fn, *args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
 
     @staticmethod
     def _optional_text(frame: RpcFrame, key: str) -> str | None:
@@ -917,7 +917,7 @@ class RpcEnvServer:
 
     def _spec_for(self, task_name: str, env_cfg_type: str | None, action_type: str | None) -> dict[str, Any]:
         return self._format_spec(
-            _call_describe_task_compat(self._handler.describe_task, task_name, env_cfg_type, action_type)
+            self._handler.describe_task(task_name, env_cfg_type, action_type=action_type)
         )
 
     def _format_spec(self, spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -928,25 +928,18 @@ class RpcEnvServer:
         """A handler's reset, step or observe result with its frames in the format."""
         return normalize_frames(res) if self._source_state is None else res
 
-    async def _adopt_handler_specs(self, res: dict[str, Any]) -> None:
-        """Report a handler's slots and ``action_spec`` in the format, as ``BaseEnv`` does.
-
-        Specs that cannot be read, or a slot that declares an action path outside
-        the format, close the new session and raise.
-        """
+    async def _handler_session_result(
+        self, res: dict[str, Any], params: dict[str, Any]
+    ) -> CreateSessionResult:
+        """Normalize low-level handler slots and release the session if validation fails."""
         try:
             specs = [normalize_task_spec(spec) for spec in session_task_specs(res)]
-            for spec in specs:
-                if action_spec := (spec.get("metadata") or {}).get("action_spec"):
-                    check_action_spec(action_spec)
-            if isinstance(res.get("task_spec"), Mapping):
-                res["task_spec"] = normalize_task_spec(res["task_spec"])
+            return build_session_result(res, params, specs)
         except Exception:
             sid = res.get("session_id")
             if isinstance(sid, str) and sid:
                 await self._call_sim(self._handler.close_session, sid, session_id=sid)
             raise
-        write_session_specs(res, specs)
 
     def _derived_doc(
         self,
@@ -1044,7 +1037,7 @@ class RpcEnvServer:
             caps = dict(self._handler.get_capabilities() or {})
             caps.setdefault("protocol_version", PROTOCOL_VERSION)
             caps.setdefault("server_instance_id", self.instance_id)
-            caps.setdefault("supports_observe", callable(getattr(self._handler, "observe", None)))
+            caps["supports_observe"] = True
             caps.setdefault(
                 "supports_cancel_chunk", callable(getattr(self._handler, "cancel_chunk", None))
             )
@@ -1058,11 +1051,10 @@ class RpcEnvServer:
             action_type = frame.payload.get("action_type")
             res = self._format_spec(
                 await self._describe(
-                    _call_describe_task_compat,
                     self._handler.describe_task,
                     task_name,
                     env_cfg_type,
-                    action_type,
+                    action_type=action_type,
                 )
             )
             return self._reply(frame, MessageType.DESCRIBE_TASK_RESULT.value, res)
@@ -1092,23 +1084,20 @@ class RpcEnvServer:
 
         if mtype == MessageType.CREATE_SESSION.value:
             params = dict(frame.payload)
-            start = time.perf_counter()
             res = dict(await self._call_sim(self._handler.create_session, params))
-            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
-            sid = res.get("session_id")
             if self._source_state is None:
                 if params.get("force"):
                     # The handler has replaced every earlier session.
                     for old in list(self._states):
                         self._forget_session(old)
-                await self._adopt_handler_specs(res)
-                if isinstance(sid, str) and sid:
-                    self._states.setdefault(sid, SessionState()).create(res)
-            if isinstance(sid, str) and sid:
-                self._touch_session(sid)
+                result = await self._handler_session_result(res, params)
+                self._states.setdefault(result["session_id"], SessionState()).create(result)
+                res = dict(result)
+            sid = res["session_id"]
+            self._touch_session(sid)
+            res["sensors"] = asdict(res["sensors"])
             reply = self._reply(frame, MessageType.CREATE_SESSION_RESULT.value, res)
-            if isinstance(sid, str):
-                reply.session_id = sid
+            reply.session_id = sid
             return reply
 
         if mtype == MessageType.CLOSE_SESSION.value:
@@ -1123,20 +1112,14 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             params = {k: v for k, v in frame.payload.items() if k != "session_id"}
-            start = time.perf_counter()
-            res = self._format_frames(
-                dict(await self._call_sim(self._handler.reset, sid, params, session_id=sid))
-            )
+            res = await self._call_sim(self._handler.reset, sid, params, session_id=sid)
             self._touch_session(sid)
-            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
-            if sid in self._states and res.get("batch_id"):
-                res["session_id"] = sid
-                res.pop("episode_id", None)
-                self._states[sid].reset(res)
+            state = self._state(sid)
+            if self._source_state is None:
+                res = state.reset(self._format_frames(dict(res)))
             reply = self._reply(frame, MessageType.RESET_RESULT.value, res)
             reply.session_id = sid
-            if res.get("batch_id") is not None:
-                reply.batch_id = str(res["batch_id"])
+            reply.batch_id = state.require(res["episode_id"]).batch_id
             return reply
 
         if mtype == MessageType.STEP.value:
@@ -1145,26 +1128,18 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INVALID_ACTION, "step payload missing 'actions'")
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            start = time.perf_counter()
-            res = self._format_frames(
-                dict(
-                    await self._call_sim(
-                        self._handler.step,
-                        sid,
-                        frame.payload["actions"],
-                        batch_id=bid,
-                        session_id=sid,
-                    )
-                )
+            episode = self._state(sid).require()
+            if bid is not None and bid != episode.batch_id:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            res = await self._call_sim(
+                self._handler.step, sid, frame.payload["actions"], batch_id=bid, session_id=sid
             )
             self._touch_session(sid)
-            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
-            if sid in self._states and self._states[sid].current is not None:
-                self._states[sid].require().update(res)
+            if self._source_state is None:
+                res = episode.step(self._format_frames(dict(res)))
             reply = self._reply(frame, MessageType.STEP_RESULT.value, res)
             reply.session_id = sid
-            if res.get("batch_id") is not None:
-                reply.batch_id = str(res["batch_id"])
+            reply.batch_id = episode.batch_id
             return reply
 
         if mtype == MessageType.STEP_CHUNK.value:
@@ -1173,54 +1148,45 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INVALID_ACTION, "step_chunk payload missing 'action_chunks'")
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            ret_inter = bool(frame.payload.get("return_intermediate_obs", False))
-            start = time.perf_counter()
-            res = self._format_frames(
-                dict(
-                    await self._call_sim(
-                        self._handler.step_chunk,
-                        sid,
-                        frame.payload["action_chunks"],
-                        batch_id=bid,
-                        return_intermediate_obs=ret_inter,
-                        session_id=sid,
-                    )
-                )
+            episode = self._state(sid).require()
+            if bid is not None and bid != episode.batch_id:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            res = await self._call_sim(
+                self._handler.step_chunk, sid, frame.payload["action_chunks"], batch_id=bid, session_id=sid
             )
             self._touch_session(sid)
-            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
-            if sid in self._states and self._states[sid].current is not None:
-                self._states[sid].require().update(res)
+            if self._source_state is None:
+                res = episode.step_chunk(self._format_frames(dict(res)))
             reply = self._reply(frame, MessageType.STEP_CHUNK_RESULT.value, res)
             reply.session_id = sid
-            if res.get("batch_id") is not None:
-                reply.batch_id = str(res["batch_id"])
+            reply.batch_id = episode.batch_id
             return reply
 
         if mtype == MessageType.OBSERVE.value:
             observe_fn = getattr(self._handler, "observe", None)
-            if not callable(observe_fn):
-                raise SandboxError(
-                    ErrorCode.UNSUPPORTED_OPERATION, "this server does not implement observe()"
-                )
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             raw_ids = frame.payload.get("env_ids")
             env_ids = [int(i) for i in raw_ids] if raw_ids is not None else None
-            start = time.perf_counter()
-            if inspect.iscoroutinefunction(observe_fn):
-                res = dict(await observe_fn(sid, batch_id=bid, env_ids=env_ids))
-            else:
-                res = dict(await asyncio.to_thread(observe_fn, sid, batch_id=bid, env_ids=env_ids))
-            res = self._format_frames(res)
+            state = self._state(sid)
+            episode = state.require()
+            if bid is not None and bid != episode.batch_id:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            res = None
+            if callable(observe_fn):
+                if inspect.iscoroutinefunction(observe_fn):
+                    raw = await observe_fn(sid, batch_id=bid, env_ids=env_ids)
+                else:
+                    raw = await asyncio.to_thread(observe_fn, sid, batch_id=bid, env_ids=env_ids)
+                res = self._format_frames(dict(raw))
+            state.require(episode.generation)
+            if res is None or self._source_state is None:
+                res = episode.observe(env_ids, res)
             self._touch_session(sid)
-            res.setdefault("session_id", sid)
-            res.setdefault("latency_ms", (time.perf_counter() - start) * 1000.0)
             reply = self._reply(frame, MessageType.OBSERVE_RESULT.value, res)
             reply.session_id = sid
-            if res.get("batch_id") is not None:
-                reply.batch_id = str(res["batch_id"])
+            reply.batch_id = episode.batch_id
             return reply
 
         if mtype == MessageType.CANCEL_CHUNK.value:
@@ -1233,15 +1199,29 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            if inspect.iscoroutinefunction(cancel_fn):
-                res = dict(await cancel_fn(sid, batch_id=bid))
+            raw_ids = frame.payload.get("env_ids")
+            if raw_ids is None:
+                env_ids = None
+            elif (
+                not isinstance(raw_ids, list)
+                or any(type(i) is not int for i in raw_ids)
+            ):
+                raise SandboxError(ErrorCode.INVALID_FRAME, "env_ids must be a list of integers")
             else:
-                res = dict(await asyncio.to_thread(cancel_fn, sid, batch_id=bid))
-            res.setdefault("session_id", sid)
-            reply = self._reply(frame, MessageType.CANCEL_CHUNK_RESULT.value, res)
+                env_ids = list(raw_ids)
+            kwargs: dict[str, Any] = {"batch_id": bid, "env_ids": env_ids}
+            if inspect.iscoroutinefunction(cancel_fn):
+                raw = await cancel_fn(sid, **kwargs)
+            else:
+                raw = await asyncio.to_thread(cancel_fn, sid, **kwargs)
+            res = dict(raw)
+            if not isinstance(res.get("ok"), bool):
+                raise SandboxError(ErrorCode.INVALID_FRAME, "cancel_chunk must return a boolean ok")
+            reply = self._reply(
+                frame, MessageType.CANCEL_CHUNK_RESULT.value, {"ok": res["ok"]}
+            )
             reply.session_id = sid
-            if res.get("batch_id") is not None:
-                reply.batch_id = str(res["batch_id"])
+            reply.batch_id = bid if bid is not None else self._state(sid).require().batch_id
             return reply
 
         if mtype == MessageType.SCORE.value:
@@ -1249,15 +1229,14 @@ class RpcEnvServer:
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             final_check = bool(frame.payload.get("final_check", False))
-            res = dict(
-                await self._call_sim(
-                    self._handler.score,
-                    sid,
-                    batch_id=bid,
-                    final_check=final_check,
-                    session_id=sid,
-                )
+            raw = await self._call_sim(
+                self._handler.score,
+                sid,
+                batch_id=bid,
+                final_check=final_check,
+                session_id=sid,
             )
+            res = dict(_normalize_score_result(raw))
             self._touch_session(sid)
             reply = self._reply(frame, MessageType.SCORE_RESULT.value, res)
             reply.session_id = sid
@@ -1267,11 +1246,10 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            res = dict(
-                await self._call_sim(
-                    self._handler.finish, sid, batch_id=bid, session_id=sid
-                )
+            raw = await self._call_sim(
+                self._handler.finish, sid, batch_id=bid, session_id=sid
             )
+            res = dict(_normalize_finish_result(raw))
             self._touch_session(sid)
             if sid in self._states:
                 self._states[sid].end()
@@ -1408,7 +1386,8 @@ class RpcEnvServer:
                 try:
                     reply = await self._dispatch_frame(frame, connection=connection)
                     if gate and reply is not None and frame.message_type != MessageType.HEALTH:
-                        reply.payload = gate.project(reply.payload)
+                        ids = frame.payload.get("env_ids") if frame.message_type == MessageType.OBSERVE else None
+                        reply.payload = gate.project(reply.payload, env_ids=ids)
                 finally:
                     expected_episode.reset(token)
                     self._pending_check.reset(check_token)

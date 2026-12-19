@@ -19,7 +19,7 @@ class ReachTargetEnv(BaseEnv):
     target_cm = 3
 
     def capabilities(self):
-        return {"api_version": PROTOCOL_VERSION, "task_ids": ["reach_target"], "max_slots": 1}
+        return {"api_version": PROTOCOL_VERSION, "task_ids": ["reach_target"], "max_slots": 1, "supports_observe": True}
 
     def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
         if task_name != "reach_target":
@@ -62,7 +62,7 @@ class ReachTargetEnv(BaseEnv):
         self.slider_action_spec = spec["metadata"]["action_spec"]
         self.stop_on_success = params["terminate_on_success"]
         self.step_limit = params.get("max_steps", spec["max_steps"])
-        return {"task_names": [task], "num_envs": 1, "task_spec": spec}
+        return {"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [self.step_limit]}
 
     def _observation(self):
         return {
@@ -80,7 +80,7 @@ class ReachTargetEnv(BaseEnv):
         self.steps = 0
         self.reached = False
         self.done = False
-        return {"observations": [self._observation()]}
+        return {"observations": [self._observation()], "max_steps_per_env": [self.max_steps]}
 
     def _on_step(self, session_id, actions, *, batch_id=None):
         if self.done:
@@ -94,18 +94,28 @@ class ReachTargetEnv(BaseEnv):
 
         self.position_cm += move
         self.steps += 1
-        first_hit = self.position_cm == self.target_cm and not self.reached
-        self.reached = self.reached or first_hit
-        success_stop = self.reached and self.stop_on_success
-        self.done = success_stop or self.steps >= self.max_steps
+        self.reached = self.reached or self.position_cm == self.target_cm
+        self.done = (self.reached and self.stop_on_success) or self.steps >= self.max_steps
         return {
             "observations": [self._observation()],
             "step_counts": [self.steps],
-            "rewards": [float(first_hit)],
-            "terminated": [success_stop],
-            "truncated": [self.done and not success_stop],
+            "executed": [True],
             "dones": [self.done],
         }
 
     def _on_score(self, session_id, *, batch_id=None, final_check=False):
-        return {"scores": [float(self.reached)], "goal_success": [self.reached], "step_counts": [self.steps]}
+        score = float(self.reached)
+        return {
+            "scores": [score],
+            "goal_success": [self.reached],
+            "dones": [self.done],
+            "step_counts": [self.steps],
+            "reward_breakdown": [
+                {
+                    "total": score,
+                    "progress": score,
+                    "success": self.reached,
+                    "goal_success": self.reached,
+                }
+            ],
+        }

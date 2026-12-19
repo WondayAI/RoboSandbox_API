@@ -40,7 +40,8 @@ from robosandbox_api import open_source
 
 with open_source(RoboTwinEnv, task_config="demo_clean") as env:
     env.create_session(tasks="beat_block_hammer", action_type="joint")
-    obs = env.reset(seeds=[0])["observations"]
+    env.reset(seeds=[0])
+    obs = env.observe()["observations"]
     # Run your policy here.
     report = env.finish()
 ```
@@ -55,7 +56,8 @@ from robosandbox_api import hold_action
 
 with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     env.create_session(tasks="align_blocks", env_cfg_type="arx_x5", num_envs=4, terminate_on_success=True)
-    obs = env.reset(seeds=[0, 1, 2, 3])["observations"]
+    env.reset(seeds=[0, 1, 2, 3])
+    obs = env.observe()["observations"]
     actions = [hold_action(slot, env.action_spec) for slot in obs]
     res = env.step(actions)
     summary = env.finish()

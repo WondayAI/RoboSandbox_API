@@ -611,8 +611,8 @@ def test_pool_default_action_holds_readings_and_tools_reject_malformed_numbers()
 
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="joint")
-        rst = env.reset(seeds=[0])
-        tools = RoboSandboxAdapter(env, reset_result=rst)
+        env.reset(seeds=[0])
+        tools = RoboSandboxAdapter(env)
         bad = tools.act(delta={"left_arm": {"joint_state": [[0.1, 0.2], 0.3]}})  # type: ignore[dict-item]
         assert bad.ok is False
         assert "expects numeric floats" in bad.data["error"]

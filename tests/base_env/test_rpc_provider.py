@@ -19,8 +19,12 @@ import pytest
 import websockets
 
 from robosandbox_api import (
+    CreateSessionResult,
     ErrorCode,
+    ObserveResult,
+    ResetResult,
     SandboxError,
+    SensorConfig,
     ServerRestartedError,
     connect_rpc,
     connect_rpc_async,
@@ -72,19 +76,28 @@ async def test_rpc_async_full_lifecycle_and_jpeg_decoding() -> None:
                 tasks={"align_blocks": 1, "cover_blocks": 1},
                 terminate_on_success=True,
                 image_encoding="jpeg",
+                sensors=SensorConfig(depth=True),
                 max_steps=3,
             )
-            assert sess["num_envs"] == 2
+            assert set(sess) == CreateSessionResult.__required_keys__
+            assert sess["sensors"] == SensorConfig(depth=True)
+            assert sess["num_envs"] == len(sess["task_specs"]) == 2
+            assert sess["max_steps_per_env"] == [3, 3]
 
             rst = await env.reset(seeds=[1, 2])
+            assert set(rst) == ResetResult.__required_keys__
+            assert rst["seeds"] == [1, 2] and rst["max_steps_per_env"] == [3, 3]
             # JPEG frames automatically decoded back to RGB uint8 ndarray.
-            img0 = rst["observations"][0]["vision"]["cam_head"]["color"]
+            snapshot = await env.observe()
+            assert set(snapshot) == ObserveResult.__required_keys__
+            img0 = snapshot["observations"][0]["vision"]["cam_head"]["color"]
             assert isinstance(img0, np.ndarray) and img0.shape == (16, 16, 3)
             assert img0[:, :4, 0].mean() > 170  # Red channel intact (no BGR swap)
 
             step_res = await env.step([{"a": 1}, {"a": 1}])
-            assert step_res["step_counts"] == [1, 1]
-            assert "rewards" in step_res
+            assert step_res == {"step_counts": [1, 1], "dones": [False, False], "executed": [True, True]}
+            snapshot = await env.observe()
+            assert snapshot["observations"][0]["time"]["sim_step"] == 1
 
             fin = await env.finish()
             assert fin["summary"]["num_envs"] == 2
@@ -105,14 +118,14 @@ async def test_rpc_lock_free_observe_during_slow_step_chunk() -> None:
             connect_rpc_async(server.url) as observer,
         ):
             sess = await trainer.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
-            rst = await trainer.reset(seeds=[1])
+            await trainer.reset(seeds=[1])
 
             chunk_task = asyncio.create_task(
                 trainer.step_chunk([[{"a": 1}, {"a": 1}, {"a": 1}]])
             )
             await asyncio.sleep(0.05)
             t0 = time.perf_counter()
-            snap = await observer.observe(session_id=sess["session_id"], batch_id=rst["batch_id"])
+            snap = await observer.observe(session_id=sess["session_id"], batch_id=trainer.batch_id)
             obs_elapsed = time.perf_counter() - t0
 
             assert len(snap["observations"]) == 1
@@ -244,11 +257,20 @@ async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
                     payload={"tasks": "align_blocks", "num_envs": 1},
                 )
             )
+            assert set(c.payload) == CreateSessionResult.__required_keys__
+            assert c.payload["sensors"] == {"depth": False, "calibration": False}
             sid = c.payload["session_id"]
             r = await _send(
                 RpcFrame(MessageType.RESET.value, "r1", session_id=sid, payload={"seeds": [1]})
             )
-            bid = r.payload["batch_id"]
+            assert set(r.payload) == ResetResult.__required_keys__
+            assert r.session_id == sid and r.batch_id
+            bid = r.batch_id
+            observed = await _send(
+                RpcFrame(MessageType.OBSERVE.value, "o1", session_id=sid, batch_id=bid)
+            )
+            assert observed.session_id == sid and observed.batch_id == bid
+            assert set(observed.payload) == ObserveResult.__required_keys__
 
             step_frame = RpcFrame(
                 MessageType.STEP.value,
@@ -260,8 +282,8 @@ async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
             res1 = await _send(step_frame)
             res2 = await _send(step_frame)
             # Duplicate request_id must replay cached response without stepping twice.
-            assert res1.payload["step_counts"] == [1]
-            assert res2.payload["step_counts"] == [1]
+            assert res1.payload == res2.payload == {"step_counts": [1], "dones": [False], "executed": [True]}
+            assert res1.session_id == sid and res1.batch_id == bid
             assert backend.step_call_count == 1
 
             # Reusing same request_id with a different RPC method must error cleanly.
@@ -270,6 +292,17 @@ async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
             )
             assert bad_reuse.message_type == MessageType.ERROR.value
             assert bad_reuse.payload["code"] == ErrorCode.INVALID_FRAME.value
+
+            chunk = await _send(
+                RpcFrame(
+                    MessageType.STEP_CHUNK.value, "chunk-1", session_id=sid, batch_id=bid,
+                    payload={"action_chunks": [[{}]]},
+                )
+            )
+            assert chunk.session_id == sid and chunk.batch_id == bid
+            assert chunk.payload == {
+                "step_counts": [2], "dones": [False], "executed_steps": [1], "cancelled": False,
+            }
     finally:
         await server.stop()
         backend.close()
@@ -282,7 +315,13 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             return {"ok": True, "ready": True, "status": "ready"}
         def get_capabilities(self) -> dict[str, Any]:
             return {"task_ids": ["demo"], "max_slots": 1}
-        def describe_task(self, task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]:
+        def describe_task(
+            self,
+            task_name: str,
+            env_cfg_type: str | None = None,
+            *,
+            action_type: str | None = None,
+        ) -> dict[str, Any]:
             return {
                 "task_name": task_name,
                 "metadata": {
@@ -291,12 +330,13 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 },
             }
         def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
-            # One task_spec covers every slot, and only slot 0 defines the session action_spec.
+            # One task spec is returned for the single slot.
             return {
                 "session_id": "ll-1",
+                "max_steps_per_env": [1],
                 "terminate_on_success": False,
                 "num_envs": 1,
-                "task_spec": self.describe_task("demo"),
+                "task_specs": [self.describe_task("demo", action_type=params.get("action_type"))],
                 "action_spec": {"arm": {"joint_state": joint_spec(["stale"], mode="absolute")}},
             }
         def close_session(self, session_id: str) -> dict[str, Any]:
@@ -335,8 +375,8 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 "dones": [True],
                 "step_counts": [1],
             }
-        def step_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None, return_intermediate_obs: bool = False) -> dict[str, Any]:
-            return self.step(session_id, action_chunks, batch_id=batch_id)
+        def step_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+            return {**self.step(session_id, action_chunks, batch_id=batch_id), "executed_steps": [1]}
         def score(self, session_id: str, *, batch_id: str | None = None, final_check: bool = False) -> dict[str, Any]:
             return {"scores": [1.0]}
         def finish(self, session_id: str, *, batch_id: str | None = None) -> dict[str, Any]:
@@ -363,20 +403,35 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc("demo")
             sess = await env.create_session(tasks="demo")
             assert env.action_spec == {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
-            assert sess["action_spec"] == env.action_spec
+            assert set(sess) == CreateSessionResult.__required_keys__
+            assert sess["sensors"] == SensorConfig()
+            assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec
             assert sess["task_specs"] == list(env.task_specs) and len(env.task_specs) == 1
             rst = await env.reset()
-            cam0 = rst["observations"][0]["vision"]["cam_head"]
+            assert set(rst) == ResetResult.__required_keys__
+            assert rst["max_steps_per_env"] == [1] and rst["seeds"] == []
+            snapshot = await env.observe()
+            assert set(snapshot) == ObserveResult.__required_keys__
+            cam0 = snapshot["observations"][0]["vision"]["cam_head"]
             assert cam0["depth"] is not None and "intrinsics" in cam0
 
             res = await env.step([{"a": 0}])
-            assert res["rewards"] == [1.0]
-            cam1 = res["observations"][0]["vision"]["cam_head"]
+            assert res == {"step_counts": [1], "dones": [True], "executed": [True]}
+            cam1 = (await env.observe())["observations"][0]["vision"]["cam_head"]
             assert cam1["depth"] is not None and "extrinsics" in cam1
+            await env.reset()
+            assert await env.step_chunk([[{}]]) == {
+                "step_counts": [1], "dones": [True], "executed_steps": [1], "cancelled": False,
+            }
+            assert (await env.observe())["observations"][0]["time"]["sim_step"] == 1
             await env.reset()
             async with await exam_view_async(auth=await issue_token_async(env)) as exam:
                 assert exam.action_spec == env.action_spec and len(exam.task_specs) == 1
+                assert exam.task_names == ("demo",) and exam.action_type == "joint"
                 assert set(exam.get_obs()[0]["vision"]["cam_head"]) == {"color"}
+                public = await exam.observe()
+                assert set(public["observations"][0]["vision"]["cam_head"]) == {"color"}
+                assert "seeds" not in public
                 assert "rewards" not in await exam.step([{}])
             # Even a handler without observe() can share its latest committed step.
             async with await exam_view_async(env=env) as local:
@@ -440,7 +495,8 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
             slots = [None, spec] if params.get("action_type") == "gap" else [spec]
             return {
                 "session_id": created[-1], "num_envs": len(slots), "terminate_on_success": False,
-                "task_spec": spec, "task_specs": slots, "action_schema": spec["action_schema"],
+                "max_steps_per_env": [1] * len(slots),
+                "task_specs": slots, "action_schema": spec["action_schema"],
             }
 
         def close_session(self, session_id: str) -> dict[str, Any]:
@@ -461,11 +517,14 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
             }
             return {"batch_id": "b-1", "observations": [frame]}
 
+        def observe(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            return {**self.reset(session_id, {}), "step_counts": [0], "dones": [False], "latency_ms": 1.0}
+
         def step(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             return {**self.reset(session_id, {}), "dones": [False], "step_counts": [1]}
 
         def step_chunk(self, session_id: str, action_chunks: Any, **kwargs: Any) -> dict[str, Any]:
-            return self.step(session_id, action_chunks)
+            return {**self.step(session_id, action_chunks), "executed_steps": [1]}
 
         def score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
             return {"scores": [0.0]}
@@ -496,11 +555,16 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
             assert "| `action/arm/ee_pose` | [7] | m | base (arm_base) | absolute |" in doc
 
             sess = await env.create_session(tasks="demo", action_type="ee")
-            assert env.action_spec == sess["action_spec"] == ee_spec
-            assert sess["task_spec"]["metadata"]["action_spec"] == ee_spec
+            assert set(sess) == CreateSessionResult.__required_keys__
+            assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec == ee_spec
+            assert sess["task_specs"][0]["action_schema"] == schemas["ee"]
+            assert sess["max_steps_per_env"] == [1]
             assert sess["task_specs"] == list(env.task_specs)
             # The legacy OpenGL camera pose arrives with OpenCV axes.
-            obs = (await env.reset())["observations"][0]
+            await env.reset()
+            snapshot = await env.observe()
+            assert set(snapshot) == ObserveResult.__required_keys__
+            obs = snapshot["observations"][0]
             extrinsics = obs["vision"]["cam_head"]["extrinsics"]
             np.testing.assert_allclose(extrinsics, np.diag([1.0, -1.0, -1.0, 1.0]))
             # The frame's copy of every control mode's fields gives way to the task's.
@@ -546,7 +610,7 @@ async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() ->
             sess = await env.create_session(
                 tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="ee", max_steps=3
             )
-            assert sess["action_type"] == "ee"
+            assert sess["task_specs"][0]["action_type"] == env.action_type == "ee"
             assert env.action_spec == action_spec
             assert "## Task `align_blocks`" in await env.get_doc()
             assert (await env.get_robot_description())["control_mapping"][0]["path"] == "left_arm/ee_pose"
@@ -554,13 +618,17 @@ async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() ->
             pose = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
             action = {"left_arm": {"ee_pose": pose}, "right_arm": {"ee_pose": pose}}
             rst1 = await env.reset(seeds=[1])
+            bid1 = env.batch_id
             await env.step([action])
             sc = await env.score(final_check=False)
+            assert set(sc) == {"scores", "goal_success", "dones", "step_counts", "reward_breakdown"}
             assert sc["scores"] == [0.0]
             assert sc["reward_breakdown"][0]["progress"] == 0.0
 
             fin1 = await env.finish()
-            assert fin1["batch_id"] == rst1["batch_id"]
+            assert set(fin1) == {
+                "scores", "goal_success", "dones", "step_counts", "reward_breakdown", "summary",
+            }
             assert env.batch_id is None
 
             # Stepping after finish() without reset() must fail with STALE_EPISODE.
@@ -570,10 +638,11 @@ async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() ->
 
             # Reusing the same session with a new reset() starts a fresh batch cleanly.
             rst2 = await env.reset(seeds=[2])
-            assert rst2["batch_id"] != rst1["batch_id"]
+            bid2 = env.batch_id
+            assert bid2 != bid1 and rst2["episode_id"] != rst1["episode_id"]
             await env.step([action])
             fin2 = await env.finish()
-            assert fin2["batch_id"] == rst2["batch_id"]
+            assert set(fin2) == set(fin1)
     finally:
         await server.stop()
         backend.close()

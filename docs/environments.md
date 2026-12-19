@@ -15,13 +15,14 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
     try:
-        obs = env.reset(seeds=[42])["observations"][0]
+        env.reset(seeds=[42])
+        obs = env.observe()["observations"][0]
         while True:
             action = hold_action(obs, env.action_spec)
             result = env.step([action])
             if all(result["dones"]):
                 break
-            obs = result["observations"][0]
+            obs = env.observe()["observations"][0]
         print(env.finish()["scores"])
     finally:
         env.close_session()
@@ -33,14 +34,14 @@ Run the [joint control demo](../demos/consumer/basic/hold_joints.py) to try this
 
 The loop stays the same when you switch providers. Use `with connect_rpc(url, auth_token=token) as env` to connect to a service or `with open_docker(config) as env` to launch a local container. Asynchronous clients can use `connect_rpc_async` and `open_docker_async`.
 
-RPC and Docker clients accept responses of up to **1 GiB** by default. This limit covers all cameras, slots and intermediate frames in a single response. Both synchronous and asynchronous clients accept a positive `max_message_bytes` value in bytes. For example, `open_docker(config, max_message_bytes=2 * 1024**3)` sets a 2 GiB limit. If the response is too large, the client raises `SandboxError` with `ErrorCode.CAPACITY_EXCEEDED` and skips automatic retries. The server has a separate request limit of 64 MiB by default.
+RPC and Docker clients accept responses of up to **1 GiB** by default. This limit covers all cameras and slots in a single response. Both synchronous and asynchronous clients accept a positive `max_message_bytes` value in bytes. For example, `open_docker(config, max_message_bytes=2 * 1024**3)` sets a 2 GiB limit. If the response is too large, the client raises `SandboxError` with `ErrorCode.CAPACITY_EXCEEDED` and skips automatic retries. The server has a separate request limit of 64 MiB by default.
 
 ## Send actions and read results
 
 - `create_session(..., terminate_on_success=False)` records success and continues to the step limit by default. Set it to `True` to stop on success.
 - Select a `reward_mode` supported by the adapter. A control connection can read all available data.
 - Pass `sensors=SensorConfig(depth=True, calibration=True)` to collect depth and camera calibration data. Check `capabilities()` for sensor support first.
-- Call `observe()` during a long action to read the latest snapshot. Use `cancel_chunk()` to request a stop at the next step boundary.
+- Call `observe()` during a long action to read the latest snapshot. Use `cancel_chunk(env_ids=None)` to request a stop at the next step boundary, optionally for selected slots.
 - `score()` reads the current score and lets you keep acting. `finish()` closes out the episode and `abort()` discards it. Call `reset()` before sending more actions.
 
 ## Inspect actions and observations

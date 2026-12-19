@@ -31,7 +31,7 @@ The script prints the instruction, camera names and action paths before running.
 
 ### Use your own policy
 
-In [`run_episode`](../demos/consumer/wondersim.py), the consumer gets the first observation from `reset()` and the next one from each `step()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
+In [`run_episode`](../demos/consumer/wondersim.py), the consumer calls `reset()`, then calls `observe()` before each action and checks the done flag returned by `step()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
 
 For a different task, read its `action_spec` or `env.get_doc(task_name)` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
@@ -46,7 +46,7 @@ WonderSim runs as a low-level handler behind `RpcEnvServer`, which [converts](..
 - Each frame repeats the task's `metadata` with the same names, but without its `action_spec` and `control_mapping`, which cover every control mode. The session's action fields are in `task_specs`.
 - Each frame's `metadata` also says how its camera `extrinsics` were measured. A camera keeps them only when the frame declares them measured from its `camera_spec` `reference_link`, or from `robot_spec.base_link` when it names none. OpenGL axes become OpenCV axes.
 
-`create_session` closes the new session when its slot list has a gap, a slot's specs cannot be read or its action fields fall outside the format. The `action_schema` stays in the results for clients that read it.
+`create_session` closes the new session when its slot list has a gap, a slot's specs cannot be read or its action fields fall outside the format. If WonderSim supplies a schema for a slot, clients can read it at `session["task_specs"][i]["action_schema"]`.
 
 ## Choose a deployment
 

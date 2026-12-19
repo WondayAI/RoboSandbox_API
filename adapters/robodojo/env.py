@@ -929,14 +929,10 @@ class RoboDojoEnv(BaseEnv):
         self._action_spec = spec["metadata"]["action_spec"]
         self._physics_dt = spec["metadata"]["physics_dt_s"]
         return {
-            "task_names": [task_name] * num_envs,
-            "is_heterogeneous": False,
             "num_envs": num_envs,
-            "action_type": action_type,
             "max_steps_per_env": [self._max_steps] * num_envs,
             "auto_reset": False,
-            "supports_independent_reset": False,
-            "task_spec": spec,
+            "task_specs": [dict(spec) for _ in range(num_envs)],
         }
 
     def _on_close_session(self, session_id: str) -> dict[str, Any]:
@@ -982,22 +978,11 @@ class RoboDojoEnv(BaseEnv):
         with self._obs_lock:
             self._obs_snapshot = (obs_list, list(self._step_counts), list(self._dones))
 
-        result: dict[str, Any] = {
-            "is_partial": False,
-            "env_ids": full_ids,
-            "task_names": [self._task_name] * self._num_envs,
-            "max_steps_per_env": [self._max_steps] * self._num_envs,
+        return {
             "seeds": seeds,
-            "instructions": [o["instruction"] for o in obs_list],
+            "max_steps_per_env": [self._max_steps] * self._num_envs,
             "observations": obs_list,
-            "infos": [
-                ({"layout_id": layout_ids[i]} if layout_ids is not None else {})
-                for i in range(self._num_envs)
-            ],
         }
-        if layout_ids is not None:
-            result["layout_ids"] = layout_ids
-        return result
 
     def _observation(self, raw: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
         return robodojo_obs_to_v2(
@@ -1035,7 +1020,7 @@ class RoboDojoEnv(BaseEnv):
         active_ids: list[int] = []
         active_actions: list[dict[str, dict[str, np.ndarray]]] = []
         for idx, raw_act in enumerate(actions):
-            if self._dones[idx]:
+            if self._dones[idx] or self.is_cancel_requested(idx):
                 continue
             active_actions.append(check_action(raw_act, self._action_spec))
             active_ids.append(idx)
@@ -1056,64 +1041,29 @@ class RoboDojoEnv(BaseEnv):
             raw_rewards = [1.0 if s else 0.0 for s in self._successes]
             raw_progress = list(self._prev_progress)
 
-        rewards: list[float] = []
-        terminated: list[bool] = []
-        truncated: list[bool] = []
-        reasons: list[str | None] = []
-        breakdowns: list[dict[str, Any]] = []
-
         for idx in range(self._num_envs):
             was_done = self._dones[idx]
-            if not was_done:
-                self._step_counts[idx] += 1
-                goal_ok = bool(raw_rewards[idx] > 1.0 - 1e-3)
-                prog = float(raw_progress[idx]) if raw_progress is not None else float(goal_ok)
-                if goal_ok:
-                    self._successes[idx] = True
-                at_limit = self._step_counts[idx] >= self._max_steps
-                trunc = (not self._successes[idx]) and at_limit
-                # Success is latched; an eval slot keeps running until its step limit.
-                self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
-                r = self._compute_step_reward(idx, goal_ok, prog)
-            else:
-                goal_ok = self._successes[idx]
-                prog = self._prev_progress[idx]
-                trunc = not goal_ok
-                r = 0.0
-
-            reason = (
-                ("success" if self._successes[idx] else "timeout") if self._dones[idx] else None
-            )
-            rewards.append(r)
-            terminated.append(self._successes[idx] and self._dones[idx])
-            truncated.append(trunc)
-            reasons.append(reason)
-            breakdowns.append(
-                {
-                    "total": 1.0 if self._successes[idx] else 0.0,
-                    "success": self._successes[idx],
-                    "goal_success": self._successes[idx],
-                    "progress": prog,
-                    "task_name": self._task_name,
-                    "mode": self._reward_mode,
-                    "terminal_reason": reason,
-                }
-            )
+            if self.is_cancel_requested(idx):
+                continue
+            if was_done:
+                continue
+            self._step_counts[idx] += 1
+            goal_ok = bool(raw_rewards[idx] > 1.0 - 1e-3)
+            prog = float(raw_progress[idx]) if raw_progress is not None else float(goal_ok)
+            if goal_ok:
+                self._successes[idx] = True
+            at_limit = self._step_counts[idx] >= self._max_steps
+            # Success is latched. An eval slot keeps running until its step limit.
+            self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
+            self._compute_step_reward(idx, goal_ok, prog)
 
         with self._obs_lock:
             self._obs_snapshot = (obs_list, list(self._step_counts), list(self._dones))
 
         return {
-            "task_names": [self._task_name] * self._num_envs,
             "step_counts": list(self._step_counts),
             "observations": obs_list,
-            "rewards": rewards,
-            "terminated": terminated,
-            "truncated": truncated,
             "dones": list(self._dones),
-            "terminal_reasons": reasons,
-            "reward_breakdown": breakdowns,
-            "infos": [{} for _ in range(self._num_envs)],
         }
 
     def _on_step_chunk(
@@ -1122,7 +1072,6 @@ class RoboDojoEnv(BaseEnv):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
         if (
             not isinstance(action_chunks, (list, tuple))
@@ -1135,59 +1084,27 @@ class RoboDojoEnv(BaseEnv):
         chunk_len = len(action_chunks[0])
         if chunk_len < 1 or any(len(c) != chunk_len for c in action_chunks):
             raise SandboxError(ErrorCode.INVALID_ACTION, "all per-env chunks must share chunk_len >= 1")
-        per_step = [[action_chunks[i][k] for i in range(self._num_envs)] for k in range(chunk_len)]
-
-        chunk_rewards = [0.0] * self._num_envs
-        executed = [0] * self._num_envs
+        before = list(self._step_counts)
+        last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
-        inter_obs: list[list[dict[str, Any]]] = []
-        last_res: dict[str, Any] = {}
-        for step_actions in per_step:
-            if all(self._dones):
-                break
-            if self.is_cancel_requested():
-                cancelled = True
-                break
-            pre_dones = list(self._dones)
-            last_res = self._on_step(session_id, step_actions, batch_id=batch_id)
-            for i in range(self._num_envs):
-                if not pre_dones[i]:
-                    executed[i] += 1
-                    chunk_rewards[i] += float(last_res["rewards"][i])
-            if return_intermediate_obs:
-                inter_obs.append(last_res["observations"])
-
-        if not last_res:
-            if cancelled:
-                with self._obs_lock:
-                    obs = (
-                        list(self._obs_snapshot[0])
-                        if self._obs_snapshot is not None
-                        else [None] * self._num_envs
-                    )
-                last_res = {
-                    "task_names": [self._task_name] * self._num_envs,
-                    "step_counts": list(self._step_counts),
-                    "observations": obs,
-                    "rewards": [0.0] * self._num_envs,
-                    "terminated": list(self._successes),
-                    "truncated": [False] * self._num_envs,
-                    "dones": list(self._dones),
-                    "terminal_reasons": [None] * self._num_envs,
-                    "reward_breakdown": [
-                        {"total": 0.0, "success": self._successes[i]}
-                        for i in range(self._num_envs)
-                    ],
-                    "infos": [{} for _ in range(self._num_envs)],
-                }
-            else:
-                last_res = self._on_step(session_id, [None] * self._num_envs, batch_id=batch_id)
-        last_res["executed_steps"] = executed
-        last_res["chunk_rewards"] = chunk_rewards
-        if cancelled:
-            last_res["cancelled"] = True
-        if return_intermediate_obs:
-            last_res["intermediate_observations"] = inter_obs
+        for actions in zip(*action_chunks):
+            self._capture_cancel_boundary(self._num_envs)
+            try:
+                if any(
+                    not self._dones[i] and self.is_cancel_requested(i)
+                    for i in range(self._num_envs)
+                ):
+                    cancelled = True
+                if all(
+                    self._dones[i] or self.is_cancel_requested(i)
+                    for i in range(self._num_envs)
+                ):
+                    break
+                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+            finally:
+                self._clear_cancel_boundary()
+        last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
+        last_res["cancelled"] = cancelled
         return last_res
 
     def _on_observe(
@@ -1206,14 +1123,9 @@ class RoboDojoEnv(BaseEnv):
             counts = [snap_counts[i] for i in ids]
             dones = [snap_dones[i] for i in ids]
         return {
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "env_ids": ids,
-            "task_names": [self._task_name] * len(ids),
             "step_counts": counts,
             "dones": dones,
             "observations": obs,
-            "timestamp_ns": time.time_ns(),
         }
 
     def _on_score(
@@ -1232,16 +1144,20 @@ class RoboDojoEnv(BaseEnv):
                 scores[i] = 1.0 if self._successes[i] else (
                     float(raw_scores[i]) if raw_scores is not None else 0.0
                 )
-        reasons = [
-            "success" if self._successes[i] else ("timeout" if self._dones[i] else None)
-            for i in range(self._num_envs)
-        ]
         return {
             "scores": scores,
             "goal_success": list(self._successes),
             "dones": list(self._dones),
-            "terminal_reasons": reasons,
             "step_counts": list(self._step_counts),
+            "reward_breakdown": [
+                {
+                    "total": score,
+                    "progress": self._prev_progress[i],
+                    "success": self._successes[i],
+                    "goal_success": self._successes[i],
+                }
+                for i, score in enumerate(scores)
+            ],
         }
 
     def _on_finish(

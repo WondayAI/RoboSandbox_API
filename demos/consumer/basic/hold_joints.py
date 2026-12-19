@@ -19,13 +19,14 @@ def main():
     with open_source(DemoSourceRobotEnv) as env:
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
         try:
-            obs = env.reset(seeds=[42])["observations"][0]
+            env.reset(seeds=[42])
+            obs = env.observe()["observations"][0]
             print(obs["instruction"])
             while True:
                 result = env.step([policy(obs, env.action_spec)])
                 if result["dones"][0]:
                     break
-                obs = result["observations"][0]
+                obs = env.observe()["observations"][0]
             print("Scores", env.finish()["scores"])
         finally:
             env.close_session()

@@ -226,7 +226,7 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
             for hidden in ("create_session", "reset(", "finish(", "describe_task", "`intrinsics` [3, 3]"):
                 assert hidden not in link_doc
             assert "`get_obs(env_ids=None)`" in link_doc and "`step(actions)`" in link_doc
-            assert "| `observe(env_ids=None)` | if supported |" in link_doc
+            assert "| `observe(env_ids=None)` | yes |" in link_doc
         with exam_view(env=env, sensors=SensorConfig(calibration=True)) as view:
             assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_base_cam`" in view.get_doc()
             robot = view.get_robot_description(slot=1)
@@ -371,7 +371,6 @@ def test_wondersim_frames_report_extrinsics_like_the_format():
     plain = {"state": {}, "vision": {"cam_head": {"extrinsics": pose}}}
     result = normalize_frames({
         "observations": [legacy, scene, shared, plain],
-        "intermediate_observations": [[legacy]],
         "infos": [{"final_observation": legacy, "seed": 1}, {}],
     })
     converted, dropped, kept, untouched = result["observations"]
@@ -393,8 +392,7 @@ def test_wondersim_frames_report_extrinsics_like_the_format():
     assert kept["metadata"] == shared["metadata"]
     assert untouched is plain
     final = result["infos"][0]["final_observation"]
-    for again in (result["intermediate_observations"][0][0], final):
-        np.testing.assert_allclose(again["vision"]["cam_head"]["extrinsics"], opencv)
+    np.testing.assert_allclose(final["vision"]["cam_head"]["extrinsics"], opencv)
     assert result["infos"][0]["seed"] == 1 and result["infos"][1] == {}
 
 

@@ -16,7 +16,8 @@ if __name__ == "__main__":
         print("Tasks", env.capabilities()["task_ids"])
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=1)
         try:
-            obs = env.reset(seeds=[42])["observations"][0]
+            env.reset(seeds=[42])
+            obs = env.observe()["observations"][0]
             env.step([hold_action(obs, env.action_spec)])
             print("Scores", env.finish()["scores"])
         finally:

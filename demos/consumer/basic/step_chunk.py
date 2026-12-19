@@ -1,4 +1,4 @@
-"""Send a sequence of actions to one slot and read the resulting snapshot."""
+"""Send a sequence of actions to one slot and read the execution counts."""
 
 import sys
 from pathlib import Path
@@ -12,12 +12,13 @@ if __name__ == "__main__":
     with open_source(DemoSourceRobotEnv) as env:
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
         try:
-            obs = env.reset(seeds=[42])["observations"][0]
+            env.reset(seeds=[42])
+            obs = env.observe()["observations"][0]
             hold = hold_action(obs, env.action_spec)
             # Outer list indexes slots, inner list indexes time.
             result = env.step_chunk([[hold, hold, hold]])
             print("Executed steps", result["executed_steps"])
-            print("Current steps", env.observe()["step_counts"])
+            print("Current steps", result["step_counts"])
             print("Scores", env.finish()["scores"])
         finally:
             env.close_session()

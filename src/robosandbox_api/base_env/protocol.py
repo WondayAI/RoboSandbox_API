@@ -116,7 +116,6 @@ class SandboxEnv(Protocol):
         self,
         action_chunks: Any,
         *,
-        return_intermediate_obs: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> StepChunkResult: ...
@@ -124,6 +123,7 @@ class SandboxEnv(Protocol):
     def cancel_chunk(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> CancelChunkResult: ...
@@ -240,7 +240,6 @@ class AsyncSandboxEnv(Protocol):
         self,
         action_chunks: Any,
         *,
-        return_intermediate_obs: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> StepChunkResult: ...
@@ -248,6 +247,7 @@ class AsyncSandboxEnv(Protocol):
     async def cancel_chunk(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> CancelChunkResult: ...

@@ -6,7 +6,7 @@ import threading
 
 from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.types import clone_data
+from ..base_env.types import ObserveResult, StepChunkResult, StepResult, clone_data
 from ..data_format import robot_description
 from .grants import SessionAuth
 from .local import Local
@@ -25,7 +25,7 @@ class _Snapshot:
 
     def _update(self, result):
         with self._lock:
-            for key in ("observations", "dones", "step_counts"):
+            for key in ("dones", "step_counts"):
                 if key in result:
                     self._data[key] = clone_data(result[key])
         return result
@@ -70,7 +70,7 @@ class _Snapshot:
             return [i for i, done in enumerate(self._data["dones"]) if not done]
 
     def get_obs(self, env_ids=None):
-        """Copy the last delivered public observations without an RPC."""
+        """Copy the initial frames without an RPC."""
         self._check_open()
         with self._lock:
             observations = self._data["observations"]
@@ -112,23 +112,17 @@ class SessionLink(_Snapshot):
         self._check_open()
         return self._transport.call(method, payload)
 
-    def observe(self, env_ids=None):
+    def observe(self, env_ids=None) -> ObserveResult:
         return self._call("observe", env_ids=env_ids)
 
-    def step(self, actions):
+    def step(self, actions) -> StepResult:
         return self._update(self._call("step", actions=actions))
 
-    def step_chunk(self, action_chunks, *, return_intermediate_obs=False):
-        return self._update(
-            self._call(
-                "step_chunk",
-                action_chunks=action_chunks,
-                return_intermediate_obs=return_intermediate_obs,
-            )
-        )
+    def step_chunk(self, action_chunks) -> StepChunkResult:
+        return self._update(self._call("step_chunk", action_chunks=action_chunks))
 
-    def cancel_chunk(self):
-        return self._call("cancel_chunk")
+    def cancel_chunk(self, env_ids=None):
+        return self._call("cancel_chunk", env_ids=env_ids)
 
     def close(self):
         if not self._closed:
@@ -148,23 +142,17 @@ class AsyncSessionLink(_Snapshot):
         self._check_open()
         return await self._transport.call_async(method, payload)
 
-    async def observe(self, env_ids=None):
+    async def observe(self, env_ids=None) -> ObserveResult:
         return await self._call("observe", env_ids=env_ids)
 
-    async def step(self, actions):
+    async def step(self, actions) -> StepResult:
         return self._update(await self._call("step", actions=actions))
 
-    async def step_chunk(self, action_chunks, *, return_intermediate_obs=False):
-        return self._update(
-            await self._call(
-                "step_chunk",
-                action_chunks=action_chunks,
-                return_intermediate_obs=return_intermediate_obs,
-            )
-        )
+    async def step_chunk(self, action_chunks) -> StepChunkResult:
+        return self._update(await self._call("step_chunk", action_chunks=action_chunks))
 
-    async def cancel_chunk(self):
-        return await self._call("cancel_chunk")
+    async def cancel_chunk(self, env_ids=None):
+        return await self._call("cancel_chunk", env_ids=env_ids)
 
     async def close(self):
         if not self._closed:

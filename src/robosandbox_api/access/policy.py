@@ -21,7 +21,7 @@ reach a link.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -59,7 +59,7 @@ _CAMERA_KEYS = frozenset(
 )
 _DISTORTION_KEYS = frozenset({"distortion_model", "distortion_coefficients"})
 _RESULT_KEYS = frozenset({
-    "task_names", "instructions", "env_ids", "step_counts", "dones", "executed_steps",
+    "task_names", "instructions", "env_ids", "step_counts", "dones", "executed", "executed_steps",
     "cancelled", "ok", "timestamp_ns",
 })
 
@@ -69,14 +69,13 @@ class ObservationPolicy:
 
     def __init__(self, config):
         self.specs = config.get("task_specs") or ()
-        self.default_spec = config.get("task_spec") or {}
         self.mobile_slots: set[int] = set()
 
     def spec(self, slot):
         if self.specs:
             # Never apply another slot's declarations.
             return self.specs[slot] if 0 <= slot < len(self.specs) else None
-        return self.default_spec
+        return None
 
     def mobile(self, slot, spec, obs=None):
         metadata = spec.get("metadata") or {}
@@ -98,11 +97,16 @@ class ObservationPolicy:
 
 
 def public_result(
-    data: Mapping[str, Any], sensors: dict[str, bool], policy: ObservationPolicy | None = None
+    data: Mapping[str, Any],
+    sensors: dict[str, bool],
+    policy: ObservationPolicy | None = None,
+    *,
+    env_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Allowlist every level, including chunk frames and terminal snapshots."""
+    """Allowlist every level, including terminal snapshots."""
     policy = policy or ObservationPolicy({})
-    env_ids = data.get("env_ids")
+    if env_ids is None:
+        env_ids = data.get("env_ids")
 
     def project(i, obs):
         # Subset observations can arrive in a different order from task_specs.
@@ -112,11 +116,6 @@ def public_result(
     result = _leaves(data, _RESULT_KEYS)
     if "observations" in data:
         result["observations"] = [project(i, obs) for i, obs in enumerate(data["observations"])]
-    if "intermediate_observations" in data:
-        result["intermediate_observations"] = [
-            [project(i, obs) for i, obs in enumerate(batch)]
-            for batch in data["intermediate_observations"]
-        ]
     if "infos" in data:
         result["infos"] = [
             {"final_observation": project(i, info["final_observation"])}
@@ -138,9 +137,9 @@ def initial_data(snapshot, config, sensors, policy=None):
         for slot, spec in enumerate(session_task_specs(config))
     ]
     result["task_specs"] = specs
-    result["action_type"] = config.get("action_type")
+    result["action_type"] = specs[0].get("action_type") if specs else None
     result["action_spec"] = session_action_spec(specs)
-    result.setdefault("task_names", list(config.get("task_names", [])))
+    result.setdefault("task_names", [spec.get("task_name", "") for spec in specs])
     result.setdefault("instructions", [obs.get("instruction", "") for obs in observations])
     return result
 

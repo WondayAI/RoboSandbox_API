@@ -578,14 +578,10 @@ class RoboTwinEnv(BaseEnv):
         spec["max_steps"] = self._max_steps
         self._action_spec = spec["metadata"]["action_spec"]
         return {
-            "task_names": [task_name],
-            "is_heterogeneous": False,
             "num_envs": 1,
-            "action_type": action_type,
             "max_steps_per_env": [self._max_steps],
             "auto_reset": False,
-            "supports_independent_reset": False,
-            "task_spec": spec,
+            "task_specs": [spec],
         }
 
     def _on_close_session(self, session_id: str) -> dict[str, Any]:
@@ -668,14 +664,9 @@ class RoboTwinEnv(BaseEnv):
             self._obs_snapshot = (obs, 0, False)
 
         return {
-            "is_partial": False,
-            "env_ids": [0],
-            "task_names": [self._task_name],
-            "max_steps_per_env": [self._max_steps],
             "seeds": [self._actual_seed],
-            "instructions": [self._instruction],
+            "max_steps_per_env": [self._max_steps],
             "observations": [obs],
-            "infos": [{"actual_seed": self._actual_seed, "step_lim": self._max_steps}],
         }
 
     def _on_step(
@@ -693,16 +684,9 @@ class RoboTwinEnv(BaseEnv):
             with self._obs_lock:
                 obs = self._obs_snapshot[0] if self._obs_snapshot is not None else None
             return {
-                "task_names": [self._task_name],
                 "step_counts": [self._step_count],
                 "observations": [obs],
-                "rewards": [0.0],
-                "terminated": [self._success],
-                "truncated": [not self._success],
                 "dones": [True],
-                "terminal_reasons": ["success" if self._success else "timeout"],
-                "reward_breakdown": [{"total": float(self._success), "success": self._success}],
-                "infos": [{}],
             }
 
         flat_action = action_to_robotwin_flat(
@@ -719,35 +703,16 @@ class RoboTwinEnv(BaseEnv):
 
         self._step_count += 1
         at_limit = self._step_count >= self._max_steps
-        truncated = (not self._success) and at_limit
         self._done = (self._success and self._terminate_on_success) or at_limit
-        reward = 1.0 if self._success else 0.0
-        reason = ("success" if self._success else "timeout") if self._done else None
 
         obs = self._observation(raw_obs, action_ns)
         with self._obs_lock:
             self._obs_snapshot = (obs, self._step_count, self._done)
 
         return {
-            "task_names": [self._task_name],
             "step_counts": [self._step_count],
             "observations": [obs],
-            "rewards": [reward],
-            "terminated": [self._success and self._done],
-            "truncated": [truncated],
             "dones": [self._done],
-            "terminal_reasons": [reason],
-            "reward_breakdown": [
-                {
-                    "total": reward,
-                    "success": self._success,
-                    "goal_success": self._success,
-                    "progress": reward,
-                    "task_name": self._task_name,
-                    "terminal_reason": reason,
-                }
-            ],
-            "infos": [{}],
         }
 
     def _observation(self, raw_obs: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
@@ -801,7 +766,6 @@ class RoboTwinEnv(BaseEnv):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(action_chunks, list) or len(action_chunks) != 1:
             raise SandboxError(
@@ -810,49 +774,19 @@ class RoboTwinEnv(BaseEnv):
         seq = action_chunks[0]
         if not isinstance(seq, (list, tuple)) or not seq:
             raise SandboxError(ErrorCode.INVALID_ACTION, "action chunk must be a non-empty list of actions")
-        steps = list(seq)
-
-        total_reward = 0.0
         executed = 0
         cancelled = False
-        inter_obs: list[list[dict[str, Any]]] = []
-        last_res: dict[str, Any] = {}
-        for act in steps:
+        last_res: dict[str, Any] = {"step_counts": [self._step_count], "dones": [self._done]}
+        for act in seq:
             if self._done:
                 break
-            if self.is_cancel_requested():
+            if self.is_cancel_requested(0):
                 cancelled = True
                 break
             last_res = self._on_step(session_id, [act], batch_id=batch_id)
-            total_reward += float(last_res["rewards"][0])
             executed += 1
-            if return_intermediate_obs:
-                inter_obs.append(last_res["observations"])
-
-        if executed == 0:
-            if cancelled:
-                with self._obs_lock:
-                    obs = self._obs_snapshot[0] if self._obs_snapshot is not None else None
-                last_res = {
-                    "task_names": [self._task_name],
-                    "step_counts": [self._step_count],
-                    "observations": [obs],
-                    "rewards": [0.0],
-                    "terminated": [self._success],
-                    "truncated": [False],
-                    "dones": [self._done],
-                    "terminal_reasons": [None],
-                    "reward_breakdown": [{"total": 0.0, "success": self._success}],
-                    "infos": [{}],
-                }
-            else:
-                last_res = self._on_step(session_id, [None], batch_id=batch_id)
         last_res["executed_steps"] = [executed]
-        last_res["chunk_rewards"] = [total_reward]
-        if cancelled:
-            last_res["cancelled"] = True
-        if return_intermediate_obs:
-            last_res["intermediate_observations"] = inter_obs
+        last_res["cancelled"] = cancelled
         return last_res
 
     def _on_observe(
@@ -871,14 +805,9 @@ class RoboTwinEnv(BaseEnv):
                 raise SandboxError(ErrorCode.STALE_EPISODE, "reset() must be called before observe()")
             obs, step_count, done = self._obs_snapshot
         return {
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "env_ids": [0],
-            "task_names": [self._task_name],
             "step_counts": [step_count],
             "dones": [done],
             "observations": [obs],
-            "timestamp_ns": time.time_ns(),
         }
 
     def _on_score(
@@ -893,17 +822,19 @@ class RoboTwinEnv(BaseEnv):
             if callable(check_fn):
                 self._success = bool(self._success or check_fn())
         score = 1.0 if self._success else 0.0
-        reason = "success" if self._success else ("timeout" if self._done else None)
-        take_action_cnt = int(getattr(self._native_env, "take_action_cnt", self._step_count))
         return {
             "scores": [score],
             "goal_success": [self._success],
             "dones": [self._done],
-            "terminal_reasons": [reason],
             "step_counts": [self._step_count],
-            "actual_seed": self._actual_seed,
-            "step_lim": self._max_steps,
-            "take_action_cnt": take_action_cnt,
+            "reward_breakdown": [
+                {
+                    "total": score,
+                    "progress": score,
+                    "success": self._success,
+                    "goal_success": self._success,
+                }
+            ],
         }
 
     def _on_finish(

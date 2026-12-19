@@ -147,8 +147,10 @@ class FakeRobotEnv(BaseEnv):
         self._max_steps = int(raw_max) if isinstance(raw_max, int) else 5
         self._image_encoding = str(params.get("image_encoding", "raw"))
         return {
-            "task_names": list(self._task_names),
-            "is_heterogeneous": len(set(self._task_names)) > 1,
+            "task_specs": [
+                self.describe_task(name, params.get("env_cfg_type"), action_type=params["action_type"])
+                for name in self._task_names
+            ],
             "num_envs": n,
             "max_steps_per_env": [self._max_steps] * n,
         }
@@ -199,9 +201,7 @@ class FakeRobotEnv(BaseEnv):
         return {
             "is_partial": is_partial,
             "env_ids": env_ids,
-            "task_names": [self._task_names[i] for i in env_ids],
             "seeds": [self._seeds[i] for i in env_ids],
-            "instructions": [f"Complete {self._task_names[i]}" for i in env_ids],
             "observations": obs_subset,
         }
 
@@ -218,36 +218,24 @@ class FakeRobotEnv(BaseEnv):
         if self._step_delay_s > 0:
             time.sleep(self._step_delay_s)
 
-        rewards: list[float] = []
-        breakdowns: list[dict[str, Any]] = []
-        infos: list[dict[str, Any]] = []
         for i, act in enumerate(actions):
+            if self.is_cancel_requested(i):
+                continue
             if not self._dones[i]:
                 if act is None:
                     raise SandboxError(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
                 self._step_counts[i] += 1
                 if self._step_counts[i] >= self._max_steps:
                     self._dones[i] = True
-                rewards.append(1.0 / self._max_steps)
-            else:
-                rewards.append(0.0)
-            breakdowns.append({"progress": self._step_counts[i] / self._max_steps})
-            infos.append({"slot": i, "reward_breakdown": {"secret": 1.0}})
 
         with self._state_lock:
             self._latest_obs = [self._build_obs(i) for i in range(n)]
             obs = list(self._latest_obs)
 
         return {
-            "task_names": list(self._task_names),
             "step_counts": list(self._step_counts),
             "observations": obs,
-            "rewards": rewards,
-            "terminated": list(self._dones),
-            "truncated": [False] * n,
             "dones": list(self._dones),
-            "reward_breakdown": breakdowns,
-            "infos": infos,
         }
 
     def _on_step_chunk(
@@ -256,48 +244,36 @@ class FakeRobotEnv(BaseEnv):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
         n = len(self._task_names)
         if not isinstance(action_chunks, list) or len(action_chunks) != n:
             raise SandboxError(ErrorCode.INVALID_ACTION, "invalid action_chunks")
-        chunk_len = len(action_chunks[0])
-        inter_obs: list[list[dict[str, Any]]] = []
-        total_rewards = [0.0] * n
-        executed = 0
+        if not all(
+            isinstance(seq, (list, tuple)) and seq and len(seq) == len(action_chunks[0])
+            for seq in action_chunks
+        ):
+            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must be nonempty and equally long")
+        before = list(self._step_counts)
+        last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
-        last_res: dict[str, Any] = {}
-        for k in range(chunk_len):
-            if self.is_cancel_requested():
-                cancelled = True
-                break
-            step_actions = [action_chunks[i][k] for i in range(n)]
-            last_res = self._on_step(session_id, step_actions, batch_id=batch_id)
-            for i, r in enumerate(last_res["rewards"]):
-                total_rewards[i] += r
-            executed += 1
-            if return_intermediate_obs:
-                inter_obs.append(last_res["observations"])
-        if not last_res:
-            with self._state_lock:
-                obs = list(self._latest_obs)
-            last_res = {
-                "task_names": list(self._task_names),
-                "step_counts": list(self._step_counts),
-                "observations": obs,
-                "rewards": [0.0] * n,
-                "terminated": list(self._dones),
-                "truncated": [False] * n,
-                "dones": list(self._dones),
-                "reward_breakdown": [{"progress": self._step_counts[i] / self._max_steps} for i in range(n)],
-                "infos": [{"slot": i} for i in range(n)],
-            }
-        last_res["executed_steps"] = [executed] * n
-        last_res["chunk_rewards"] = total_rewards
-        if cancelled:
-            last_res["cancelled"] = True
-        if return_intermediate_obs:
-            last_res["intermediate_observations"] = inter_obs
+        for actions in zip(*action_chunks):
+            self._capture_cancel_boundary(n)
+            try:
+                if any(
+                    not self._dones[i] and self.is_cancel_requested(i)
+                    for i in range(n)
+                ):
+                    cancelled = True
+                if all(
+                    self._dones[i] or self.is_cancel_requested(i)
+                    for i in range(n)
+                ):
+                    break
+                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+            finally:
+                self._clear_cancel_boundary()
+        last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
+        last_res["cancelled"] = cancelled
         return last_res
 
     def _on_observe(
@@ -314,13 +290,9 @@ class FakeRobotEnv(BaseEnv):
             counts = [self._step_counts[i] for i in ids]
             dones = [self._dones[i] for i in ids]
         return {
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "env_ids": ids,
             "step_counts": counts,
             "dones": dones,
             "observations": obs,
-            "rewards": [0.5] * len(ids),  # Deliberately injected to verify eval stripping!
         }
 
     def _on_score(
@@ -336,6 +308,15 @@ class FakeRobotEnv(BaseEnv):
             "goal_success": [s >= 1.0 for s in scores],
             "dones": list(self._dones),
             "step_counts": list(self._step_counts),
+            "reward_breakdown": [
+                {
+                    "total": score,
+                    "progress": float(count) / float(self._max_steps),
+                    "success": count >= self._max_steps,
+                    "goal_success": count >= self._max_steps,
+                }
+                for score, count in zip(scores, self._step_counts)
+            ],
         }
 
     def _on_finish(

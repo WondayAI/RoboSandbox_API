@@ -48,13 +48,14 @@ async def run_async_rl_sample(
             max_steps=3,
             force=True,
         )
-        rst = await env.reset(seeds=[201, 202])
-        res = await env.step(hold_all(env, rst["observations"]))
-        cam_name, cam = next(iter((res["observations"][0].get("vision") or {}).items()))
+        await env.reset(seeds=[201, 202])
+        initial = await env.observe()
+        res = await env.step(hold_all(env, initial["observations"]))
+        cam_name, cam = next(iter((initial["observations"][0].get("vision") or {}).items()))
         img = cam["color"]
         print(
             f"[AsyncRL] session={sess['session_id']} cam={cam_name} decoded_rgb_shape={img.shape} "
-            f"rewards={res.get('rewards')}"
+            f"executed={res['executed']}"
         )
         await env.finish()
         await env.close_session()

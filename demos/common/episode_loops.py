@@ -32,7 +32,7 @@ def run_rl_rollout(
     image_encoding: str = "raw",
     max_steps: int = 4,
 ) -> dict[str, Any]:
-    """RL training consumer (control connection): receives rewards, supports chunk & partial reset."""
+    """RL training consumer (control connection): step, action chunk and partial reset."""
     caps = env.capabilities()
     print(f"[RL] capabilities: tasks={caps.get('task_ids')}, observe={caps.get('supports_observe')}")
 
@@ -47,28 +47,30 @@ def run_rl_rollout(
         force=True,
     )
     n = int(sess["num_envs"])
-    print(f"[RL] session={sess['session_id']} num_envs={n} tasks={sess['task_names']}")
+    names = [spec["task_name"] for spec in sess["task_specs"]]
+    print(f"[RL] session={sess['session_id']} num_envs={n} tasks={names}")
 
-    rst = env.reset(seeds=[100 + i for i in range(n)])
-    obs_list = rst["observations"]
+    env.reset(seeds=[100 + i for i in range(n)])
+    obs_list = env.observe()["observations"]
 
     # 1) Single-step rollout
-    step_res = env.step(hold_all(env, obs_list))
-    print(f"[RL] step 1: step_counts={step_res['step_counts']} rewards={step_res.get('rewards')}")
+    actions = hold_all(env, obs_list)
+    step_res = env.step(actions)
+    print(f"[RL] step 1: step_counts={step_res['step_counts']} executed={step_res['executed']}")
 
     # 2) Action-chunk rollout (when supported by backend)
     if caps.get("supports_action_chunk"):
-        chunks = [[action, action] for action in hold_all(env, step_res["observations"])]
-        chunk_res = env.step_chunk(chunks, return_intermediate_obs=False)
+        chunks = [[action, action] for action in actions]
+        chunk_res = env.step_chunk(chunks)
         print(
             f"[RL] step_chunk(2): step_counts={chunk_res['step_counts']} "
-            f"chunk_rewards={chunk_res.get('chunk_rewards')}"
+            f"executed_steps={chunk_res['executed_steps']} cancelled={chunk_res['cancelled']}"
         )
 
     # 3) Partial slot reset on slot 0 (when supported by backend)
     if caps.get("supports_independent_reset") and n > 1:
         pr = env.reset(env_ids=[0], seeds=[500])
-        print(f"[RL] partial reset env_ids={pr['env_ids']} returned_obs={len(pr['observations'])}")
+        print(f"[RL] partial reset of slot 0: seeds={pr['seeds']}")
 
     fin = env.finish()
     print(f"[RL] finish: scores={fin.get('scores')} summary={fin.get('summary')}")
@@ -85,9 +87,10 @@ def run_policy_with_isolated_view(policy_env: SessionLink) -> None:
     )
 
     while not policy_env.is_done:
-        res = policy_env.step(hold_all(policy_env, policy_env.get_obs()))
+        res = policy_env.step(hold_all(policy_env, obs_list))
         assert "rewards" not in res, "exam links must never leak rewards"
         assert "reward_breakdown" not in res, "exam links must never leak reward_breakdown"
+        obs_list = policy_env.observe()["observations"]
 
     print(f"[Policy] finished episode loop, final step_counts={policy_env.step_counts}")
 

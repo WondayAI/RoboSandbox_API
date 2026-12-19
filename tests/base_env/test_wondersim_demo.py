@@ -169,7 +169,7 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
         env.capabilities.return_value = {"task_ids": [TRACE["task_name"]]}
         env.describe_task.return_value = SAMPLE_SPEC
         env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
-        env.reset.return_value = {"observations": [{"state": HOLD_STATE}]}
+        env.observe.return_value = {"observations": [{"state": HOLD_STATE}]}
         env.step.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
         env.finish.return_value = {"scores": [0.25], "goal_success": [False], "step_counts": [1]}
         with pytest.raises(SystemExit) as result:
@@ -195,7 +195,7 @@ def test_cleanup_only_after_session_creation():
     env.close_session.assert_not_called()
 
     env.create_session.side_effect = None
-    env.reset.return_value = {"observations": [{"state": "initial"}]}
+    env.observe.return_value = {"observations": [{"state": "initial"}]}
     env.step.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
     policy = Mock(return_value={"right_ee": {"joint_state": [1.0]}})
     with pytest.raises(SandboxError, match="simulation timeout"):

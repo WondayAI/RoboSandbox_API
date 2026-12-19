@@ -32,6 +32,7 @@ health() / capabilities() / describe_task()      inspect before reserving slots
 get_doc() / get_robot_description()              read the formats, calls and robot
 create_session()                                 reserve slots
     reset()                                      start a batch
+    observe()                                    read the initial frames
         step() / step_chunk()                    advance the robots
         observe() / score()                      inspect without advancing
     finish() or abort()                          end the batch
@@ -45,10 +46,10 @@ A **session** reserves slots. A **slot** runs one copy of a task. An **episode**
 | Identifier | Where to read it | How to use it |
 | --- | --- | --- |
 | `session_id: str` | `create_session()` or `env.session_id` | Select the active reservation. Omit it to use the current session. |
-| `batch_id: str` | `reset()` | Pass it to guard against acting on a different batch. Omit it to use the current batch. A partial reset can reuse it. |
+| `batch_id: str` | `score()` or the RPC client’s `batch_id` | Pass it to guard against acting on a different batch. Omit it to use the current batch. A partial reset can reuse it. |
 | `episode_id: str` | `reset()` | Identifies this reset, even when the batch ID is reused. Every reset invalidates previous session links. Public `BaseEnv` methods take no `episode_id` argument. |
 
-**Reading the signatures.** The signatures omit `self`. Parameters after `*` are keyword-only. In hooks, `session_id` is the resolved string and `batch_id` is a string when a batch is active. Hooks return ordinary dictionaries unless specified otherwise. The [Python result types](../src/robosandbox_api/base_env/types.py) use `TypedDict(total=False)`. The tables distinguish Provider fields from values supplied by `BaseEnv`. Check optional keys with `.get()`.
+**Reading the signatures.** The signatures omit `self`. Parameters after `*` are keyword-only. In hooks, `session_id` is the resolved string and `batch_id` is a string when a batch is active. Hooks return ordinary dictionaries unless specified otherwise. The [Python result types](../src/robosandbox_api/base_env/types.py) use `TypedDict`. Every field of `CreateSessionResult`, `ResetResult`, `ObserveResult`, `StepResult`, `StepChunkResult` and `ScoreResult` is required. The tables distinguish Provider fields from values supplied by `BaseEnv`. Check optional keys with `.get()`.
 
 This reference describes the full environment. [Candidate access](#candidate-access) exposes a smaller set of operations and fields. The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) also defines the client interface for RPC and Docker. Hook behavior here refers to local `BaseEnv`.
 
@@ -60,8 +61,8 @@ Let `N` be the number of slots, `M` the number selected by a reset or observatio
 | --- | --- | --- |
 | `step(actions)` | `actions[slot]` | `[a, b]` sends one action to each of two slots. |
 | `step_chunk(action_chunks)` | `action_chunks[slot][time]` | `[[a0, a1, a2], [b0, b1, b2]]` sends three steps to each slot. |
-| `intermediate_observations` | `[time][slot]` | `[2][1]` is the frame for slot 1 after the third step. |
-| `reset(env_ids=[2, 0])` or `observe(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `step` still uses all `N` slots in session order. |
+| `reset(env_ids=[2, 0])` | `max_steps_per_env[position]`, `seeds[position]` when available | Slot 2 followed by slot 0. |
+| `observe(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `step` still uses all `N` slots in session order. |
 
 Even with one slot, keep the outer list. In `[{"arm": {"joint_state": [0.01]}}]` the outer list selects the slot, the dictionary maps the part `arm` to its field `joint_state` and the inner list holds that field's values. See the [two-slot example](#two-slot-example) for a partial reset.
 
@@ -92,7 +93,7 @@ Takes no arguments. The default hook reports the local environment's state. An a
 capabilities() -> Capabilities
 ```
 
-Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "3.0", "task_ids": ["reach_target"], "max_slots": 1}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_observe", False)` to check a feature.
+Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "3.0", "task_ids": ["reach_target"], "max_slots": 1, "supports_observe": True}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_action_chunk", False)` to check a feature.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
@@ -162,7 +163,7 @@ Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_
 
 ### Observation
 
-`reset`, `step`, `observe` and `step_chunk` return `observations: list[Observation]`. One slider observation after its first move is `{"data_format_version": "v2.0", "time": {"timestamp_ns": …}, "state": {"arm": {"joint_state": [0.01]}}}`.
+`observe()` returns `observations: list[Observation]`. One slider observation after its first move is `{"data_format_version": "v2.0", "time": {"timestamp_ns": …}, "state": {"arm": {"joint_state": [0.01]}}}`.
 
 | `Observation` field | Type | Meaning |
 | --- | --- | --- |
@@ -226,13 +227,13 @@ The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as
 
 ### Candidate access
 
-The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the last delivered observations and `observe()` asks the Provider for a current snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
+The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the initial frames. Use `observe()` for a current snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
 
 - **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. A slot that does not declare `is_mobile` counts as mobile once its specs or frames contain a `base` part. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
 - **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.
 - **Candidates** receive `state/{part}/{field}` only when the slot's `state_spec` declares it with a standard part and field name, it is not privileged and its source is not `ground_truth`. On a mobile robot only fields in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass, because a pose fixed to the scene reveals where the robot is. A field measured from `env` is withheld as well: one whose `reference_link` is `env`, or a `base` value when `robot_spec.base_link` is `env`. A pose without a `frame` is in its [default frame](#conventions). Links of a mobile robot also never receive camera `extrinsics`, because the pose of a scene camera relative to the moving base reveals the base's motion. Frames carry `instruction`, `time`, and per camera `color`, timestamps and tactile fields, plus depth and calibration when granted.
 
-The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules to the initial snapshot, later frames, intermediate frames, `infos[i]["final_observation"]` and each slot's `TaskSpec`. `privileged_info`, `extensions`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
+The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules to the initial snapshot, later frames, `infos[i]["final_observation"]` and each slot's `TaskSpec`. `privileged_info`, `extensions`, seeds, rewards, scores, success flags and terminal reasons stay with the examiner.
 
 ## Reserve slots
 
@@ -268,7 +269,7 @@ Call on an open environment. Supply at least one of `tasks` and `task_name`. Pre
 | `force` | `bool` | `False` rejects an occupied session with `SLOT_BUSY`. `True` requests replacement. |
 | `extra` | `Mapping[str, Any]` | Entries are merged into `params` at the top level. Duplicating an already populated key raises `INVALID_FRAME`. |
 
-For example, `tasks="align_blocks", num_envs=2` requests two copies. On a Provider supporting mixed tasks, `tasks=["align_blocks", "cover_blocks"]` assigns one task to each slot. `tasks={"align_blocks": 2, "cover_blocks": 1}` requests three slots. Read `task_names` in the response to confirm the final order.
+For example, `tasks="align_blocks", num_envs=2` requests two copies. On a Provider supporting mixed tasks, `tasks=["align_blocks", "cover_blocks"]` assigns one task to each slot. `tasks={"align_blocks": 2, "cover_blocks": 1}` requests three slots. Read `[spec["task_name"] for spec in session["task_specs"]]` to confirm the final order.
 
 To collect depth and calibration, pass `sensors=SensorConfig(depth=True, calibration=True)`. `BaseEnv` checks both capability flags and any explicit reward mode before calling the hook. The Provider checks task names, slot capacity, control mode, encoding, reset support and limits. With `force=True` the hook may run without a preceding `_on_close_session`. Release old resources when replacing a session.
 
@@ -290,29 +291,31 @@ The Consumer calls `env.create_session(tasks="reach_target", terminate_on_succes
 }
 ```
 
-The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"task_names": ["reach_target"], "num_envs": 1, "task_spec": spec}`, where `spec` comes from `describe_task`. The Consumer also gets a generated `session_id`, the resolved `task_specs` and `action_spec`, and the session settings listed below.
+The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [self.step_limit]}`, where `spec` comes from `describe_task`. `BaseEnv` generates a session ID and fills in the session settings.
 
 </details>
 
 **Output · `CreateSessionResult`**
 
-| Field | Type | Supplied by |
+Local and RPC clients receive the same seven required fields. Both lists follow slot order and have length `num_envs`.
+
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `task_names`, `num_envs` | `list[str]`, `int` | Provider. Return one task name per slot and the actual count `N`. |
-| `session_id` | `str` | Provider or generated by `BaseEnv` if absent. |
-| `sensors`, `action_type` | `dict[str, bool]`, `ActionType` | Default to the resolved sensor settings and requested mode. |
-| `auto_reset`, `terminate_on_success` | `bool` each | Default to the requested flags. |
-| `task_specs`, `task_spec` | `list[TaskSpec]`, `TaskSpec` | Resolved below from the Provider's result. `BaseEnv` returns every slot in order. The singular form keeps the Provider's value and otherwise defaults to the first slot. |
-| `action_spec` | `ActionSpec` | Set by `BaseEnv` to the first slot's `metadata.action_spec`. Providers declare action fields in each slot's `TaskSpec`, not here. |
-| `max_steps_per_env` | `list[int]` | Optional effective limit for each slot. |
-| `is_heterogeneous`, `supports_independent_reset` | `bool` each | Optional Provider flags for mixed tasks and partial resets. |
-| `latency_ms` | `float` | Optional elapsed milliseconds. |
+| `session_id` | `str` | Session identifier supplied by the Provider or generated by `BaseEnv`. |
+| `num_envs` | `int` | Actual number of slots. |
+| `task_specs` | `list[TaskSpec]` | Task description for each slot, including its control mode and declared action fields. |
+| `sensors` | `SensorConfig` | Capture settings. Read `session["sensors"].depth` and `session["sensors"].calibration`. |
+| `auto_reset` | `bool` | Whether the Provider resets finished slots automatically. |
+| `terminate_on_success` | `bool` | Whether success ends the episode early. |
+| `max_steps_per_env` | `list[int]` | Effective session step limit for each slot. A later `reset` can override it for one attempt. |
 
-**How `BaseEnv` resolves missing specs**
+For slot `i`, read the task name and control mode from `session["task_specs"][i]` and the action fields from its `metadata.action_spec`. For slot 0, `env.action_type` and `env.action_spec` provide shortcuts. Check `env.capabilities()["supports_independent_reset"]` for partial reset support.
 
-1. Use a nonempty `task_specs` list, with one `TaskSpec` mapping per slot. Otherwise repeat `task_spec` across slots, or look up each distinct entry of `task_names` with `describe_task` and the session's `action_type`. A failed lookup can leave the session without specs.
-2. Write the resolved slots into `task_specs` and set the session-level `action_spec` to the first slot's nonempty `metadata.action_spec`, replacing any values the Provider returned. `BaseEnv`, the RPC client and session links then report the same slots and spec. If an entry of `task_specs` is not a mapping, or a slot declares an action field outside the [format](#parts-and-fields), `create_session` closes the new session and raises `ValueError`. Skipping an entry would give later slots the wrong declarations.
-3. For different robots or tasks, use `env.task_specs[i]["metadata"]["action_spec"]` for slot `i`. The session-level `action_spec` describes slot 0.
+**How the Provider result is resolved**
+
+1. `BaseEnv` uses the hook's `task_specs` in slot order. Each returned slot keeps its own task description and action declaration.
+2. The Provider reports the effective step limits in `max_steps_per_env`, one integer per slot.
+3. The new session is closed if either list is incomplete, a task description cannot be resolved or a slot declares an action field outside the [format](#parts-and-fields). This preserves the correspondence between slots and actions.
 
 ### Session properties
 
@@ -321,9 +324,9 @@ Read these attributes without parentheses. `finish()` and `abort()` leave them i
 | Property | During a session | Before creation or after release |
 | --- | --- | --- |
 | `env.session_id` | `str` | `None` |
-| `env.action_type` | Requested `ActionType` | `None` |
+| `env.action_type` | Slot 0's `ActionType` | `None` |
 | `env.action_spec` | Copy of slot 0's `ActionSpec` or `None` | `None` |
-| `env.task_specs` | Tuple of copied `TaskSpec` dictionaries in slot order, empty if unresolved | `()` |
+| `env.task_specs` | Tuple of copied `TaskSpec` dictionaries in slot order | `()` |
 
 ## Run a batch
 
@@ -337,7 +340,7 @@ reset(*, env_ids=None, seeds=None, layout_ids=None, max_steps=None,
 _on_reset(session_id: str, params: dict[str, Any]) -> dict[str, Any]
 ```
 
-Requires a session. Call a full reset before stepping. A later reset can replace the current attempt. Use `finish()` first if you need its report.
+Requires a session. Start with a full reset before stepping or resetting a subset of slots. A later reset can replace the current attempt. Use `finish()` first if you need its report.
 
 | Consumer argument | Type | Hook input |
 | --- | --- | --- |
@@ -351,25 +354,22 @@ Requires a session. Call a full reset before stepping. A later reset can replace
 
 **Output · `ResetResult`**
 
+All four fields are required. For a partial reset, lists follow the order of the requested `env_ids`.
+
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `observations` | `list[Observation]` | Provider returns `M` initial frames, in selected slot order. |
-| `is_partial`, `env_ids` | `bool`, `list[int]` | For a subset, return `True` and the selected IDs in the same order as the frames. Absent `is_partial` is treated as a full reset. |
-| `session_id`, `batch_id`, `episode_id` | `str` each | `BaseEnv` writes the active session ID and a fresh episode ID. It keeps a returned batch ID, otherwise reuses the active one for a partial reset or generates a new one. |
-| `task_names`, `instructions` | `list[str]` each | Optional task names and instructions, one per reset slot. |
-| `max_steps_per_env`, `seeds` | `list[int]` each | Optional effective limits and actual seeds. |
-| `infos`, `latency_ms` | `list[dict[str, Any]]`, `float` | Optional per-slot details and total latency in milliseconds. |
+| `episode_id` | `str` | Fresh identifier for this reset, even when a partial reset reuses the batch. |
+| `is_partial` | `bool` | Whether the Provider reset selected slots independently. |
+| `max_steps_per_env` | `list[int]` | Effective limits for the reset slots. A Provider override applies to this attempt. Otherwise the session limits apply. |
+| `seeds` | `list[int]` | Seeds reported by the Provider in slot order, or an empty list when no seeds are reported. |
 
-The Provider clears counts, rewards and success state for the selected slots. `BaseEnv` merges a partial reset into its cached snapshot while returning just the hook's subset. It initializes missing counts and done flags internally. Consumers should read the initial state from `observations`.
+The Provider supplies the initial frames to the internal snapshot. Read them with `observe()`. For example, the slider starts at zero.
 
-For the slider, `env.reset()` calls `_on_reset(sid, {"record_video": False, "hard_reset": False})`. A full response looks like this, with IDs shortened.
-
-```text
-{
-    "session_id": "sess-…", "batch_id": "batch-…", "episode_id": "…",
-    "observations": [{"data_format_version": "v2.0", "time": {"timestamp_ns": …},
-                      "state": {"arm": {"joint_state": [0.0]}}}]
-}
+```python
+result = env.reset(max_steps=3)
+assert result["max_steps_per_env"] == [3]
+obs = env.observe()["observations"][0]
+assert obs["state"]["arm"]["joint_state"] == [0.0]
 ```
 
 ### `step()`
@@ -383,56 +383,46 @@ _on_step(session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[
 
 Requires an active batch. Pass a list of `N` [actions](#actions), one per slot. `BaseEnv` forwards `actions` unchanged. Each action maps parts to fields, as declared by that slot's `action_spec`. RoboTwin expects a one-element outer list.
 
-**Example** · After a reset, the slider call `env.step([{"arm": {"joint_state": [0.01]}}])` returns this `StepResult`.
+After a reset, the first slider move returns three required lists in session slot order.
 
-```text
-{
-    "observations": [{"data_format_version": "v2.0", "time": {"timestamp_ns": …},
-                      "state": {"arm": {"joint_state": [0.01]}}}],
-    "step_counts": [1],
-    "rewards": [0.0],
-    "terminated": [False],
-    "truncated": [False],
-    "dones": [False]
-}
+```python
+result = env.step([{"arm": {"joint_state": [0.01]}}])
+assert result == {"step_counts": [1], "dones": [False], "executed": [True]}
+obs = env.observe()["observations"][0]
 ```
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `observations` | `list[Observation]` | Frames after applying the actions. |
-| `step_counts` | `list[int]` | Cumulative steps in each slot since its latest reset. |
-| `rewards` | `list[float]` | Reward for this step. Read `score()` or `finish()` for the episode score. |
-| `terminated`, `truncated` | `list[bool]` each | Task-level stop and external cutoff such as a step limit, respectively. The Provider sets these flags. |
-| `dones` | `list[bool]` | Whether each attempt ended, usually `terminated[i] or truncated[i]`. Read `goal_success` separately when scoring. |
-| `terminal_reasons` | `list[TerminalReason \| None]` | Optional stop reasons, one per slot. |
-| `reward_breakdown` | `list[RewardBreakdown]` | Optional [reward details](#reward-details) for this step. |
-| `infos` | `list[dict[str, Any]]` | Optional Provider details. When available, `infos[i]["final_observation"]` holds a terminal frame, for example before auto-reset. |
-| `task_names`, `session_id`, `batch_id`, `latency_ms` | `list[str]`, `str`, `str`, `float` | Optional slot names, IDs and elapsed milliseconds. |
+| `step_counts` | `list[int]` | Cumulative control steps since each slot's latest reset. |
+| `dones` | `list[bool]` | Whether the slot has stopped after this call. |
+| `executed` | `list[bool]` | Whether the slot ran its action on this call, including a hold command. |
 
-The hook supplies the step fields. `BaseEnv` updates its snapshot and returns a copy. It does not add IDs, calculate rewards or infer done flags for a step. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
+An action that ends the episode has `executed=True` and `done=True`. A previously stopped slot skipped by the adapter has `executed=False` and `done=True`. Invalid actions can raise `SandboxError`. Read fresh frames with `observe()` and episode scores with `score()` or `finish()`.
+
+The [Provider hook](provider-guide.md#reset-and-step) can supply frames for the internal snapshot. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
 
 ### `step_chunk()`
 
 ```text
-step_chunk(action_chunks: Any, *, return_intermediate_obs: bool = False,
-           session_id: str | None = None, batch_id: str | None = None) -> StepChunkResult
+step_chunk(action_chunks: Any, *, session_id: str | None = None,
+           batch_id: str | None = None) -> StepChunkResult
 
-_on_step_chunk(session_id: str, action_chunks: Any, *, batch_id: str | None = None,
-               return_intermediate_obs: bool = False) -> dict[str, Any]
+_on_step_chunk(session_id: str, action_chunks: Any, *,
+               batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.step_chunk([[a, b, c]])`. Set `return_intermediate_obs=True` to request frames after each step.
+Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.step_chunk([[a, b, c]])`.
 
-The Provider returns the [`StepResult`](#step) fields for the last step plus the following fields. Early stops and cancellation can shorten the sequence.
+All four fields are required. The lists follow session slot order.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `executed_steps` | `list[int]` | Steps actually executed in this chunk per slot. `step_counts` remains cumulative. |
-| `chunk_rewards` | `list[float]` | One total reward per slot for the steps executed in this chunk. |
-| `cancelled` | `bool` | Set to `True` if the Provider stopped in response to cancellation. May be absent on a normal return. |
-| `intermediate_observations` | `list[list[Observation]]` | When requested, one batch of frames per executed time step, indexed by `[time][slot]`. |
+| `step_counts` | `list[int]` | Cumulative control steps since each slot's latest reset. |
+| `dones` | `list[bool]` | Whether each slot has stopped after this call. |
+| `executed_steps` | `list[int]` | Actions each slot ran during this call. A slot that was already done runs zero actions. |
+| `cancelled` | `bool` | `True` if a cancellation request stopped the chunk. Finishing early on its own leaves this `False`. |
 
-In the [two-slot example](#two-slot-example), each slot earns `0.25` per step. The three-step chunk returns `rewards=[0.25, 0.25]`, `chunk_rewards=[0.75, 0.75]` and `executed_steps=[3, 3]`.
+Read current frames with `observe()`. The Provider hook can supply the last frames for the internal snapshot. If the hook omits `cancelled`, `BaseEnv` supplies `False`.
 
 ### `observe()`
 
@@ -441,38 +431,40 @@ observe(*, env_ids: Sequence[int] | None = None, session_id: str | None = None,
         batch_id: str | None = None) -> ObserveResult
 
 _on_observe(session_id: str, *, batch_id: str | None = None,
-            env_ids: list[int] | None = None) -> dict[str, Any]
+            env_ids: list[int] | None = None) -> dict[str, Any] | None
 ```
 
-Requires an active batch. Check `supports_observe`. The default hook raises `UNSUPPORTED_OPERATION`. Omit `env_ids` for all slots or pass a sequence such as `[1, 0]`. The hook receives a list of integers or `None`. Reading does not advance the simulation.
+Requires an active batch. Reading does not advance the simulation. The default hook returns `None`, so `BaseEnv` reads the latest committed snapshot. A custom hook receives `env_ids` as a list of integers or `None` and can supply a live snapshot.
+
+Local environments, RPC clients and session links return exactly three required lists. All three follow the requested slot order. For example, `env_ids=[1, 0]` puts slot 1 first. Omit `env_ids` to read all slots in session order.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `env_ids`, `observations` | `list[int]`, `list[Observation]` | Selected IDs and `M` corresponding frames in request order. |
-| `step_counts`, `dones` | `list[int]`, `list[bool]` | Counts and stop flags from the same snapshot. |
-| `task_names`, `session_id`, `batch_id` | `list[str]`, `str`, `str` or `None` | Optional selected task names and identifiers. |
-| `timestamp_ns`, `latency_ms` | `int`, `float` | Optional snapshot time in nanoseconds and latency in milliseconds. |
+| `observations` | `list[Observation]` | One frame per selected slot. |
+| `step_counts` | `list[int]` | Control steps since each slot's last reset. |
+| `dones` | `list[bool]` | Whether each slot has stopped as of the same snapshot. |
 
-The hook supplies the fields. `observe()` can run during `step()` or `step_chunk()`. Providers should publish a consistent snapshot of the latest completed step. `BaseEnv` checks the episode again after the read and raises `STALE_EPISODE` if it changed.
+`observe()` can run during `step()` or `step_chunk()`. Providers should publish a consistent snapshot of the latest completed step. `BaseEnv` checks the episode again after the read and raises `STALE_EPISODE` if it changed.
 
 ### `cancel_chunk()`
 
 ```text
-cancel_chunk(*, session_id: str | None = None,
+cancel_chunk(*, env_ids: Sequence[int] | None = None,
+             session_id: str | None = None,
              batch_id: str | None = None) -> CancelChunkResult
 ```
 
-From another thread, request that the active chunk stop at the next step boundary. Requires an active batch. Check `supports_cancel_chunk` for cooperative cancellation. This operation keeps the batch open and has no Provider hook.
+From another thread, request that the selected slots stop at the next step boundary. Omit `env_ids` to cancel every slot in the active chunk. Requires an active batch. Check `supports_cancel_chunk` for cooperative cancellation. This operation keeps the batch open and has no Provider hook.
 
-The return value is `{"ok": True, "cancelled": True, "session_id": sid, "batch_id": bid}`. Both flags are booleans. The IDs identify the active session and batch. This acknowledges the signal. Check the original `step_chunk()` result for `executed_steps` and `cancelled` to learn what actually ran.
+The return value contains only the `ok` flag. It acknowledges that the cancellation signal was accepted. Check the original `step_chunk()` result for `executed_steps` and `cancelled` to learn what actually ran.
 
 ### `is_cancel_requested()`
 
 ```text
-is_cancel_requested() -> bool
+is_cancel_requested(env_id: int | None = None) -> bool
 ```
 
-**Provider helper.** Takes no arguments. In `_on_step_chunk`, check `self.is_cancel_requested()` between steps. If it returns `True`, stop, set `cancelled=True` and return the last complete observations and actual counts. `BaseEnv` clears the signal on entry to and exit from `step_chunk`. Calling `cancel_chunk()` before a future chunk cannot pre-cancel it.
+**Provider helper.** Call `self.is_cancel_requested(slot)` for each slot between steps. A request with no `env_ids` applies to every slot. Skip selected slots while allowing other slots to continue, stop when no runnable slots remain, set `cancelled=True`, and return the actual counts and done flags. `BaseEnv` clears the signal on entry to and exit from `step_chunk`. Calling `cancel_chunk()` before a future chunk cannot pre-cancel it.
 
 ### Two-slot example
 
@@ -488,18 +480,19 @@ with open_source(DemoSourceRobotEnv) as env:
         start = env.reset()
         holds = [
             hold_action(obs, spec["metadata"]["action_spec"])
-            for spec, obs in zip(env.task_specs, start["observations"])
+            for spec, obs in zip(env.task_specs, env.observe()["observations"])
         ]
 
-        result = env.step_chunk(
-            [[a, a, a] for a in holds], return_intermediate_obs=True
-        )
-        assert result["executed_steps"] == [3, 3]
-        assert result["chunk_rewards"] == [0.75, 0.75]
-        assert result["intermediate_observations"][2][1]["time"]["sim_step"] == 3
+        result = env.step_chunk([[a, a, a] for a in holds])
+        assert result == {
+            "step_counts": [3, 3],
+            "dones": [False, False],
+            "executed_steps": [3, 3],
+            "cancelled": False,
+        }
 
         partial = env.reset(env_ids=[1])
-        assert partial["batch_id"] == start["batch_id"]
+        assert partial["is_partial"] and partial["max_steps_per_env"] == [4]
         assert partial["episode_id"] != start["episode_id"]
         assert env.observe(env_ids=[1, 0])["step_counts"] == [0, 3]
         print(env.finish()["scores"])  # [0.75, 0.0] in session order
@@ -519,23 +512,25 @@ _on_score(session_id: str, *, batch_id: str | None = None,
           final_check: bool = False) -> dict[str, Any]
 ```
 
-Requires an active batch. `final_check=True` asks the Provider to run its final success checks. Even with that flag, `score()` keeps the batch open. It does not take another control step.
+Requires an active batch. `final_check=True` asks the Provider to run its final success checks. Even with that flag, `score()` keeps the batch open and does not take another control step.
 
-| `ScoreResult` field | Type | Provider value or `BaseEnv` default |
+The result contains exactly five required fields.
+
+| `ScoreResult` field | Type | Meaning |
 | --- | --- | --- |
-| `scores` | `list[float]` | Return one score per slot. Values are converted to floats. Omitting the list produces an empty result. |
-| `goal_success` | `list[bool]` | Return explicit success flags for task-specific criteria. If missing, each defaults to `score >= 1.0`. |
-| `step_counts` | `list[int]` | Return actual counts. If missing, defaults to one zero per score. |
-| `reward_breakdown` | `list[RewardBreakdown]` | Normalized to one [breakdown](#reward-details) per score. |
-| `session_id`, `batch_id` | `str` each | Filled from the active session and batch if absent. |
-| `final_check` | `bool` | Set to the value requested by the caller. |
-| `dones`, `terminal_reasons` | `list[bool]`, `list[TerminalReason \| None]` | Optional stop flags and reasons from the Provider. |
+| `scores` | `list[float]` | One score per slot. |
+| `goal_success` | `list[bool]` | Task-specific success flags. If omitted by the Provider, each defaults to `score >= 1.0`. |
+| `dones` | `list[bool]` | Whether each slot has stopped. Missing values default to `False` for every score. |
+| `step_counts` | `list[int]` | Actual control counts. Missing values default to zero for every score. |
+| `reward_breakdown` | `list[RewardBreakdown]` | One normalized breakdown per score. |
 
-For example, a hook returning `{"scores": [0.5], "step_counts": [2]}` yields `goal_success=[False]` and `reward_breakdown[0]["progress"] == 0.5`. Return one entry per slot for every list. The base class does not repair mismatched success or count lengths.
+Session and batch identifiers remain available on the environment or RPC envelope. The `final_check` input is not echoed in the result. Provider fields outside these five are removed from the `score()` result.
+
+A hook returning only scores and step counts receives generated `goal_success`, `dones` and reward breakdown values. Return one entry per slot for every list.
 
 ### Reward details
 
-A `RewardBreakdown` describes one slot. The normalization below applies to `score()` and `finish()`. Step and chunk hooks control their own breakdowns.
+A `RewardBreakdown` describes one slot. The normalization below applies to `score()` and `finish()`.
 
 | Field | Type | Default when scoring |
 | --- | --- | --- |
@@ -555,7 +550,7 @@ finish(*, session_id: str | None = None, batch_id: str | None = None) -> FinishR
 _on_finish(session_id: str, *, batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. The default hook calls `_on_score(session_id, batch_id=batch_id, final_check=True)`. A custom hook can finalize recordings and return the score fields together with artifacts. `BaseEnv` applies [score normalization](#score), sets `final_check=True`, fills missing summary values and ends the batch.
+Requires an active batch. The default hook calls `_on_score(session_id, batch_id=batch_id, final_check=True)`. A custom hook can finalize recordings and return the score fields together with artifacts. `BaseEnv` applies [score normalization](#score), performs the final check, fills missing summary values and ends the batch.
 
 | Additional output | Type | Meaning |
 | --- | --- | --- |

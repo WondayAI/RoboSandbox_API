@@ -65,10 +65,10 @@ from robosandbox_api.access import link_session
 def candidate(auth, policy):
     with link_session(auth=auth) as view:
         while not view.is_done:
-            view.step(policy(view.get_obs()))
+            view.step(policy(view.observe()["observations"]))
 ```
 
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. The synchronous `get_obs()` copies observations that have already arrived. Use `await` for `observe`, `step`, `step_chunk` and `cancel_chunk`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. The synchronous `get_obs()` copies the initial frames. After `step()` or `step_chunk()`, read fresh frames directly from `observe()`. Use `await` for `observe`, `step`, `step_chunk` and `cancel_chunk(env_ids=None)`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
 
 ## What the candidate can see
 
