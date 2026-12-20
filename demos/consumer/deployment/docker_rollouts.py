@@ -119,9 +119,16 @@ def main() -> None:
 
     print(f"=== Docker sandbox (image={cfg.image}) ===")
 
+    env_cls = None
+    if wondersim:
+        from adapters.wondersim import WonderSimRpcEnv
+
+        env_cls = WonderSimRpcEnv
+
     if not args.persistent:
         # 1) Managed single-line mode: auto-start container, connect, auto-remove on exit.
-        with open_docker(cfg) as env:
+        docker_kwargs = {} if env_cls is None else {"env_cls": env_cls}
+        with open_docker(cfg, **docker_kwargs) as env:
             task_name = _resolve_task_name(env, args.task)
             run_rl_rollout(
                 env,
@@ -146,7 +153,8 @@ def main() -> None:
     try:
         print(f"[Docker] running container={sandbox.container_name} ws_url={sandbox.ws_url}")
         from robosandbox_api.access import exam_view, issue_token
-        with sandbox.connect() as examiner:
+        connect_kwargs = {} if env_cls is None else {"env_cls": env_cls}
+        with sandbox.connect(**connect_kwargs) as examiner:
             task_name = _resolve_task_name(examiner, args.task)
             examiner.create_session(
                 tasks=task_name,

@@ -938,10 +938,16 @@ def connect_rpc(
     auth_token: str | None = None,
     request_timeout_s: float = 1200.0,
     decode_images: bool = True,
+    env_cls: type[RpcEnv] = RpcEnv,
     **kwargs: Any,
 ) -> RpcEnv:
-    """Create a synchronous RPC environment client (use as context manager or call connect())."""
-    return RpcEnv(
+    """Create a synchronous RPC environment client.
+
+    ``env_cls`` must accept :class:`RpcConfig`. It defaults to ``RpcEnv`` so
+    generic callers keep the existing behavior. Specialized consumers can
+    provide a subclass with benchmark-specific client behavior.
+    """
+    return env_cls(
         RpcConfig(
             url=url,
             auth_token=auth_token,
@@ -958,10 +964,15 @@ def connect_rpc_async(
     auth_token: str | None = None,
     request_timeout_s: float = 1200.0,
     decode_images: bool = True,
+    async_env_cls: type[AsyncRpcEnv] = AsyncRpcEnv,
     **kwargs: Any,
 ) -> AsyncRpcEnv:
-    """Create an asynchronous RPC environment client."""
-    return AsyncRpcEnv(
+    """Create an asynchronous RPC environment client.
+
+    ``async_env_cls`` must accept :class:`RpcConfig`. It defaults to
+    ``AsyncRpcEnv`` so generic callers keep the existing behavior.
+    """
+    return async_env_cls(
         RpcConfig(
             url=url,
             auth_token=auth_token,

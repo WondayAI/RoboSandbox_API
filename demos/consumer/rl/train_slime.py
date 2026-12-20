@@ -337,6 +337,7 @@ async def run_slime_rl_demo(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         if use_multi_pod:
+            from adapters.wondersim import WonderSimRpcEnv
             from robosandbox_api import connect_rpc
 
             token = resolve_auth_token(args)
@@ -344,7 +345,12 @@ async def run_slime_rl_demo(args: argparse.Namespace) -> dict[str, Any]:
             first_env = None
             for probe_url in rpc_urls:
                 try:
-                    first_env = connect_rpc(probe_url, auth_token=token, request_timeout_s=1200.0)
+                    first_env = connect_rpc(
+                        probe_url,
+                        auth_token=token,
+                        request_timeout_s=1200.0,
+                        env_cls=WonderSimRpcEnv,
+                    )
                     first_env.connect()
                     break
                 except Exception:
@@ -394,7 +400,12 @@ async def run_slime_rl_demo(args: argparse.Namespace) -> dict[str, Any]:
                 rl_step: int, rep: int, task_name: str, task_cfg: str, seed: int
             ) -> list[Any]:
                 pod_url = await pod_queue.get()
-                penv = connect_rpc(pod_url, auth_token=token, request_timeout_s=1200.0)
+                penv = connect_rpc(
+                    pod_url,
+                    auth_token=token,
+                    request_timeout_s=1200.0,
+                    env_cls=WonderSimRpcEnv,
+                )
                 h_args = Namespace(
                     task_name=task_name,
                     env_cfg_type=task_cfg,

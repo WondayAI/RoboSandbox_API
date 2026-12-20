@@ -120,12 +120,14 @@ class AsyncPodPool:
         auth_token: str | None = None,
         request_timeout_s: float = 1260.0,
         quarantine_s: float = 10.0,
+        async_env_cls: type[AsyncRpcEnv] = AsyncRpcEnv,
     ) -> None:
         if not urls:
             raise ValueError("AsyncPodPool requires at least one Pod URL")
         self._auth_token = auth_token
         self._request_timeout_s = float(request_timeout_s)
         self._quarantine_s = float(quarantine_s)
+        self._async_env_cls = async_env_cls
         self._slots: list[PodSlot] = [PodSlot(url=u.strip()) for u in urls if u.strip()]
         if not self._slots:
             raise ValueError("AsyncPodPool received no non-empty Pod URLs")
@@ -147,6 +149,7 @@ class AsyncPodPool:
         auth_token: str | None = None,
         request_timeout_s: float = 1260.0,
         quarantine_s: float = 10.0,
+        async_env_cls: type[AsyncRpcEnv] = AsyncRpcEnv,
     ) -> AsyncPodPool:
         """Construct an :class:`AsyncPodPool` directly from Kubernetes StatefulSet coordinates."""
         urls = statefulset_pod_urls(
@@ -161,6 +164,7 @@ class AsyncPodPool:
             auth_token=auth_token,
             request_timeout_s=request_timeout_s,
             quarantine_s=quarantine_s,
+            async_env_cls=async_env_cls,
         )
 
     @property
@@ -260,7 +264,7 @@ class AsyncPodPool:
     ) -> AsyncRpcEnv:
         """Connect to ``slot.url`` and reuse its active train session when config matches."""
         if slot.client is None:
-            slot.client = AsyncRpcEnv(
+            slot.client = self._async_env_cls(
                 RpcConfig(
                     url=slot.url,
                     auth_token=self._auth_token,

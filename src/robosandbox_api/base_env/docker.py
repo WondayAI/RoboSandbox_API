@@ -391,10 +391,20 @@ class DockerSandbox:
         return data
 
     def connect(
-        self, *, request_timeout_s: float = 1200.0, decode_images: bool = True, **kwargs: Any
+        self,
+        *,
+        request_timeout_s: float = 1200.0,
+        decode_images: bool = True,
+        env_cls: type[RpcEnv] = RpcEnv,
+        **kwargs: Any,
     ) -> RpcEnv:
-        """Open a full-privilege control-plane client (for RL training or examiner)."""
-        return RpcEnv(
+        """Open a full-privilege control-plane client (for RL training or examiner).
+
+        ``env_cls`` must accept :class:`RpcConfig`. It defaults to ``RpcEnv`` so
+        generic Docker callers keep the existing behavior. Specialized adapters
+        can provide a subclass to customize the client-facing API.
+        """
+        return env_cls(
             self.control_rpc_config(
                 request_timeout_s=request_timeout_s,
                 decode_images=decode_images,
@@ -403,10 +413,19 @@ class DockerSandbox:
         )
 
     def connect_async(
-        self, *, request_timeout_s: float = 1200.0, decode_images: bool = True, **kwargs: Any
+        self,
+        *,
+        request_timeout_s: float = 1200.0,
+        decode_images: bool = True,
+        async_env_cls: type[AsyncRpcEnv] = AsyncRpcEnv,
+        **kwargs: Any,
     ) -> AsyncRpcEnv:
-        """Open an async full-privilege control-plane client."""
-        return AsyncRpcEnv(
+        """Open an async full-privilege control-plane client.
+
+        ``async_env_cls`` must accept :class:`RpcConfig`. It defaults to
+        ``AsyncRpcEnv`` so generic Docker callers keep the existing behavior.
+        """
+        return async_env_cls(
             self.control_rpc_config(
                 request_timeout_s=request_timeout_s,
                 decode_images=decode_images,
@@ -607,6 +626,7 @@ def open_docker(
     *,
     request_timeout_s: float = 1200.0,
     decode_images: bool = True,
+    env_cls: type[RpcEnv] = RpcEnv,
     **rpc_kwargs: Any,
 ) -> Iterator[RpcEnv]:
     """Managed single-line context manager: start Docker -> connect -> yield SandboxEnv -> cleanup."""
@@ -615,6 +635,7 @@ def open_docker(
         with sandbox.connect(
             request_timeout_s=request_timeout_s,
             decode_images=decode_images,
+            env_cls=env_cls,
             **rpc_kwargs,
         ) as env:
             yield env
@@ -628,6 +649,7 @@ async def open_docker_async(
     *,
     request_timeout_s: float = 1200.0,
     decode_images: bool = True,
+    async_env_cls: type[AsyncRpcEnv] = AsyncRpcEnv,
     **rpc_kwargs: Any,
 ) -> AsyncIterator[AsyncRpcEnv]:
     """Async managed context manager: start Docker -> connect AsyncRpcEnv -> cleanup."""
@@ -636,6 +658,7 @@ async def open_docker_async(
         async with sandbox.connect_async(
             request_timeout_s=request_timeout_s,
             decode_images=decode_images,
+            async_env_cls=async_env_cls,
             **rpc_kwargs,
         ) as env:
             yield env

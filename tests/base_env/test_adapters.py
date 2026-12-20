@@ -1250,7 +1250,7 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
         assert mapping["left_arm/ee_pose"]["link"] == "link6" and mapping["left_arm/ee_pose"]["in_action"] is True
 
         doc = env.get_doc()
-        for text in ("# robodojo environment", "`left_arm/joint_state`", "## Notes", "inverse kinematics"):
+        for text in ("# RoboDojo Environment API Reference", "`left_arm/joint_state`", "## 4. Control & Execution Semantics", "inverse kinematics"):
             assert text in doc
         env.reset(seeds=[0, 1])
         link_doc = exam_view(env=env).get_doc()

@@ -1,6 +1,6 @@
 # Running WonderSim with RoboSandbox_API
 
-Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `3.0` and Robot Data Format `v2.0`.
+Start with [wondersim.py](../demos/consumer/wondersim.py). It uses `WonderSimRpcEnv` to replay a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `3.0` and Robot Data Format `v2.0`.
 
 ## Run the bundled episode
 
@@ -35,6 +35,68 @@ In [`run_episode`](../demos/consumer/wondersim.py), the consumer calls `reset()`
 
 For a different task, create a session and read its `action_spec` or `env.get_doc()` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
+### Complete Python integration
+
+Use `WonderSimRpcEnv` for every direct WonderSim connection. The following is the minimal control-client loop. It creates one slot, reads the normalized metadata and robot description, resets the episode, sends actions in the public nested format, finishes the episode and releases the session.
+
+```python
+import os
+from pathlib import Path
+
+from adapters.wondersim import WonderSimRpcEnv
+from robosandbox_api import connect_rpc, hold_action
+
+
+URL = os.environ["SANDBOX_URL"]
+TOKEN = Path(os.environ["TOKEN_FILE"]).read_text(encoding="utf-8").strip()
+TASK = os.environ["WONDERSIM_TASK"]
+ROBOT = os.environ["WONDERSIM_ROBOT"]
+
+
+def run_episode(env: WonderSimRpcEnv):
+    session = env.create_session(
+        tasks=TASK,
+        env_cfg_type=ROBOT,
+        num_envs=1,
+        max_steps=200,
+        terminate_on_success=True,
+        force=False,
+    )
+    try:
+        task_spec = session["task_specs"][0]
+        metadata = env.get_meta_info()[0]
+        robot = env.get_robot_description()[0]
+        print("Instruction:", task_spec.get("instruction"))
+        print("Max steps:", task_spec.get("max_steps"))
+        print("Action spec:", metadata["action_spec"])
+        print("Robot:", robot.get("name"))
+
+        env.reset()
+        while True:
+            observation = env.get_obs()["observations"][0]
+            action = hold_action(observation, env.action_spec)
+            result = env.take_action([action])
+            if result["dones"][0]:
+                break
+        return env.finish()
+    finally:
+        env.close_session()
+
+
+with connect_rpc(
+    URL,
+    auth_token=TOKEN,
+    request_timeout_s=1200,
+    env_cls=WonderSimRpcEnv,
+) as env:
+    print(env.capabilities()["task_ids"])
+    report = run_episode(env)
+    print("Steps:", report["step_counts"][0])
+    print("Score:", report["scores"][0])
+```
+
+Set `WONDERSIM_TASK` and `WONDERSIM_ROBOT` to values reported by `capabilities()`. The runnable [WonderSim demo](../demos/consumer/wondersim.py) uses this same lifecycle and adds readiness checks, the bundled recording, action completion for untouched fields and the Docker launch path.
+
 ### Provider data contract
 
 The WonderSim provider converts its native task descriptions and observations to Robot Data Format v2.0 before returning them to `RpcEnvServer`. The RPC server only validates the standard task and action specs, records episode snapshots and applies access-policy filtering. It does not inspect WonderSim field names or camera conventions.
@@ -49,9 +111,9 @@ A handler that does not return standard Robot Data Format v2.0 payloads is inval
 
 | Deployment | Entry point | Who starts the simulator? |
 | --- | --- | --- |
-| Existing service | `connect_rpc` or `connect_rpc_async` | The service operator |
-| Single GPU workstation | `open_docker` | The Python client starts and removes a container |
-| Kubernetes cluster | `AsyncPodPool` | The cluster operator runs a StatefulSet behind a headless Service |
+| Existing service | `connect_rpc(..., env_cls=WonderSimRpcEnv)` or `connect_rpc_async(..., async_env_cls=AsyncWonderSimRpcEnv)` | The service operator |
+| Single GPU workstation | `open_docker(..., env_cls=WonderSimRpcEnv)` | The Python client starts and removes a container |
+| Kubernetes cluster | `AsyncPodPool(..., async_env_cls=AsyncWonderSimRpcEnv)` | The cluster operator runs a StatefulSet behind a headless Service |
 
 ## Inspect a running service
 
@@ -60,10 +122,16 @@ Set `SANDBOX_URL` to the WebSocket address and `TOKEN_FILE` to the path of the c
 ```python
 import os
 from pathlib import Path
+from adapters.wondersim import WonderSimRpcEnv
 from robosandbox_api import connect_rpc
 
 token = Path(os.environ["TOKEN_FILE"]).read_text().strip()
-with connect_rpc(os.environ["SANDBOX_URL"], auth_token=token, request_timeout_s=1200) as env:
+with connect_rpc(
+    os.environ["SANDBOX_URL"],
+    auth_token=token,
+    request_timeout_s=1200,
+    env_cls=WonderSimRpcEnv,
+) as env:
     caps = env.capabilities()
     print(caps["task_ids"])
     print(caps.get("available_env_cfgs", []))
@@ -86,12 +154,13 @@ python demos/consumer/wondersim.py --image "$SANDBOX_IMAGE" --renderer ovrtx --r
 
 Use `--robots-dir` for `config_only` images and omit it when the image includes the models. Docker uses the robot from the same recording as the session and generates its own credential. Without `--run`, this command still starts a temporary container for the service check. Use `--gpu` to choose a different GPU. The default is GPU 0.
 
-The script runs `docker run -d` through `open_docker`, waits for service readiness and authenticates over RPC. Look for `WonderSim ready` and the number of available tasks. With `--run`, the first scene can take several minutes to load while GPU kernels compile. The script prints a message when it receives the first observation. It removes the container on exit.
+The script runs `docker run -d` through `open_docker(..., env_cls=WonderSimRpcEnv)`, waits for service readiness and authenticates over RPC. Look for `WonderSim ready` and the number of available tasks. With `--run`, the first scene can take several minutes to load while GPU kernels compile. The script prints a message when it receives the first observation. It removes the container on exit.
 
 The equivalent SDK setup below only lists tasks. Omit `volumes` if the image includes the robot assets.
 
 ```python
 import os
+from adapters.wondersim import WonderSimRpcEnv
 from robosandbox_api import DockerConfig, open_docker
 
 config = DockerConfig.for_wondersim(
@@ -106,7 +175,7 @@ config = DockerConfig.for_wondersim(
     gpu="0",
 )
 
-with open_docker(config, request_timeout_s=1200) as env:
+with open_docker(config, request_timeout_s=1200, env_cls=WonderSimRpcEnv) as env:
     print(env.capabilities()["task_ids"])
 ```
 
@@ -139,11 +208,13 @@ The [inference and replay scripts](../demos/consumer/README.md) use `--provider 
 Use a StatefulSet and a headless Service to give each simulator a stable address. Pass your deployment's StatefulSet name, Service name, replica count and namespace to `run_episode`. The pool assigns each rollout one Pod at a time.
 
 ```python
+from adapters.wondersim import AsyncWonderSimRpcEnv
 from robosandbox_api import AsyncPodPool
 
 async def run_episode(task_id, policy, token, *, statefulset, service, replicas, namespace):
     async with AsyncPodPool.from_statefulset(
         statefulset, service, replicas=replicas, namespace=namespace, auth_token=token,
+        async_env_cls=AsyncWonderSimRpcEnv,
     ) as pool:
         return await pool.run_rollout(
             episode_idx=0, task_name=task_id, env_cfg_type="dual_yam",

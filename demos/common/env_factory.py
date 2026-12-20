@@ -199,9 +199,15 @@ def open_env_from_args(args: argparse.Namespace) -> Iterator[SandboxEnv]:
         urls = resolve_rpc_urls(args)
         if not urls:
             raise ValueError("--provider rpc requires --url ws://..., --urls ..., or --statefulset-name ...")
+        from adapters.wondersim import WonderSimRpcEnv
         from robosandbox_api import connect_rpc
 
-        with connect_rpc(urls[0], auth_token=token, request_timeout_s=1200.0) as env:
+        with connect_rpc(
+            urls[0],
+            auth_token=token,
+            request_timeout_s=1200.0,
+            env_cls=WonderSimRpcEnv,
+        ) as env:
             yield env
         return
 
@@ -224,7 +230,12 @@ def open_env_from_args(args: argparse.Namespace) -> Iterator[SandboxEnv]:
         extra_args = list(getattr(args, "docker_arg", None) or ())
         gpu = None if str(args.gpu).lower() == "none" else args.gpu
 
-        if wspkg_dir is not None or cache_dir is not None or "wondersim" in str(args.image).lower():
+        is_wondersim = (
+            wspkg_dir is not None
+            or cache_dir is not None
+            or "wondersim" in str(args.image).lower()
+        )
+        if is_wondersim:
             renderer = getattr(args, "docker_renderer", "ovrtx")
             cfg = DockerConfig.for_wondersim(
                 image=args.image,
@@ -246,7 +257,12 @@ def open_env_from_args(args: argparse.Namespace) -> Iterator[SandboxEnv]:
                 volumes=extra_vols,
                 extra_args=extra_args,
             )
-        with open_docker(cfg) as env:
+        docker_kwargs = {}
+        if is_wondersim:
+            from adapters.wondersim import WonderSimRpcEnv
+
+            docker_kwargs["env_cls"] = WonderSimRpcEnv
+        with open_docker(cfg, **docker_kwargs) as env:
             yield env
         return
 

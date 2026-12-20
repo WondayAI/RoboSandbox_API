@@ -149,11 +149,17 @@ async def _main_async() -> None:
         )
         stats = await _run_local_demo(args.local_pods, args.rollouts, args.steps)
     else:
+        from adapters.wondersim import AsyncWonderSimRpcEnv
+
         print(
             f"[parallel_rollouts] Connecting AsyncPodPool to {len(urls)} Pods "
             f"for {args.rollouts} rollouts on task={args.task!r}..."
         )
-        async with AsyncPodPool(urls, auth_token=token) as pool:
+        async with AsyncPodPool(
+            urls,
+            auth_token=token,
+            async_env_cls=AsyncWonderSimRpcEnv,
+        ) as pool:
             stats = PoolStats()
             await asyncio.gather(
                 *[

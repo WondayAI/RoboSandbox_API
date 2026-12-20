@@ -41,29 +41,17 @@ from robosandbox_api import (
     BaseEnv,
     PROTOCOL_VERSION,
     ErrorCode,
-    RobotDescription,
     SandboxError,
     TaskSpec,
     check_action,
     encode_rgb_jpeg,
     parse_urdf,
-    render_doc,
 )
 
 DEFAULT_ROBODOJO_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "RoboDojo"
 # Parts of the native ``{part}_joint_state`` keys of the one or two target arms.
 _NATIVE_JOINT_PARTS = frozenset({"arm", "ee", "left_arm", "left_ee", "right_arm", "right_ee"})
 _NATIVE_POSE_PARTS = {"ee_pose": "arm", "left_ee_pose": "left_arm", "right_ee_pose": "right_arm"}
-_DOC_NOTES = """\
-- Every reset restarts all slots together.
-- A padded or unstable slot is done and excluded from the evaluation summary.
-- Random tasks use the simulator's cluttered-scene capacity limit.
-- Each `ee_pose` target uses inverse kinematics. An unsolved target rejects the
-  entire step before any arm or gripper moves.
-- `state/{ee}/joint_state` reports the last commanded end-effector target.
-- The `base` frame is the origin of the slot's scene with world axes, and
-  `robot_spec.base_link` is `env`. Poses and camera extrinsics use it, and
-  extrinsics follow the OpenCV camera axes of `intrinsics`."""
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -909,10 +897,17 @@ class RoboDojoEnv(BaseEnv):
             description["urdf"] = parse_urdf(urdf)
         return description
 
-    def _on_get_doc(self, task_specs: list[TaskSpec], robot: RobotDescription | None) -> str:
-        return render_doc(
-            capabilities=self.capabilities(), task_specs=task_specs, robot=robot, notes=_DOC_NOTES
-        )
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        """Return the user-facing RoboDojo API reference."""
+        del task_name, env_cfg_type, action_type
+        path = Path(__file__).resolve().with_name("robodojo_api_spec_en.md")
+        return path.read_text(encoding="utf-8")
 
     def _resolve_homogeneous_tasks(self, params: Mapping[str, Any]) -> tuple[str, int]:
         tasks = params.get("tasks")

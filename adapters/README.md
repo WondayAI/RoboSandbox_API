@@ -70,7 +70,7 @@ In RoboDojo, the example replays the first four `align_blocks` layouts from `Ass
 
 RoboDojo accepts explicit `env_ids` on `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk`, and `score` (while Isaac Sim still advances a shared physics clock across slots). RoboTwin has one slot. The [CPU example](../docs/consumer-guide.md#drive-a-batch-policy) shows how to keep action sequences aligned when a slot finishes early.
 
-Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. For each arm, an action sets either `{arm}/joint_state` or `{arm}/ee_pose` in the `base` frame (mutually exclusive), and sets `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
+Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. For each arm, an action sets either `{arm}/joint_state` or `{arm}/ee_pose` in the `base` frame (mutually exclusive), and sets `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` returns the RoboDojo evaluation API reference. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
 
 ## Read the policy configuration
 

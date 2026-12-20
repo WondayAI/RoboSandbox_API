@@ -80,10 +80,17 @@ def check_sandbox(env, trace):
 
 
 def connect_to_service(args):
+    from adapters.wondersim import WonderSimRpcEnv
+
     token = args.token_file.read_text(encoding="utf-8").strip() if args.token_file else None
     if token == "":
         raise ValueError("The control credential file is empty.")
-    return connect_rpc(args.url, auth_token=token, request_timeout_s=REQUEST_TIMEOUT_S)
+    return connect_rpc(
+        args.url,
+        auth_token=token,
+        request_timeout_s=REQUEST_TIMEOUT_S,
+        env_cls=WonderSimRpcEnv,
+    )
 
 
 def main():
@@ -111,7 +118,13 @@ def main():
             print(preview_command(config))
             return
         print("Starting WonderSim with Docker...", flush=True)
-        sandbox = open_docker(config, request_timeout_s=REQUEST_TIMEOUT_S)
+        from adapters.wondersim import WonderSimRpcEnv
+
+        sandbox = open_docker(
+            config,
+            request_timeout_s=REQUEST_TIMEOUT_S,
+            env_cls=WonderSimRpcEnv,
+        )
     else:
         sandbox = connect_to_service(args)
 
