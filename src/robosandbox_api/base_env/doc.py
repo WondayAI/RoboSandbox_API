@@ -28,8 +28,10 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
      "request a stop for selected slots at the next chunk step boundary"),
     ("get_doc", "get_doc()", None,
      "document the active session or list available tasks"),
-    ("get_robot_description", "get_robot_description(slot=0)", None,
-     "robot parts, cameras, control mapping and an optional parsed URDF for the selected slot"),
+    ("get_meta_info", "get_meta_info(env_ids=None)", None,
+     "static metadata for the selected active session slots"),
+    ("get_robot_description", "get_robot_description(env_ids=None)", None,
+     "robot parts, cameras, control mapping and optional parsed URDFs for selected slots"),
     ("capabilities", "capabilities()", None, "tasks and supported features"),
     ("create_session",
      "create_session(*, tasks=..., env_cfg_type=None, num_envs=None, ...)",
@@ -43,7 +45,8 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
 )
 ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS)
 LINK_OPERATIONS = (
-    "get_obs", "take_action", "take_action_chunk", "cancel_chunk", "get_doc", "get_robot_description",
+    "get_obs", "take_action", "take_action_chunk", "cancel_chunk", "get_doc",
+    "get_meta_info", "get_robot_description",
 )
 
 _CONVENTIONS = (
@@ -273,8 +276,8 @@ def _calls_section(caps: Mapping[str, Any], allowed: Sequence[str], *, link: boo
             elif name == "get_doc":
                 signature, purpose = "get_doc()", "document this link's public fields and calls"
             elif name == "get_robot_description":
-                signature = "get_robot_description(slot=0)"
-                purpose = "robot parts, cameras and control mapping from the selected slot's public spec"
+                signature = "get_robot_description(env_ids=None)"
+                purpose = "robot parts, cameras and control mappings from selected public specs"
         rows.append((f"`{signature}`", _availability(flag, caps, link), purpose))
     lines = ["## Calls", "", *_table(("Call", "Available", "Purpose"), rows)]
     if "get_obs" in allowed and "take_action" in allowed:

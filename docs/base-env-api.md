@@ -8,7 +8,8 @@ The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines
 | --- | --- | --- |
 | [`health()`](#health) | `_on_health` | `HealthStatus` |
 | [`capabilities()`](#capabilities) | **Required** · `capabilities` | `Capabilities` |
-| [`get_robot_description()`](#get_robot_description) | `_on_get_robot_description` | `RobotDescription` |
+| [`get_meta_info()`](#get_meta_info) | Built in from active `task_specs` | `list[EpisodeMetadata]` |
+| [`get_robot_description()`](#get_robot_description) | `_on_get_robot_description` | `list[RobotDescription]` |
 | [`get_doc()`](#get_doc) | `_on_get_doc` | `str` |
 | [`create_session()`](#create_session) | **Required** · `_on_create_session` | `CreateSessionResult` |
 | [`reset()`](#reset) | **Required** · `_on_reset` | `ResetResult` |
@@ -29,7 +30,8 @@ For a first implementation, follow the [Provider tutorial](provider-guide.md). T
 ```text
 health() / capabilities()                        inspect before reserving slots
 create_session()                                 reserve slots and receive task_specs
-    get_doc() / get_robot_description()          read the formats, calls and robot
+get_meta_info() / get_doc()                  read metadata and the formats
+get_robot_description()                      read the robot descriptions
     reset()                                      start a batch
     get_obs()                                    read the initial frames
         take_action() / take_action_chunk()      advance the robots
@@ -131,14 +133,25 @@ Each slot in `create_session()["task_specs"]` (also exposed as `env.task_specs[s
 
 Run `python demos/consumer/basic/inspect_task.py` to create a session and inspect the specs of the [mock robot](../demos/provider/mock_robot.py).
 
+### `get_meta_info()`
+
+```text
+get_meta_info(env_ids: Sequence[int] | None = None) -> list[EpisodeMetadata]
+```
+
+Returns copies of the static metadata for the selected active session slots.
+Calling it before `create_session()` or using invalid `env_ids` raises a session
+or frame error. Session links return the same metadata after applying their
+public-field policy.
+
 ### `get_robot_description()`
 
 ```text
-get_robot_description(slot: int = 0) -> RobotDescription
+get_robot_description(env_ids: Sequence[int] | None = None) -> list[RobotDescription]
 _on_get_robot_description(spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]
 ```
 
-Describes the robot in slot `slot` (default `0`) of the active session. Calling it outside a session raises `SESSION_NOT_FOUND`; an out-of-range or non-integer slot raises `INVALID_FRAME`. The default hook builds the result from the slot's `metadata`. Adapters can add a parsed URDF when assets are available. On a [session link](session-access.md), `view.get_robot_description(slot=0)` has the same signature and uses only that slot's public spec.
+Describes the selected robots of the active session. Omit `env_ids` to return all slots in session order. Calling it outside a session raises `SESSION_NOT_FOUND`; invalid or repeated IDs raise `INVALID_FRAME`. The default hook builds each result from that slot's `metadata`. Adapters can add parsed URDFs when assets are available. On a [session link](session-access.md), `view.get_robot_description(env_ids=None)` uses only public specs.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
@@ -229,7 +242,7 @@ The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as
 
 ### Candidate access
 
-The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` reads the current visible snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
+The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` reads the current visible snapshot. `get_doc()` and `get_robot_description(env_ids=None)` describe what the link can see.
 
 - **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. A slot that does not declare `is_mobile` counts as mobile once its specs or frames contain a `base` part. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
 - **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.

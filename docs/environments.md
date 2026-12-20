@@ -66,7 +66,7 @@ with open_source(DemoSourceRobotEnv) as env:
         env.close_session()
 ```
 
-Both `env.get_robot_description(slot=0)` on the control connection and `view.get_robot_description(slot=0)` on a session link accept a slot index during an active session; the link uses only the public spec for that slot.
+Both `env.get_robot_description(env_ids=None)` on the control connection and `view.get_robot_description(env_ids=None)` on a session link accept selected slot IDs during an active session; the link uses only the public specs for those slots.
 
 `state_spec` describes `obs["state"][part][field]` and `camera_spec` describes `obs["vision"][camera]`. Each field states its `shape`, `dtype`, `unit`, `frame`, `source`, component `names` and `bounds`. Action fields also state `mode`. See [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) for all parts, fields and frames.
 

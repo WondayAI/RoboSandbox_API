@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -91,9 +91,9 @@ _PRE_AUTH_METHODS = frozenset(
 class SimEnvHandler(Protocol):
     """Low-level backend handler contract for multi-session simulator servers.
 
-    ``get_obs``, ``cancel_chunk``, ``get_doc()`` and ``get_robot_description(slot)``
-    are optional. Without the last two, the server derives both from the active
-    session's ``task_specs``.
+    ``get_obs``, ``cancel_chunk``, ``get_doc()``, ``get_meta_info(env_ids)`` and
+    ``get_robot_description(env_ids)`` are optional. Without the last three, the
+    server derives them from the active session's ``task_specs``.
     """
 
     def get_health(self) -> dict[str, Any]: ...
@@ -143,8 +143,11 @@ class _SandboxEnvHandlerAdapter:
     def get_doc(self) -> str:
         return self._env.get_doc()
 
-    def get_robot_description(self, slot: int = 0) -> dict[str, Any]:
-        return dict(self._env.get_robot_description(slot))
+    def get_meta_info(self, env_ids: list[int] | None = None) -> list[dict[str, Any]]:
+        return [dict(info) for info in self._env.get_meta_info(env_ids)]
+
+    def get_robot_description(self, env_ids: list[int] | None = None) -> list[dict[str, Any]]:
+        return [dict(description) for description in self._env.get_robot_description(env_ids)]
 
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         known = {
@@ -929,16 +932,16 @@ class RpcEnvServer:
             robot=robot_description(specs[0]) if specs else None,
         )
 
-    def _derived_robot(self, session_id: str | None, slot: int = 0) -> dict[str, Any]:
+    def _derived_robot(self, session_id: str | None, env_id: int = 0) -> dict[str, Any]:
         specs = self._session_specs(session_id)
         if not specs:
             raise SandboxError(
                 ErrorCode.SESSION_NOT_FOUND,
                 "create_session() must be called before get_robot_description()",
             )
-        if type(slot) is not int or slot < 0 or slot >= len(specs):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
-        return dict(robot_description(specs[slot]))
+        if type(env_id) is not int or env_id < 0 or env_id >= len(specs):
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid env_id: {env_id!r}")
+        return dict(robot_description(specs[env_id]))
 
     @staticmethod
     def _require_session_id(frame: RpcFrame) -> str:
@@ -1024,16 +1027,46 @@ class RpcEnvServer:
                 text = await asyncio.to_thread(self._derived_doc, frame.session_id)
             return self._reply(frame, MessageType.GET_DOC_RESULT.value, {"text": str(text)})
 
+        if mtype == MessageType.GET_META_INFO.value:
+            specs = self._session_specs(frame.session_id)
+            raw_ids = frame.payload.get("env_ids")
+            env_ids = list(range(len(specs))) if raw_ids is None else select_env_ids(raw_ids, len(specs))
+            get_meta_info = getattr(self._handler, "get_meta_info", None)
+            if callable(get_meta_info):
+                metadata = await asyncio.to_thread(get_meta_info, env_ids)
+            else:
+                metadata = [specs[i].get("metadata") or {} for i in env_ids]
+            if not isinstance(metadata, Sequence) or isinstance(metadata, (str, bytes)):
+                raise SandboxError(ErrorCode.INTERNAL, "get_meta_info must return a sequence")
+            if not all(isinstance(info, Mapping) for info in metadata):
+                raise SandboxError(ErrorCode.INTERNAL, "get_meta_info entries must be mappings")
+            return self._reply(
+                frame,
+                MessageType.GET_META_INFO_RESULT.value,
+                {"meta_infos": [dict(info) for info in metadata]},
+            )
+
         if mtype == MessageType.GET_ROBOT_DESCRIPTION.value:
-            slot = frame.payload.get("slot", 0)
-            if type(slot) is not int or slot < 0:
-                raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
+            specs = self._session_specs(frame.session_id)
+            raw_ids = frame.payload.get("env_ids")
+            env_ids = list(range(len(specs))) if raw_ids is None else select_env_ids(raw_ids, len(specs))
             describe_robot = getattr(self._handler, "get_robot_description", None)
             if callable(describe_robot):
-                res = await asyncio.to_thread(describe_robot, slot)
+                descriptions = await asyncio.to_thread(describe_robot, env_ids)
             else:
-                res = await asyncio.to_thread(self._derived_robot, frame.session_id, slot)
-            return self._reply(frame, MessageType.GET_ROBOT_DESCRIPTION_RESULT.value, dict(res))
+                descriptions = [
+                    await asyncio.to_thread(self._derived_robot, frame.session_id, i)
+                    for i in env_ids
+                ]
+            if not isinstance(descriptions, Sequence) or isinstance(descriptions, (str, bytes)):
+                raise SandboxError(ErrorCode.INTERNAL, "get_robot_description must return a sequence")
+            if not all(isinstance(description, Mapping) for description in descriptions):
+                raise SandboxError(ErrorCode.INTERNAL, "get_robot_description entries must be mappings")
+            return self._reply(
+                frame,
+                MessageType.GET_ROBOT_DESCRIPTION_RESULT.value,
+                {"robot_descriptions": [dict(description) for description in descriptions]},
+            )
 
         if mtype == MessageType.CREATE_SESSION.value:
             params = dict(frame.payload)

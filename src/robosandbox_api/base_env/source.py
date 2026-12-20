@@ -39,6 +39,7 @@ from robosandbox_api.base_env.types import (
     HealthStatus,
     ImageEncoding,
     GetObsResult,
+    MetadataInfo,
     ResetResult,
     RewardMode,
     ScoreResult,
@@ -324,8 +325,10 @@ class BaseEnv(ABC):
     def health(self) -> HealthStatus:
         return clone_data(self._on_health())
 
-    def get_robot_description(self, slot: int = 0) -> RobotDescription:
-        """Describe the robot of one slot in the active session."""
+    def get_robot_description(
+        self, env_ids: Sequence[int] | None = None
+    ) -> list[RobotDescription]:
+        """Describe the robots selected from the active session."""
         self._ensure_open()
         specs = self._active_task_specs
         if not specs:
@@ -333,9 +336,26 @@ class BaseEnv(ABC):
                 ErrorCode.SESSION_NOT_FOUND,
                 "create_session() must be called before get_robot_description()",
             )
-        if type(slot) is not int or slot < 0 or slot >= len(specs):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
-        return clone_data(self._on_get_robot_description(specs[slot], self._active_env_cfg_type))
+        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
+        return [
+            clone_data(self._on_get_robot_description(specs[i], self._active_env_cfg_type))
+            for i in ids
+        ]
+
+    def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]:
+        """Return public static metadata for selected active session slots."""
+        self._ensure_open()
+        specs = self._active_task_specs
+        if not specs:
+            raise SandboxError(
+                ErrorCode.SESSION_NOT_FOUND,
+                "create_session() must be called before get_meta_info()",
+            )
+        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
+        return [
+            clone_data(specs[i].get("metadata") or {})  # type: ignore[return-value]
+            for i in ids
+        ]
 
     def get_doc(self) -> str:
         """Explain the observation and action formats and the available calls.

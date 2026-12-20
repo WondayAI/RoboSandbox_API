@@ -28,6 +28,7 @@ from robosandbox_api.base_env.types import (
     HealthStatus,
     ImageEncoding,
     GetObsResult,
+    MetadataInfo,
     ResetResult,
     RewardMode,
     ScoreResult,
@@ -50,7 +51,11 @@ class SandboxEnv(Protocol):
 
     def get_doc(self) -> str: ...
 
-    def get_robot_description(self, slot: int = 0) -> RobotDescription: ...
+    def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]: ...
+
+    def get_robot_description(
+        self, env_ids: Sequence[int] | None = None
+    ) -> list[RobotDescription]: ...
 
     def create_session(
         self,
@@ -162,7 +167,11 @@ class AsyncSandboxEnv(Protocol):
 
     async def get_doc(self) -> str: ...
 
-    async def get_robot_description(self, slot: int = 0) -> RobotDescription: ...
+    async def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]: ...
+
+    async def get_robot_description(
+        self, env_ids: Sequence[int] | None = None
+    ) -> list[RobotDescription]: ...
 
     async def create_session(
         self,

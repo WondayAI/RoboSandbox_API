@@ -177,7 +177,7 @@ Run `python demos/consumer/evaluation/demo_policy.py --stagger` from the SDK roo
 | --- | --- |
 | Session size and remaining slots | `view.num_envs` and `view.active_env_ids` are properties. The link updates the active list after each action result. |
 | Benchmark, task and robot configuration | Read `bench_name`, `task_name` and `env_cfg_type` from `view.task_specs[i]` when declared by the provider. |
-| Robot layout and action fields | `view.get_robot_description(i)["parts"]` describes the robot. `view.task_specs[i]["metadata"]["action_spec"]` gives the action shapes. `view.action_spec` refers to slot 0. |
+| Robot layout and action fields | `view.get_robot_description(env_ids=[i])[0]["parts"]` describes the robot. `view.task_specs[i]["metadata"]["action_spec"]` gives the action shapes. `view.action_spec` refers to slot 0. |
 | Prediction length | The policy sets `action_horizon`. The examiner sets the step budget and keeps reset seeds and scores private. |
 
 The demo uses a shared action spec for all slots. Its `eval_episode` follows the same loop for one or many robots.

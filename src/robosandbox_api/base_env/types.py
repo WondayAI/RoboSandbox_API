@@ -47,6 +47,11 @@ class TaskSpec(TypedDict, total=False):
     extensions: dict[str, Any]
 
 
+# Kept as a named alias at the API layer so callers can annotate the result of
+# ``get_meta_info`` without importing the data-format module directly.
+MetadataInfo = EpisodeMetadata
+
+
 # ---------------------------------------------------------------------------
 # API results
 # ---------------------------------------------------------------------------

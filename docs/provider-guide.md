@@ -177,6 +177,7 @@ The five required methods return dictionaries. Keep the keyword arguments after 
 | --- | --- | --- |
 | `capabilities` | No arguments beyond `self`. | A `Capabilities` dictionary with `task_ids` (list of strings), `max_slots` (integer) and `api_version` (`PROTOCOL_VERSION`). Advertise only features you support. |
 | `_on_create_session` (`task_specs`) | Session request `params` dictionary. | Includes `task_specs`: one `TaskSpec` per slot with `data_format_version`, `task_name`, `instruction`, default `max_steps` and `metadata` (`robot_spec`, `state_spec`, `action_spec` and, for cameras, `camera_spec`). |
+| `get_meta_info` | Optional `env_ids` selection. | A list of `EpisodeMetadata` dictionaries in the requested slot order. |
 
 The button's `action_spec` declares one field, `arm/joint_state`, with **one value** in meters. The consumer sends `[{"arm": {"joint_state": [0.01]}}]`. The outer list contains one action per slot. The dictionary maps each part to its fields, and the inner list contains the values for that field. `check_action` rejects missing or unknown fields, wrong sizes and non-finite values with `INVALID_ACTION`.
 

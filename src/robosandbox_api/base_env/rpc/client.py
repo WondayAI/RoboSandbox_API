@@ -44,6 +44,7 @@ from robosandbox_api.base_env.types import (
     HealthStatus,
     ImageEncoding,
     GetObsResult,
+    MetadataInfo,
     ResetResult,
     RewardMode,
     ScoreResult,
@@ -414,13 +415,23 @@ class AsyncRpcEnv:
         reply = await self._request(MessageType.GET_DOC, {}, session_id=self.session_id)
         return str(reply.payload.get("text", ""))
 
-    async def get_robot_description(self, slot: int = 0) -> RobotDescription:
-        if type(slot) is not int or slot < 0:
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
+    async def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]:
+        ids = select_env_ids(env_ids, self._session.config.get("num_envs")) if env_ids is not None else None
+        payload = {"env_ids": ids} if ids is not None else {}
         reply = await self._request(
-            MessageType.GET_ROBOT_DESCRIPTION, {"slot": slot}, session_id=self.session_id
+            MessageType.GET_META_INFO, payload, session_id=self.session_id
         )
-        return dict(reply.payload)  # type: ignore[return-value]
+        return list(reply.payload.get("meta_infos") or [])  # type: ignore[return-value]
+
+    async def get_robot_description(
+        self, env_ids: Sequence[int] | None = None
+    ) -> list[RobotDescription]:
+        ids = select_env_ids(env_ids, self._session.config.get("num_envs")) if env_ids is not None else None
+        payload = {"env_ids": ids} if ids is not None else {}
+        reply = await self._request(
+            MessageType.GET_ROBOT_DESCRIPTION, payload, session_id=self.session_id
+        )
+        return list(reply.payload.get("robot_descriptions") or [])  # type: ignore[return-value]
 
     async def create_session(
         self,
@@ -790,8 +801,13 @@ class RpcEnv:
     def get_doc(self) -> str:
         return self._run(self._async.get_doc())
 
-    def get_robot_description(self, slot: int = 0) -> RobotDescription:
-        return self._run(self._async.get_robot_description(slot))
+    def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]:
+        return self._run(self._async.get_meta_info(env_ids))
+
+    def get_robot_description(
+        self, env_ids: Sequence[int] | None = None
+    ) -> list[RobotDescription]:
+        return self._run(self._async.get_robot_description(env_ids))
 
     def create_session(self, **kwargs: Any) -> CreateSessionResult:
         return self._run(self._async.create_session(**kwargs))

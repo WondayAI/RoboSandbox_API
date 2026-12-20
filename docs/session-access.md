@@ -84,20 +84,20 @@ Run [`python demos/consumer/evaluation/demo_policy.py --stagger`](../demos/consu
 | `take_action(actions, env_ids=None)` | One action per requested ID. Returns `step_counts`, `dones` and `executed` for **all slots in session order**. |
 | `take_action_chunk(action_chunks)` | If supported, runs `action_chunks[slot][step]` for all slots. Returns `step_counts`, `dones`, `executed_steps` and one `cancelled` flag. |
 | `cancel_chunk(env_ids=None)` | Requests cancellation at the next step boundary if supported. Check the chunk result for actual progress. |
-| `get_doc()`, `get_robot_description(slot=0)` | Local documentation and a robot description built from the public specs. |
+| `get_doc()`, `get_meta_info(env_ids=None)`, `get_robot_description(env_ids=None)` | Local documentation and metadata or robot descriptions built from the public specs. |
 | `close()` | Disconnects this link and leaves the session open. A context manager does this on exit. |
 
 `view.num_envs`, `view.task_names`, `view.instructions` and `view.task_specs` describe the session at join time. `view.step_counts`, `view.active_env_ids` and `view.is_done` start from that snapshot and update after this link's action calls. `is_done` means every slot has stopped. If another client moves the robots, read the counts and flags returned by `get_obs()` directly.
 
 For portability, use every ID in `view.active_env_ids` and stop when the list is empty. Only providers with `supports_independent_step` allow omitting an unfinished slot. The link has no `capabilities()` method. RoboTwin has only slot 0. Use distinct integer IDs for actions. Over RPC, explicit IDs require a [compatible server](base-env-api.md#take_action).
 
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. Await `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk` and an explicit `close`. Properties, `initial_obs`, `get_doc` and `get_robot_description` remain synchronous. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. Await `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk` and an explicit `close`. Properties, `initial_obs`, `get_doc`, `get_meta_info` and `get_robot_description` remain synchronous. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
 
 ## What the candidate can see
 
 By default, the candidate can read available RGB images, declared public robot state, task instructions and action specs. The link withholds seeds, rewards, scores, success flags, termination reasons, `privileged_info`, `extensions`, provider URDF files and undeclared state.
 
-For slot `i`, read the task from `view.task_specs[i]`. The [simulator adapters](../adapters/README.md#read-the-policy-configuration) also expose `bench_name` and the resolved `env_cfg_type`. Use `view.task_specs[i]["metadata"]["action_spec"]` for that slot's command fields. `view.action_spec` describes only slot 0. Under `view.get_robot_description(i)["parts"]`, `joint_dim` counts arm joints and `control_dim` counts independent end-effector commands when known.
+For slot `i`, read the task from `view.task_specs[i]`. The [simulator adapters](../adapters/README.md#read-the-policy-configuration) also expose `bench_name` and the resolved `env_cfg_type`. Use `view.task_specs[i]["metadata"]["action_spec"]` for that slot's command fields. `view.action_spec` describes only slot 0. Under `view.get_robot_description(env_ids=[i])[0]["parts"]`, `joint_dim` counts arm joints and `control_dim` counts independent end-effector commands when known.
 
 A state field reaches the candidate only when the slot's `state_spec` declares it with a standard [part and field name](base-env-api.md#parts-and-fields), it is not marked `privileged` and its `source` is not `ground_truth`. On a mobile robot, a reading measured from the scene-fixed `env` frame reveals where the robot is, so it is withheld. So is camera `extrinsics`, because a scene camera's pose relative to the moving base reveals the base's motion. Readings in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass unless they are measured from `env`. See [candidate access](base-env-api.md#candidate-access) for the full rules.
 

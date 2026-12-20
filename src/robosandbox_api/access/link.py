@@ -6,7 +6,7 @@ import threading
 
 from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.session import action_env_ids
+from ..base_env.session import action_env_ids, select_env_ids
 from ..base_env.types import (
     GetObsResult,
     TakeActionChunkResult,
@@ -84,11 +84,19 @@ class _Snapshot:
         ids = action_env_ids(value, env_ids, self.num_envs)
         return {key: value} if ids is None else {key: value, "env_ids": ids}
 
-    def get_robot_description(self, slot=0):
-        """Describe the robot of one slot from the specs this link may see."""
+    def get_robot_description(self, env_ids=None):
+        """Describe selected robots from the specs this link may see."""
         self._check_open()
         specs = self._data["task_specs"]
-        return robot_description(specs[slot] if specs else {})
+        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
+        return [robot_description(specs[i]) for i in ids]
+
+    def get_meta_info(self, env_ids=None):
+        """Return public metadata for selected slots in this session link."""
+        self._check_open()
+        specs = self._data["task_specs"]
+        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
+        return [clone_data(specs[i].get("metadata") or {}) for i in ids]
 
     def get_doc(self):
         """Explain the formats and the calls available on this link."""
