@@ -13,7 +13,6 @@ slime_hooks:
 provider: rpc
 task_name: manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170
 env_cfg_type: pi_x5_mobile
-action_type: ee
 image_encoding: jpeg
 max_steps: 20
 max_turns: 6

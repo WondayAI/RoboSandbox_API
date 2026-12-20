@@ -398,7 +398,6 @@ async def run_slime_rl_demo(args: argparse.Namespace) -> dict[str, Any]:
                 h_args = Namespace(
                     task_name=task_name,
                     env_cfg_type=task_cfg,
-                    action_type=args.action_type,
                     image_encoding=args.image_encoding,
                     max_steps=args.max_steps,
                     max_turns=args.max_turns,
@@ -567,7 +566,6 @@ async def run_slime_rl_demo(args: argparse.Namespace) -> dict[str, Any]:
                 hook_args = Namespace(
                     task_name=task_name,
                     env_cfg_type=env_cfg_type,
-                    action_type=args.action_type,
                     image_encoding=args.image_encoding,
                     max_steps=args.max_steps,
                     max_turns=args.max_turns,

@@ -6,7 +6,36 @@ Start with the [Consumer guide](../../docs/consumer-guide.md) to write a policy 
 
 **Local CPU** · Run `python demos/consumer/first_episode.py` from the repository root to move a slider to its target. The [first run guide](../README.md#start-on-a-cpu-without-a-sandbox) shows how to install the package and compare two policies.
 
-For the remaining examples, install `python -m pip install -e '.[rpc]'` once. The local examples use a [mock robot](../provider/mock_robot.py) with two arms and a camera. It scores the fraction of steps completed, so you can check the control loop on a CPU.
+The local examples use a [mock robot](../provider/mock_robot.py) with two arms and a camera. It scores the fraction of steps completed, so you can check the control loop on a CPU. Install `python -m pip install -e '.[rpc]'` for RPC and Docker, including the separate-process examiner.
+
+## Run a batch policy
+
+The [standalone evaluation loop](evaluation/demo_policy.py) follows the same pattern as XPolicyLab's `demo_policy`. It needs only the base SDK and runs without XPolicyLab, a simulator or model weights. From the SDK root, run
+
+```bash
+python -m pip install -e .
+python demos/consumer/evaluation/demo_policy.py --stagger
+python demos/consumer/evaluation/demo_policy.py --num-envs 1
+```
+
+The first command after installation gives slot 1 one extra step before the policy joins. The last prediction spans two steps. When slot 1 finishes, the policy keeps the second action for each remaining slot by its original ID.
+
+```text
+Chunk step 1/2  env_ids=[0, 1, 2]  counts=[3, 4, 3]
+Chunk step 2/2  env_ids=[0, 2]  counts=[4, 4, 4]
+Examiner scores [1.0, 1.0, 1.0]
+```
+
+The second run uses one robot and end-effector poses. Expect `Examiner scores [1.0]`. Use `--action-horizon 1` to predict on every step. The [consumer guide](../../docs/consumer-guide.md#drive-a-batch-policy) explains how to replace the policy and read the effective session settings.
+
+To exercise JPEG transport on the same CPU, install the RPC dependencies for Pillow and run
+
+```bash
+python -m pip install -e '.[rpc]'
+python demos/consumer/evaluation/demo_policy.py --image-encoding jpeg --stagger
+```
+
+The mock camera emits JPEG bytes. The loop decodes each frame to an RGB array before calling `update_obs`. The IDs, step counts and scores match the raw run above.
 
 ## Basic API calls
 
@@ -16,7 +45,7 @@ For the remaining examples, install `python -m pip install -e '.[rpc]'` once. Th
 | [Hold the current joint positions](basic/hold_joints.py) | `python demos/consumer/basic/hold_joints.py` | Four steps, `Scores [1.0]` |
 | [Send three actions at once](basic/take_action_chunk.py) | `python demos/consumer/basic/take_action_chunk.py` | `Executed steps [3]` and `Scores [0.75]` |
 
-For one robot, `take_action([action])` executes one action. In `take_action_chunk([[a, b, c]])`, the inner list is the sequence for that robot. The outer list has one entry per parallel environment.
+For one robot, `take_action([action])` executes one action. In parallel runs, use [`take_action(actions, env_ids=ids)`](../../docs/consumer-guide.md#run-only-the-remaining-slots) to send one action per remaining slot in the requested order. In `take_action_chunk([[a, b, c]])`, the inner list is the sequence for one robot. The outer list still has one entry per parallel environment.
 
 ## Connect to an environment
 
@@ -51,7 +80,7 @@ Start `python demos/provider/serve.py` in a separate terminal. Then run the infe
 python demos/consumer/inference/run_inference.py --provider rpc --url ws://127.0.0.1:19100
 ```
 
-**Use an idle instance.** The inference demo calls `create_session` with `force=True`, which can replace an active session. Use `--action-type joint` if the service returns joint positions but omits end-effector poses.
+**Use an idle instance.** The inference demo calls `create_session` with `force=True`, which can replace an active session.
 
 For a simulator with its own dependencies, see [how to start RoboDojo or RoboTwin and connect a client](../../adapters/README.md#run-the-simulator-as-an-rpc-service).
 
@@ -63,13 +92,13 @@ For a deployed model, set `SANDBOX_URL` to the WebSocket address, `TOKEN_FILE` t
 ```bash
 python demos/consumer/inference/run_inference.py \
   --provider rpc --url "$SANDBOX_URL" --token-file "$TOKEN_FILE" \
-  --env-cfg-type dual_yam --action-type ee --max-turns 5 \
+  --env-cfg-type dual_yam --max-turns 5 \
   --sglang-url http://127.0.0.1:30100 --model-dir "$MODEL_DIR"
 
 python demos/consumer/inference/run_inference.py \
   --provider docker --image "$SANDBOX_IMAGE" --docker-renderer ovrtx \
   --wspkg-dir /data/wondersim --gpu 0 \
-  --env-cfg-type dual_yam --action-type ee --max-turns 5 \
+  --env-cfg-type dual_yam --max-turns 5 \
   --sglang-url http://127.0.0.1:30100 --model-dir "$MODEL_DIR"
 ```
 
@@ -133,7 +162,7 @@ CUDA_VISIBLE_DEVICES="$TRAINING_GPU" python demos/consumer/rl/train_slime.py \
   --sglang-router http://127.0.0.1:30100 \
   --sglang-workers http://127.0.0.1:30004 \
   --model-dir /path/to/Qwen3.5-4B \
-  --action-type ee --rl-steps 10 --group-size 4 --max-turns 4
+  --rl-steps 10 --group-size 4 --max-turns 4
 ```
 
 </details>

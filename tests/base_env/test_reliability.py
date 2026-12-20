@@ -278,9 +278,9 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
                 return super()._on_take_action(session_id, [{"a": 1}], batch_id=batch_id)
             return super()._on_take_action(session_id, actions, batch_id=batch_id)
 
-        def cancel_chunk(self, *, session_id: str | None = None, batch_id: str | None = None) -> dict[str, Any]:
+        def cancel_chunk(self, *, env_ids=None, session_id=None, batch_id=None):
             cancel_seen.set()
-            return super().cancel_chunk(session_id=session_id, batch_id=batch_id)
+            return super().cancel_chunk(env_ids=env_ids, session_id=session_id, batch_id=batch_id)
 
     backend = _SlowStepEnv()
     server = RpcEnvServer(
@@ -372,7 +372,6 @@ async def test_async_pod_pool_failover_and_zero_slot_busy() -> None:
                     pool.run_rollout(
                         episode_idx=i,
                         task_name="align_blocks",
-                        action_type="joint",
                         image_encoding="jpeg",
                         max_steps=3,
                         seed=10 + i,
@@ -392,7 +391,6 @@ async def test_async_pod_pool_failover_and_zero_slot_busy() -> None:
             policy_out = await pool.run_rollout(
                 episode_idx=99,
                 task_name="align_blocks",
-                action_type="joint",
                 image_encoding="raw",
                 max_steps=2,
                 seed=99,
@@ -469,7 +467,6 @@ async def test_slime_generate_rollout_attaches_fault_classification_on_error() -
     class _Args:
         task_name = "align_blocks"
         env_cfg_type = "arx_x5"
-        action_type = "joint"
         image_encoding = "raw"
         max_steps = 3
         max_turns = 2
@@ -610,7 +607,7 @@ def test_pool_default_action_holds_readings_and_tools_reject_malformed_numbers()
     assert err.value.code is ErrorCode.INVALID_ACTION
 
     with FakeRobotEnv() as env:
-        env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="joint")
+        env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
         env.reset(seeds=[0])
         tools = RoboSandboxAdapter(env)
         bad = tools.act(delta={"left_arm": {"joint_state": [[0.1, 0.2], 0.3]}})  # type: ignore[dict-item]
@@ -646,7 +643,6 @@ async def test_async_pod_pool_quarantines_dead_pod_off_queue_while_healthy_pods_
                     pool.run_rollout(
                         episode_idx=i,
                         task_name="align_blocks",
-                        action_type="joint",
                         max_steps=3,
                         seed=i,
                         max_attempts=3,

@@ -45,11 +45,16 @@ OPERATIONS = frozenset({"get_obs", "take_action", "take_action_chunk", "cancel_c
 _FRAME_KEYS = frozenset({"data_format_version", "instruction"})
 _CAMERA_FIELDS = CAMERA_FIELDS - DEPTH_FIELDS - CALIBRATION_FIELDS
 _TASK_KEYS = frozenset(
-    {"data_format_version", "task_id", "task_name", "instruction", "max_steps", "action_type"}
+    {
+        "data_format_version", "bench_name", "env_cfg_type", "task_id", "task_name",
+        "instruction", "max_steps",
+    }
 )
 _TIMING_KEYS = frozenset({"frequency_hz", "physics_dt_s", "decimation"})
 _ROBOT_KEYS = frozenset({"name", "embodiment", "is_mobile", "base_link"})
-_PART_KEYS = frozenset({"kind", "joint_names", "base_link", "ee_link", "tcp_link"})
+_PART_KEYS = frozenset(
+    {"kind", "joint_names", "joint_dim", "control_dim", "base_link", "ee_link", "tcp_link"}
+)
 _FIELD_KEYS = (
     "shape", "dtype", "unit", "frame", "reference_link", "source", "names", "bounds",
     "description", "mode",
@@ -137,7 +142,6 @@ def initial_data(snapshot, config, sensors, policy=None):
         for slot, spec in enumerate(session_task_specs(config))
     ]
     result["task_specs"] = specs
-    result["action_type"] = specs[0].get("action_type") if specs else None
     result["action_spec"] = session_action_spec(specs)
     result.setdefault("task_names", [spec.get("task_name", "") for spec in specs])
     result.setdefault("instructions", [obs.get("instruction", "") for obs in observations])
@@ -219,8 +223,6 @@ def _camera_fields(sensors: Mapping[str, bool], mobile: bool) -> frozenset[str]:
 def _public_spec(spec, observation, sensors, mobile):
     """Describe this slot's task with the same reductions as its frames."""
     result = _leaves(spec, _TASK_KEYS)
-    if isinstance(spec.get("action_types"), (list, tuple)):
-        result["action_types"] = [mode for mode in spec["action_types"] if isinstance(mode, str)]
     metadata = spec.get("metadata") or {}
     public = _leaves(metadata, _TIMING_KEYS)
 

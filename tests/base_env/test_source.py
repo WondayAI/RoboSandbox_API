@@ -38,10 +38,9 @@ from tests.fake_env import FakeRobotEnv
 def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
     with FakeRobotEnv() as env:
         assert isinstance(env, SandboxEnv)
+        assert not hasattr(env, "describe_task")
         caps = env.capabilities()
         assert caps["supports_heterogeneous_tasks"] is True
-        spec = env.describe_task("align_blocks", env_cfg_type="arx_x5")
-        assert spec["metadata"]["robot_spec"]["name"] == "arx_x5"
 
         sess = env.create_session(
             tasks={"align_blocks": 1, "cover_blocks": 1},
@@ -49,6 +48,7 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
             terminate_on_success=True,
             max_steps=3,
         )
+        assert sess["task_specs"][0]["metadata"]["robot_spec"]["name"] == "arx_x5"
         assert set(sess) == CreateSessionResult.__required_keys__ == {
             "session_id", "num_envs", "task_specs", "sensors",
             "auto_reset", "terminate_on_success", "max_steps_per_env",
@@ -254,33 +254,29 @@ def test_standard_rgb_jpeg_preserves_rgb_channel_order() -> None:
     assert isinstance(obs["vision"]["cam_head"]["color"], np.ndarray)
 
 
-def test_action_spec_follows_action_type_and_exam_view_copies_metadata() -> None:
+def test_action_spec_and_exam_view_copy_metadata() -> None:
     with FakeRobotEnv() as env:
-        joint = env.describe_task("align_blocks", action_type="joint")
-        ee = env.describe_task("align_blocks", action_type="ee")
-        ee_spec = ee["metadata"]["action_spec"]
-        assert joint["data_format_version"] == DATA_FORMAT_VERSION
-        assert (joint["action_type"], ee["action_type"]) == ("joint", "ee")
-        assert action_dim(joint["metadata"]["action_spec"]) == 12
-        assert {part: list(fields) for part, fields in ee_spec.items()} == {
-            "left_arm": ["ee_pose"],
-            "right_arm": ["ee_pose"],
-        }
-        assert ee_spec["left_arm"]["ee_pose"]["frame"] == "base"
-        assert ee_spec["left_arm"]["ee_pose"]["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
-
-        sess = env.create_session(tasks="align_blocks", num_envs=2, action_type="ee", max_steps=3)
-        assert env.action_type == "ee"
+        sess = env.create_session(tasks="align_blocks", num_envs=2, max_steps=3)
         assert len(sess["task_specs"]) == 2
-        assert all(slot["action_type"] == "ee" for slot in sess["task_specs"])
+        spec = sess["task_specs"][0]
+        action_spec = dict(spec["metadata"]["action_spec"])
+        assert spec["data_format_version"] == DATA_FORMAT_VERSION
+        assert "action_type" not in spec
+        assert action_dim(action_spec) == 12
+        assert {part: list(fields) for part, fields in action_spec.items()} == {
+            "left_arm": ["joint_state", "ee_pose"],
+            "right_arm": ["joint_state", "ee_pose"],
+        }
+        assert action_spec["left_arm"]["ee_pose"]["frame"] == "base"
+        assert action_spec["left_arm"]["ee_pose"]["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
+
         sess["task_specs"][0]["metadata"].clear()
-        assert sess["task_specs"][1]["metadata"]["action_spec"] == ee_spec
-        assert env.action_spec == ee_spec
+        assert sess["task_specs"][1]["metadata"]["action_spec"] == action_spec
+        assert env.action_spec == action_spec
 
         env.reset(seeds=[1, 2])
         view = exam_view(env=env)
-        assert view.action_type == "ee"
-        assert view.action_spec == ee_spec
+        assert view.action_spec == action_spec
         assert len(view.task_specs) == 2
         assert list(view.task_specs[0]["metadata"]["camera_spec"]) == ["cam_head"]
 
@@ -289,7 +285,7 @@ def test_action_spec_follows_action_type_and_exam_view_copies_metadata() -> None
         leaked["left_arm"]["tampered"] = {}
         view.task_specs[0]["metadata"].clear()
         assert "tampered" not in view.action_spec["left_arm"]
-        assert view.task_specs[0]["metadata"]["action_spec"] == ee_spec
+        assert view.task_specs[0]["metadata"]["action_spec"] == action_spec
 
 
 def test_create_session_reports_resolved_slots_with_format_action_specs() -> None:
@@ -306,8 +302,8 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
             self.returned_specs: list | None = None
             self.closed: list[str] = []
 
-        def describe_task(self, *args, **kwargs):
-            spec = super().describe_task(*args, **kwargs)
+        def _build_task_spec(self, *args, **kwargs):
+            spec = super()._build_task_spec(*args, **kwargs)
             spec["metadata"]["action_spec"].update(self.extra_fields)
             return spec
 
@@ -323,12 +319,12 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
             return super()._on_close_session(session_id)
 
     with HookSpecEnv() as env:
-        ee_spec = env.describe_task("align_blocks", action_type="ee")["metadata"]["action_spec"]
-        sess = env.create_session(tasks="align_blocks", action_type="ee")
+        spec = env._build_task_spec("align_blocks")["metadata"]["action_spec"]
+        sess = env.create_session(tasks="align_blocks")
         assert set(sess) == CreateSessionResult.__required_keys__
-        assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec == ee_spec
+        assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec == spec
         env.reset(seeds=[1])
-        assert exam_view(env=env).action_spec == ee_spec
+        assert exam_view(env=env).action_spec == spec
 
         # Every reader of the result sees the slots that BaseEnv looked up, in order.
         names = ["align_blocks", "cover_blocks"]
@@ -341,20 +337,20 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
         # A forced replacement that declares a field outside the format leaves no session.
         env.extra_fields = {"locomotion": {"velocity": field_spec(3, mode="velocity")}}
         with pytest.raises(ValueError, match="locomotion"):
-            env.create_session(tasks="align_blocks", action_type="ee", force=True)
+            env.create_session(tasks="align_blocks", force=True)
         assert env.action_spec is None and len(env.closed) == 1
         env.extra_fields = {}
-        env.returned_specs = [None, env.describe_task("align_blocks", action_type="ee")]
+        env.returned_specs = [None, env._build_task_spec("align_blocks")]
         with pytest.raises(ValueError, match="not TaskSpec mappings"):
-            env.create_session(tasks={"align_blocks": 2}, action_type="ee", force=True)
+            env.create_session(tasks={"align_blocks": 2}, force=True)
         assert env.action_spec is None and len(env.closed) == 2
-        env.returned_specs = [env.describe_task("align_blocks")]
+        env.returned_specs = [env._build_task_spec("align_blocks")]
         with pytest.raises(ValueError, match="one TaskSpec per slot"):
             env.create_session(tasks="align_blocks", num_envs=2)
         assert env.session_id is None and len(env.closed) == 3
         env.returned_specs = None
-        env.create_session(tasks="align_blocks", action_type="ee")
-        assert env.action_spec == ee_spec
+        env.create_session(tasks="align_blocks")
+        assert env.action_spec == spec
 
 
 def test_session_uses_effective_settings_and_rejects_incomplete_limits() -> None:
@@ -386,12 +382,9 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
         def capabilities(self):
             return {"task_ids": ["t"]}
 
-        def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
-            return {"task_name": task_name}
-
         def _on_create_session(self, params):
             return {
-                "task_specs": [self.describe_task("t", action_type=params["action_type"])],
+                "task_specs": [{"task_name": "t"}],
                 "num_envs": 1,
                 "max_steps_per_env": [5],
             }
@@ -418,13 +411,10 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
                 "supported_reward_modes": ["progress_delta"],
             }
 
-        def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
-            arm = joint_spec([f"joint{i}" for i in range(1, 7)], mode="absolute")
-            return {"task_name": task_name, "metadata": {"action_spec": {"arm": {"joint_state": arm}}}}
-
         def _on_create_session(self, params):
+            arm = joint_spec([f"joint{i}" for i in range(1, 7)], mode="absolute")
             return {
-                "task_specs": [self.describe_task("t", action_type=params["action_type"])],
+                "task_specs": [{"task_name": "t", "metadata": {"action_spec": {"arm": {"joint_state": arm}}}}],
                 "num_envs": 1,
                 "max_steps_per_env": [5],
             }

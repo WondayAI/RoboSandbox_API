@@ -60,8 +60,8 @@ class RichEnv(FakeRobotEnv):
         obs["metadata"] = {"secret": True}
         return obs
 
-    def describe_task(self, *args, **kwargs):
-        spec = super().describe_task(*args, **kwargs)
+    def _build_task_spec(self, *args, **kwargs):
+        spec = super()._build_task_spec(*args, **kwargs)
         metadata = spec["metadata"]
         state = metadata["state_spec"]
         state["left_arm"]["joint_state"].update(private="secret", frame={"score": 1})
@@ -243,8 +243,8 @@ async def test_mobile_robot_links_keep_robot_frame_readings_only():
     }
 
     class MobileEnv(RichEnv):
-        def describe_task(self, *args, **kwargs):
-            spec = super().describe_task(*args, **kwargs)
+        def _build_task_spec(self, *args, **kwargs):
+            spec = super()._build_task_spec(*args, **kwargs)
             metadata = spec["metadata"]
             metadata["frequency_hz"] = 25.0
             metadata["robot_spec"]["is_mobile"] = True
@@ -373,8 +373,8 @@ def test_slot_that_drives_a_base_counts_as_mobile_without_a_declaration():
 
 async def test_slot_specific_declarations_and_frames_follow_subset_order():
     class MixedEnv(FakeRobotEnv):
-        def describe_task(self, task_name, *args, **kwargs):
-            spec = super().describe_task(task_name, *args, **kwargs)
+        def _build_task_spec(self, task_name, *args, **kwargs):
+            spec = super()._build_task_spec(task_name, *args, **kwargs)
             mobile = task_name == "cover_blocks"
             spec["metadata"]["robot_spec"]["is_mobile"] = mobile
             spec["metadata"]["state_spec"] = {
@@ -439,8 +439,8 @@ async def test_slot_specific_declarations_and_frames_follow_subset_order():
 
 def test_sparse_final_frame_cannot_restore_mobile_world_transforms():
     class SparseEnv(RichEnv):
-        def describe_task(self, *args, **kwargs):
-            spec = super().describe_task(*args, **kwargs)
+        def _build_task_spec(self, *args, **kwargs):
+            spec = super()._build_task_spec(*args, **kwargs)
             # Without a declaration, a chassis reading marks the slot as mobile.
             del spec["metadata"]["robot_spec"]["is_mobile"]
             spec["metadata"]["state_spec"]["left_arm"] = {
@@ -476,8 +476,8 @@ def test_sparse_final_frame_cannot_restore_mobile_world_transforms():
 
 def test_visuotactile_frames_and_reference_image_reach_links():
     class TactileEnv(FakeRobotEnv):
-        def describe_task(self, *args, **kwargs):
-            spec = super().describe_task(*args, **kwargs)
+        def _build_task_spec(self, *args, **kwargs):
+            spec = super()._build_task_spec(*args, **kwargs)
             spec["metadata"]["camera_spec"]["cam_left_tactile_pad_0"] = {
                 "sensor_type": "visuotactile",
                 "shape": [16, 16, 3],
@@ -767,7 +767,6 @@ async def test_direct_requests_are_bound_checked_before_replay_and_projected():
                 "issue_token",
                 "revoke_token",
                 "session_snapshot",
-                "describe_task",
                 "capabilities",
                 "get_doc",
                 "get_robot_description",

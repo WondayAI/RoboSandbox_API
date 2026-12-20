@@ -15,7 +15,6 @@ from typing import Any
 
 from robosandbox_api import (
     ActionSpec,
-    ActionType,
     DataSource,
     FieldSpec,
     RobotSpec,
@@ -25,8 +24,6 @@ from robosandbox_api import (
     joint_spec,
     pose_spec,
 )
-
-ACTION_TYPES: tuple[ActionType, ...] = ("joint", "ee")
 
 
 @dataclass(frozen=True)
@@ -79,7 +76,7 @@ def robot_spec(
     """
     parts: dict[str, Any] = {}
     for arm in arms:
-        part: dict[str, Any] = {"kind": "arm"}
+        part: dict[str, Any] = {"kind": "arm", "joint_dim": arm.dof}
         if arm.joint_names:
             part["joint_names"] = list(arm.joint_names)
         if arm.base_link:
@@ -87,7 +84,7 @@ def robot_spec(
         if arm.ee_link:
             part["ee_link"] = arm.ee_link
         parts[arm.arm] = part
-        ee: dict[str, Any] = {"kind": "hand" if arm.hand else "gripper"}
+        ee: dict[str, Any] = {"kind": "hand" if arm.hand else "gripper", "control_dim": arm.ee_dof}
         if arm.ee_joint_names:
             ee["joint_names"] = list(arm.ee_joint_names)
         parts[arm.ee] = ee
@@ -118,13 +115,13 @@ def state_spec(
     return spec  # type: ignore[return-value]
 
 
-def action_spec(arms: Sequence[Arm], action_type: ActionType) -> ActionSpec:
-    """Absolute arm targets in joint space or as end-effector poses, plus end-effector targets."""
+def action_spec(arms: Sequence[Arm]) -> ActionSpec:
+    """Absolute arm targets (``joint_state`` or ``ee_pose`` per arm), plus end-effector targets."""
     spec: dict[str, dict[str, Any]] = {}
     for arm in arms:
-        if action_type == "ee":
-            spec[arm.arm] = {"ee_pose": pose_spec("base", mode="absolute")}
-        else:
-            spec[arm.arm] = {"joint_state": _arm_joints(arm, mode="absolute")}
+        spec[arm.arm] = {
+            "joint_state": _arm_joints(arm, mode="absolute"),
+            "ee_pose": pose_spec("base", mode="absolute"),
+        }
         spec[arm.ee] = {"joint_state": _ee_joints(arm, mode="absolute")}
     return spec  # type: ignore[return-value]

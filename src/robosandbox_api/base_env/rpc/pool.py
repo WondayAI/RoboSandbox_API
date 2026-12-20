@@ -74,7 +74,7 @@ class PodSlot:
 
     url: str
     client: AsyncRpcEnv | None = None
-    session_key: tuple[str, str | None, str, str] | None = None
+    session_key: tuple[str, str | None, str] | None = None
     unhealthy_until: float = 0.0
     consecutive_failures: int = 0
 
@@ -255,7 +255,6 @@ class AsyncPodPool:
         *,
         task_name: str,
         env_cfg_type: str | None = None,
-        action_type: str = "joint",
         image_encoding: str = "jpeg",
         max_steps: int = 20,
     ) -> AsyncRpcEnv:
@@ -272,7 +271,7 @@ class AsyncPodPool:
             )
             await slot.client.connect()
 
-        desired_key = (task_name, env_cfg_type, action_type, image_encoding)
+        desired_key = (task_name, env_cfg_type, image_encoding)
         if slot.session_key != desired_key or not slot.client.session_id:
             if slot.client.session_id:
                 try:
@@ -284,7 +283,6 @@ class AsyncPodPool:
                 env_cfg_type=env_cfg_type,
                 num_envs=1,
                 terminate_on_success=True,
-                action_type=action_type,
                 image_encoding=image_encoding,
                 max_steps=max_steps,
                 force=True,
@@ -298,7 +296,6 @@ class AsyncPodPool:
         episode_idx: int,
         task_name: str,
         env_cfg_type: str | None = None,
-        action_type: str = "joint",
         image_encoding: str = "jpeg",
         max_steps: int = 5,
         seed: int = 0,
@@ -324,7 +321,6 @@ class AsyncPodPool:
                     slot,
                     task_name=task_name,
                     env_cfg_type=env_cfg_type,
-                    action_type=action_type,
                     image_encoding=image_encoding,
                     max_steps=max_steps,
                 )

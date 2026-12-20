@@ -44,6 +44,15 @@ def test_first_episode_compares_reaching_and_holding():
     assert "Target reached False\nScore 0.0" in holding
 
 
+def test_demo_policy_cli_reports_remaining_slots_and_full_counts():
+    output = run_demo("consumer/evaluation/demo_policy.py", "--stagger")
+    assert output.splitlines()[-3:] == [
+        "Chunk step 1/2  env_ids=[0, 1, 2]  counts=[3, 4, 3]",
+        "Chunk step 2/2  env_ids=[0, 2]  counts=[4, 4, 4]",
+        "Examiner scores [1.0, 1.0, 1.0]",
+    ]
+
+
 def _move(cm):
     return {"arm": {"joint_state": [cm / 100]}}
 

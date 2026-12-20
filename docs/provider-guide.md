@@ -6,17 +6,16 @@ For example, implement `_on_take_action` once. A local Python client and a remot
 
 [Run the example](#run-a-one-button-environment) · [Session lifecycle](#session-lifecycle) · [Inputs and outputs](#inputs-and-outputs) · [Optional methods](#optional-methods) · [Full BaseEnv API reference](base-env-api.md)
 
-## Six required methods
+## Five required methods
 
-Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` and `describe_task` directly. The other four methods are **hooks** that `BaseEnv` calls for you. If your class defines `__init__`, call `super().__init__()` first.
+Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` directly. The other four methods are **hooks** that `BaseEnv` calls for you. If your class defines `__init__`, call `super().__init__()` first.
 
 | The consumer calls | You implement | Your job |
 | --- | --- | --- |
 | `env.capabilities()` | `capabilities` | List available tasks, supported features and how many environments can run together. |
-| `env.describe_task(...)` | `describe_task` | Tell the consumer what to do and which actions the robot accepts. |
-| `env.create_session(...)` | `_on_create_session` | Check the requested settings and allocate the simulator resources. |
+| `env.create_session(...)` | `_on_create_session` | Check the requested settings, allocate simulator resources and return each slot's `TaskSpec`. |
 | `env.reset(...)` | `_on_reset` | Initialize the slots and supply the first frames to the internal snapshot. |
-| `env.take_action(actions)` | `_on_take_action` | Apply one action per environment and return the result. |
+| `env.take_action(actions, env_ids=None)` | `_on_take_action` | Apply one action per selected slot and report status for all slots. |
 | `env.score()` or `env.finish()` | `_on_score` | Report progress and whether the goal was reached. By default, `finish()` calls this hook with `final_check=True`. |
 
 ## Run a one-button environment
@@ -47,16 +46,13 @@ class ButtonEnv(BaseEnv):
     def capabilities(self):
         return {"api_version": PROTOCOL_VERSION, "task_ids": ["button"], "max_slots": 1, "supports_get_obs": True}
 
-    def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
+    def _build_task_spec(self, task_name):
         if task_name != "button":
             raise SandboxError(ErrorCode.TASK_NOT_FOUND, "Choose the button task")
-        if action_type not in (None, "joint"):
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use joint control")
         return {
             "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
             "instruction": "Press the button in one move.",
-            "action_type": "joint",
             "max_steps": 1,
             "metadata": {
                 "robot_spec": {
@@ -74,7 +70,7 @@ class ButtonEnv(BaseEnv):
 
     def _on_create_session(self, params):
         task = params.get("tasks", params.get("task_name"))
-        spec = self.describe_task(task, action_type=params["action_type"])
+        spec = self._build_task_spec(task)
         if params.get("num_envs", 1) != 1 or params["auto_reset"]:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use one slot and manual reset")
         if params.get("max_steps", 1) != 1:
@@ -95,9 +91,9 @@ class ButtonEnv(BaseEnv):
         self.steps = 0
         return {"observations": [self._observation()]}
 
-    def _on_take_action(self, session_id, actions, *, batch_id=None):
+    def _on_take_action(self, session_id, actions, *, batch_id=None, env_ids=None):
         if self.steps:
-            raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
+            return {"step_counts": [self.steps], "dones": [True], "executed": [False]}
         if not isinstance(actions, list) or len(actions) != 1:
             raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the button")
         # BaseEnv resolved self.action_spec from the first slot in task_specs.
@@ -117,6 +113,7 @@ class ButtonEnv(BaseEnv):
         return {
             "scores": [float(self.pressed)],
             "goal_success": [self.pressed],
+            "dones": [self.steps == 1],
             "step_counts": [self.steps],
         }
 
@@ -163,7 +160,7 @@ create_session()
 close_session()
 ```
 
-1. **Discover the task.** Consumers can call `capabilities()` and `describe_task()` before allocating a simulator.
+1. **Discover tasks.** Consumers can call `capabilities()` (or `get_doc()`) before allocating a simulator.
 2. **Create a session.** `BaseEnv` supplies a `session_id` if you omit it. A second request while the session is active raises `SLOT_BUSY` by default.
 3. **Reset before acting.** A full reset starts a batch. Read the first observations with `get_obs()`. `BaseEnv` supplies a `batch_id` if you omit it and generates a fresh `episode_id` on each reset. Consumers can omit IDs when acting on the active batch.
 4. **Act and measure.** `take_action()` advances the simulation. `score()` reads progress without ending the batch. Even when every slot reports `done`, the consumer can still call `finish()` to get the final report.
@@ -172,18 +169,20 @@ close_session()
 
 ## Inputs and outputs
 
-The six required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The sections below cover the button example. Use the [BaseEnv API reference](base-env-api.md) for every parameter, return field and default, including [action and observation shapes](base-env-api.md#data-formats) and [how slots are ordered](base-env-api.md#slot-order).
+The five required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The sections below cover the button example. Use the [BaseEnv API reference](base-env-api.md) for every parameter, return field and default, including [action and observation shapes](base-env-api.md#data-formats) and [how slots are ordered](base-env-api.md#slot-order).
 
 ### Describe the environment
 
 | Method | Input | Return |
 | --- | --- | --- |
 | `capabilities` | No arguments beyond `self`. | A `Capabilities` dictionary with `task_ids` (list of strings), `max_slots` (integer) and `api_version` (`PROTOCOL_VERSION`). Advertise only features you support. |
-| `describe_task` | A task name, optional `env_cfg_type` (robot configuration) and optional `action_type` (`"joint"` or `"ee"` for end-effector control). | A `TaskSpec` with `data_format_version`, `task_name`, `instruction`, `action_type`, a default `max_steps` and `metadata`. `metadata` holds `robot_spec`, `state_spec`, `action_spec` and, for cameras, `camera_spec`. |
+| `_on_create_session` (`task_specs`) | Session request `params` dictionary. | Includes `task_specs`: one `TaskSpec` per slot with `data_format_version`, `task_name`, `instruction`, default `max_steps` and `metadata` (`robot_spec`, `state_spec`, `action_spec` and, for cameras, `camera_spec`). |
 
 The button's `action_spec` declares one field, `arm/joint_state`, with **one value** in meters. The consumer sends `[{"arm": {"joint_state": [0.01]}}]`. The outer list contains one action per slot. The dictionary maps each part to its fields, and the inner list contains the values for that field. `check_action` rejects missing or unknown fields, wrong sizes and non-finite values with `INVALID_ACTION`.
 
 The state reading at the same path uses the same unit, so a consumer can send a reading back as a target. `BaseEnv` provides `get_doc()` and `get_robot_description()` from these declarations. For a new robot, choose part and field names, units and frames from [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20). The [single-arm example](base-env-api.md#single-arm-provider-example) declares six arm joints, a gripper and two cameras.
+
+For policies that choose a model by task and robot, include `bench_name` and the resolved `env_cfg_type` alongside `task_name` in each slot's `TaskSpec`. In `metadata.robot_spec.parts`, declare each arm's `joint_dim` even in pose control and each end effector's `control_dim`. A gripper with two coupled fingers can take a single command. These fields are visible on [session links](session-access.md#what-the-candidate-can-see). Keep private data out of public descriptions and mark simulated ground truth with `source="ground_truth"` or `privileged=True`.
 
 ### Create a session
 
@@ -192,16 +191,14 @@ The state reading at the same path uses the same unit, so a consumer can send a 
 | Key in `params` | Meaning |
 | --- | --- |
 | `tasks` or `task_name` | `tasks` can be one name, a list of names in slot order, or a mapping from name to count. `task_name` is the single-task alternative. The button accepts a single name. |
-| `num_envs`, `env_cfg_type`, `action_type` | Requested slot count, robot configuration and control mode. The default control mode is `"joint"`. |
+| `num_envs`, `env_cfg_type` | Requested slot count and robot configuration. |
 | `max_steps` | An integer, a list of limits in slot order or a mapping from task name to limit. Accept the forms your simulator supports. |
 | `terminate_on_success`, `auto_reset` | Whether success ends an episode early and whether to start another episode automatically. Both flags default to `False`. |
 | `sensors`, `image_encoding`, `jpeg_quality` | `sensors` contains boolean `depth` and `calibration` settings. Image encoding is `"raw"` or `"jpeg"`. |
 | `reward_mode` | One of the advertised `supported_reward_modes`, such as `"sparse"`. If the caller omits it, `BaseEnv` selects the first advertised mode, or leaves the key out if none are listed. |
 | `output_subdir` and custom options | An optional output directory name. If the consumer passes `extra`, its keys appear directly in `params`. |
 
-Return a hook dictionary with `num_envs` and one `TaskSpec` per slot in `task_specs`.
-
-Return the effective step limit for each slot in `max_steps_per_env`. `BaseEnv` fills in `sensors`, `auto_reset` and `terminate_on_success` from the request unless the hook reports different settings. It builds the [seven-field public result](base-env-api.md#create_session) and discards extra top-level keys.
+Return `num_envs`, one `TaskSpec` per slot in `task_specs` and each slot's effective limit in `max_steps_per_env`. `BaseEnv` fills in `sensors`, `auto_reset` and `terminate_on_success` from the request unless the hook reports different settings. It builds the [seven-field public result](base-env-api.md#create_session) and discards extra top-level keys.
 
 Low-level RPC handlers should explicitly report `terminate_on_success` and the captured `sensors`. To preserve session access restrictions, a missing early-stop flag defaults to `True` and missing sensor settings default to disabled. RPC encodes `sensors` as a dictionary of booleans and the Python client returns a `SensorConfig` instance.
 
@@ -215,7 +212,16 @@ If you allocate resources per session, handle replacement too. With `force=True`
 
 An observation describes one slot. Set `data_format_version` and `time/timestamp_ns`. Put robot readings under `state/{part}/{field}` as declared in `state_spec` and camera frames under `vision/{cam}`. For example, `obs["vision"]["cam_head"]["color"]` holds a raw RGB array with shape `(height, width, 3)` and dtype `uint8`, or JPEG bytes when requested. Put simulation truth under `privileged_info` and other Provider data under `extensions`. See the [observation format](base-env-api.md#observation) for every field.
 
-**`_on_take_action(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Return these lists in the same slot order as `actions`. The public [`TakeActionResult`](base-env-api.md#take_action) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `get_obs()` and new session links.
+**`_on_take_action(self, session_id, actions, *, batch_id=None, env_ids=None)`** advances the selected robots by one control step. With `env_ids=None`, actions follow session order. For an explicit selection, `BaseEnv` validates the IDs and action count before calling the hook. Pair `actions[i]` with slot `env_ids[i]`. Skip finished slots and validate all remaining commands against their own `self.task_specs[slot]["metadata"]["action_spec"]` and bounds before moving any robot.
+
+Choose the hook signature that matches your simulator.
+
+- **Independent slots.** Declare `env_ids=None` explicitly and advertise `supports_independent_step=True`. Leave unselected and previously finished slots unchanged. The [mock robot](../demos/provider/mock_robot.py) shows this pattern.
+- **Shared clock.** Like [RoboDojo](../adapters/robodojo/env.py), omit `env_ids` from the hook. For an explicit selection, `BaseEnv` rejects a missing unfinished slot with `UNSUPPORTED_OPERATION`, restores session order and fills finished slots with `None`. A hook that accepts only `**kwargs` for extra options follows this same path. If you declare `env_ids` yourself, enforce this constraint before advancing the simulator.
+
+Return one entry per session slot in the original session order, even for a subset or a reordered request. The public [`TakeActionResult`](base-env-api.md#take_action) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `get_obs()` and new session links.
+
+For example, when slot 1 has finished, `env_ids=[2, 0]` maps the first action to slot 2. If both remaining slots move, return `executed=[True, False, True]`. An observation read with the same IDs returns two frames, slot 2 first.
 
 | Hook field | One value per slot |
 | --- | --- |
@@ -230,9 +236,7 @@ Your adapter decides when to stop. With `terminate_on_success=False`, remember a
 
 ### Report the score
 
-`_on_score(self, session_id, *, batch_id=None, final_check=False)` reads the current state without advancing it. Return a `ScoreResult` with `scores` (floats), `goal_success` (booleans) and `step_counts` (integers), all in slot order.
-
-Return `goal_success` explicitly if success has its own rule. Otherwise `BaseEnv` infers success from `score >= 1.0`. It fills missing step counts with zeros. The default `finish()` requests a final check and adds a `summary` with `num_envs`, `mean_score` and `success_rate`.
+`_on_score(self, session_id, *, batch_id=None, final_check=False)` reads the current state without advancing it. Supply `scores`, `goal_success`, `dones` and `step_counts` in session order. `BaseEnv` fills missing success flags from `score >= 1.0`, missing done flags with `False` and missing counts with zero. It normalizes `reward_breakdown` to complete the [five-field public result](base-env-api.md#score). The default `finish()` requests a final check and adds a `summary` with `num_envs`, `mean_score` and `success_rate`.
 
 ## Optional methods
 
@@ -253,6 +257,7 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 ### Advertise optional features in `capabilities()`
 
 - **Partial resets.** Advertise `supports_independent_reset`. If `params["env_ids"]` is `[2, 0]`, reset only those slots. Return `is_partial=True`, `env_ids=[2, 0]` and the two observations in that order. `BaseEnv` preserves the active batch ID if you omit it.
+- **Independent steps.** `supports_independent_step` controls whether callers can omit running slots. [Select the matching action hook](#reset-and-take-action) separately from reset support.
 - **Reading during an action.** By default, `get_obs()` reads the cached frames. A custom hook can run concurrently with `_on_take_action`. Return a consistent snapshot of the latest completed step.
 - **Action sequences.** Advertise `supports_action_chunk` for `take_action_chunk()`. To support cancellation, check `self.is_cancel_requested(slot)` between steps, skip selected slots while the other slots continue, and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk(env_ids=None)`.
 

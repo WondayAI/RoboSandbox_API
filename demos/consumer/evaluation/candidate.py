@@ -1,4 +1,4 @@
-"""Started by 02_examiner.py. Return early when the policy decides to stop."""
+"""Started by examiner.py. Return early when the policy decides to stop."""
 
 import json
 import sys

@@ -17,7 +17,6 @@ from .observations import SensorConfig
 
 ImageEncoding = Literal["raw", "jpeg"]
 RewardMode = Literal["progress_delta", "progress", "sparse"]
-ActionType = Literal["joint", "ee"]
 TerminalReason = Literal[
     "success",
     "timeout",
@@ -31,15 +30,19 @@ TerminalReason = Literal[
 
 
 class TaskSpec(TypedDict, total=False):
-    """Static description of one slot. ``metadata.action_spec`` describes ``action_type``."""
+    """Static description of one slot, including its ``metadata.action_spec``.
+
+    ``bench_name`` and ``env_cfg_type`` identify the benchmark and the resolved
+    environment configuration. Session links can read both without extensions.
+    """
 
     data_format_version: str
+    bench_name: str
+    env_cfg_type: str
     task_id: str
     task_name: str
     instruction: str
     max_steps: int
-    action_type: ActionType
-    action_types: list[ActionType]
     metadata: EpisodeMetadata
     extensions: dict[str, Any]
 
@@ -72,6 +75,7 @@ class Capabilities(TypedDict, total=False):
     max_slots: int
     supports_heterogeneous_tasks: bool
     supports_independent_reset: bool
+    supports_independent_step: bool
     supports_auto_reset: bool
     supports_partial_score: bool
     supports_action_chunk: bool

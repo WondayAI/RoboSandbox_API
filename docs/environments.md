@@ -13,7 +13,7 @@ from robosandbox_api import hold_action, open_source
 from demos.provider.mock_robot import DemoSourceRobotEnv
 
 with open_source(DemoSourceRobotEnv) as env:
-    env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
+    env.create_session(tasks="align_blocks", num_envs=1, max_steps=4)
     try:
         env.reset(seeds=[42])
         obs = env.get_obs()["observations"][0]
@@ -39,6 +39,7 @@ RPC and Docker clients accept responses of up to **1 GiB** by default. This limi
 ## Send actions and read results
 
 - `create_session(..., terminate_on_success=False)` records success and continues to the step limit by default. Set it to `True` to stop on success.
+- For parallel slots, pass the same `env_ids` to `get_obs` and `take_action`. Observations and input actions follow the requested order. Step results always cover the whole session. See the [batch policy example](consumer-guide.md#drive-a-batch-policy).
 - Select a `reward_mode` supported by the adapter. A control connection can read all available data.
 - Pass `sensors=SensorConfig(depth=True, calibration=True)` to collect depth and camera calibration data. Check `capabilities()` for sensor support first.
 - Call `get_obs()` during a long action to read the latest snapshot. Use `cancel_chunk(env_ids=None)` to request a stop at the next step boundary, optionally for selected slots.
@@ -46,19 +47,26 @@ RPC and Docker clients accept responses of up to **1 GiB** by default. This limi
 
 ## Inspect actions and observations
 
-Before creating a session, call `env.describe_task(task_name, action_type="ee")` to inspect an end-effector task, or `env.get_doc(task_name, action_type="ee")` for the same information as text. After creation, read `env.task_specs[slot_idx]` for the task assigned to each slot. A candidate can read `view.task_specs`, which describes only the fields visible in each slot.
+Before creating a session, call `env.capabilities()` (or `env.get_doc()`) to list available tasks. After creating a session, read `env.task_specs[slot_idx]` for the task assigned to each slot, or call `env.get_doc()` for the same information as text. A candidate can read `view.task_specs`, which describes only the fields visible in each slot.
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
 from robosandbox_api import open_source
 
 with open_source(DemoSourceRobotEnv) as env:
-    spec = env.describe_task("align_blocks", action_type="ee")
-    metadata = spec["metadata"]
-    print(metadata["action_spec"]["left_arm"]["ee_pose"])  # shape [7], unit m, frame base
-    print(metadata["state_spec"]["left_arm"]["joint_state"])  # shape [6], unit rad, measured
-    print(env.get_robot_description()["control_mapping"][0])  # joint order for left_arm
+    session = env.create_session(tasks="align_blocks")
+    try:
+        metadata = session["task_specs"][0]["metadata"]
+        print(metadata["action_spec"]["left_arm"]["ee_pose"])  # shape [7], unit m, frame base
+        print(metadata["state_spec"]["left_arm"]["joint_state"])  # shape [6], unit rad, measured
+        robot = env.get_robot_description()
+        print(robot["control_mapping"][0]["path"])  # left_arm/ee_pose
+        print(robot["parts"]["left_arm"]["joint_dim"])  # 6
+    finally:
+        env.close_session()
 ```
+
+Both `env.get_robot_description(slot=0)` on the control connection and `view.get_robot_description(slot=0)` on a session link accept a slot index during an active session; the link uses only the public spec for that slot.
 
 `state_spec` describes `obs["state"][part][field]` and `camera_spec` describes `obs["vision"][camera]`. Each field states its `shape`, `dtype`, `unit`, `frame`, `source`, component `names` and `bounds`. Action fields also state `mode`. See [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) for all parts, fields and frames.
 

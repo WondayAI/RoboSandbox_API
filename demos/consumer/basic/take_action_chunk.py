@@ -10,7 +10,7 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 
 if __name__ == "__main__":
     with open_source(DemoSourceRobotEnv) as env:
-        env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
+        env.create_session(tasks="align_blocks", num_envs=1, max_steps=4)
         try:
             env.reset(seeds=[42])
             obs = env.get_obs()["observations"][0]

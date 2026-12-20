@@ -16,7 +16,7 @@ from typing import Any
 
 from .specs import iter_fields
 from .types import ControlMapping, RobotDescription, UrdfInfo
-from .vocabulary import JOINT_FIELDS
+from .vocabulary import JOINT_FIELDS, part_kind
 
 # The ``robot_spec`` part links whose pose each field reports, first present
 # wins: a torso or head ``pose`` is its end link and a base ``pose`` its base link.
@@ -26,6 +26,7 @@ _POSE_LINKS = {
     "tcp_pose": ("tcp_link",),
 }
 _ROBOT_KEYS = ("name", "embodiment", "is_mobile", "base_link", "parts")
+_WIDTH_KEYS = {"arm": "joint_dim", "ee": "control_dim"}
 
 
 def robot_description(
@@ -37,6 +38,20 @@ def robot_description(
     description: dict[str, Any] = {
         key: copy.deepcopy(robot[key]) for key in _ROBOT_KEYS if key in robot
     }
+    # Older providers may only declare joint widths on the field. Prefer the
+    # command vector over the reading. Coupled joints can share one command.
+    for fields in (metadata.get("action_spec"), metadata.get("state_spec")):
+        for part, name, field in iter_fields(fields):
+            width_key = _WIDTH_KEYS.get(part_kind(part))
+            if name != "joint_state" or width_key is None:
+                continue
+            shape = field.get("shape")
+            if (
+                isinstance(shape, (list, tuple)) and len(shape) == 1
+                and type(shape[0]) is int and shape[0] > 0
+            ):
+                part_spec = description.setdefault("parts", {}).setdefault(part, {})
+                part_spec.setdefault(width_key, shape[0])
     description["camera_links"] = {
         str(name): str(camera["mount_link"])
         for name, camera in (metadata.get("camera_spec") or {}).items()

@@ -11,7 +11,7 @@ import numpy as np
 
 from robosandbox_api.base_env.protocol import PROTOCOL_VERSION, ErrorCode, SandboxError
 from robosandbox_api.base_env.source import BaseEnv
-from robosandbox_api.base_env.types import ActionType, encode_rgb_jpeg
+from robosandbox_api.base_env.types import encode_rgb_jpeg
 from robosandbox_api.data_format import DATA_FORMAT_VERSION, joint_spec, pose_spec
 
 
@@ -48,6 +48,7 @@ class FakeRobotEnv(BaseEnv):
         self._image_encoding: str = "raw"
         self._latest_obs: list[dict[str, Any]] = []
         self.step_call_count = 0
+        self.last_actions_by_slot: dict[int, Any] = {}
         self.step_thread_ids: list[int] = []
         self.crashed = False
 
@@ -63,6 +64,7 @@ class FakeRobotEnv(BaseEnv):
             "max_slots": 8,
             "supports_heterogeneous_tasks": True,
             "supports_independent_reset": True,
+            "supports_independent_step": True,
             "supports_auto_reset": False,
             "supports_action_chunk": True,
             "supports_get_obs": True,
@@ -73,34 +75,26 @@ class FakeRobotEnv(BaseEnv):
             "supported_image_encodings": ["raw", "jpeg"],
         }
 
-    def describe_task(
+    def _build_task_spec(
         self,
         task_name: str,
         env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
     ) -> dict[str, Any]:
         if task_name not in {"align_blocks", "cover_blocks"}:
             raise SandboxError(ErrorCode.TASK_NOT_FOUND, f"unknown task: {task_name}")
         joints = [f"joint{i}" for i in range(1, 7)]
-        resolved_type: ActionType = action_type if action_type in ("joint", "ee") else "joint"
-        if resolved_type == "ee":
-            action_spec = {
-                side: {"ee_pose": pose_spec("base", mode="absolute")}
-                for side in ("left_arm", "right_arm")
+        action_spec = {
+            side: {
+                "joint_state": joint_spec(joints, mode="absolute"),
+                "ee_pose": pose_spec("base", mode="absolute"),
             }
-        else:
-            action_spec = {
-                side: {"joint_state": joint_spec(joints, mode="absolute")}
-                for side in ("left_arm", "right_arm")
-            }
+            for side in ("left_arm", "right_arm")
+        }
         return {
             "data_format_version": DATA_FORMAT_VERSION,
             "task_name": task_name,
             "instruction": f"Complete {task_name}",
             "max_steps": 5,
-            "action_type": resolved_type,
-            "action_types": ["joint", "ee"],
             "metadata": {
                 "frequency_hz": 10.0,
                 "robot_spec": {
@@ -148,7 +142,7 @@ class FakeRobotEnv(BaseEnv):
         self._image_encoding = str(params.get("image_encoding", "raw"))
         return {
             "task_specs": [
-                self.describe_task(name, params.get("env_cfg_type"), action_type=params["action_type"])
+                self._build_task_spec(name, params.get("env_cfg_type"))
                 for name in self._task_names
             ],
             "num_envs": n,
@@ -206,30 +200,30 @@ class FakeRobotEnv(BaseEnv):
         }
 
     def _on_take_action(
-        self, session_id: str, actions: Any, *, batch_id: str | None = None
+        self, session_id: str, actions: Any, *, batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
+        ids = range(len(self._task_names)) if env_ids is None else env_ids
+        if not isinstance(actions, list) or len(actions) != len(ids):
+            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected list of {len(ids)} actions")
+        selected = {
+            i: act for i, act in zip(ids, actions)
+            if not self._dones[i] and not self.is_cancel_requested(i)
+        }
+        for i, act in selected.items():
+            if act is None:
+                raise SandboxError(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
         self.step_call_count += 1
         self.step_thread_ids.append(threading.get_ident())
-        n = len(self._task_names)
-        if not isinstance(actions, list) or len(actions) != n:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION, f"expected list of {n} actions, got {actions!r}"
-            )
+        self.last_actions_by_slot = selected
         if self._step_delay_s > 0:
             time.sleep(self._step_delay_s)
 
-        for i, act in enumerate(actions):
-            if self.is_cancel_requested(i):
-                continue
-            if not self._dones[i]:
-                if act is None:
-                    raise SandboxError(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
-                self._step_counts[i] += 1
-                if self._step_counts[i] >= self._max_steps:
-                    self._dones[i] = True
-
         with self._state_lock:
-            self._latest_obs = [self._build_obs(i) for i in range(n)]
+            for i in selected:
+                self._step_counts[i] += 1
+                self._dones[i] = self._step_counts[i] >= self._max_steps
+                self._latest_obs[i] = self._build_obs(i)
             obs = list(self._latest_obs)
 
         return {
@@ -244,9 +238,11 @@ class FakeRobotEnv(BaseEnv):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         n = len(self._task_names)
-        if not isinstance(action_chunks, list) or len(action_chunks) != n:
+        ids = list(range(n)) if env_ids is None else list(env_ids)
+        if not isinstance(action_chunks, (list, tuple)) or len(action_chunks) != len(ids):
             raise SandboxError(ErrorCode.INVALID_ACTION, "invalid action_chunks")
         if not all(
             isinstance(seq, (list, tuple)) and seq and len(seq) == len(action_chunks[0])
@@ -261,15 +257,15 @@ class FakeRobotEnv(BaseEnv):
             try:
                 if any(
                     not self._dones[i] and self.is_cancel_requested(i)
-                    for i in range(n)
+                    for i in ids
                 ):
                     cancelled = True
                 if all(
                     self._dones[i] or self.is_cancel_requested(i)
-                    for i in range(n)
+                    for i in ids
                 ):
                     break
-                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id)
+                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id, env_ids=ids)
             finally:
                 self._clear_cancel_boundary()
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
@@ -301,21 +297,23 @@ class FakeRobotEnv(BaseEnv):
         *,
         batch_id: str | None = None,
         final_check: bool = False,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        scores = [float(c >= self._max_steps) for c in self._step_counts]
+        ids = list(range(len(self._step_counts))) if env_ids is None else list(env_ids)
+        scores = [float(self._step_counts[i] >= self._max_steps) for i in ids]
         return {
             "scores": scores,
             "goal_success": [s >= 1.0 for s in scores],
-            "dones": list(self._dones),
-            "step_counts": list(self._step_counts),
+            "dones": [self._dones[i] for i in ids],
+            "step_counts": [self._step_counts[i] for i in ids],
             "reward_breakdown": [
                 {
                     "total": score,
-                    "progress": float(count) / float(self._max_steps),
-                    "success": count >= self._max_steps,
-                    "goal_success": count >= self._max_steps,
+                    "progress": float(self._step_counts[i]) / float(self._max_steps),
+                    "success": self._step_counts[i] >= self._max_steps,
+                    "goal_success": self._step_counts[i] >= self._max_steps,
                 }
-                for score, count in zip(scores, self._step_counts)
+                for i, score in zip(ids, scores)
             ],
         }
 

@@ -15,7 +15,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import CloseCode
 
-from ..session import Episode, SessionState, expected_episode, session_action_spec
+from ..session import Episode, SessionState, action_env_ids, expected_episode, select_env_ids, session_action_spec
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     VALID_FAULT_OWNERS,
@@ -36,7 +36,6 @@ from robosandbox_api.base_env.source import serialize_max_steps, serialize_tasks
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionType,
     CancelChunkResult,
     Capabilities,
     CloseSessionResult,
@@ -113,8 +112,8 @@ class AsyncRpcEnv:
         self.session_id: str | None = None
         self._session = SessionState()
         self._session_token: str | None = None
+        self._supports_take_action_env_ids = False
         self.batch_id: str | None = None
-        self.action_type: ActionType | None = None
         self.action_spec: ActionSpec | None = None
         self.task_specs: tuple[TaskSpec, ...] = ()
 
@@ -266,6 +265,7 @@ class AsyncRpcEnv:
                     raise SandboxError(ErrorCode.INVALID_FRAME, "unsupported RPC protocol version")
                 if self._session_token and "linked" not in ack.payload:
                     raise SandboxError(ErrorCode.UNAUTHORIZED, "session binding not confirmed")
+                self._supports_take_action_env_ids = ack.payload.get("supports_take_action_env_ids") is True
                 new_id = ack.payload.get("server_instance_id")
                 if (
                     self._server_instance_id is not None
@@ -299,6 +299,18 @@ class AsyncRpcEnv:
         ws = self._ws
         if ws is None:
             raise ConnectionError("not connected")
+        # Older protocol 3.0 servers silently ignore extra payload keys. A full
+        # permutation would move the wrong slots. Check each connection, including
+        # replay after a reconnect and requests made through a session link.
+        if (
+            frame.message_type in (MessageType.TAKE_ACTION, MessageType.TAKE_ACTION_CHUNK, MessageType.SCORE)
+            and frame.payload.get("env_ids") is not None
+            and not self._supports_take_action_env_ids
+        ):
+            raise SandboxError(
+                ErrorCode.UNSUPPORTED_OPERATION,
+                f"server does not support {frame.message_type}(env_ids=...)",
+            )
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[RpcFrame] = loop.create_future()
         self._pending[frame.request_id] = fut
@@ -398,43 +410,15 @@ class AsyncRpcEnv:
     async def capabilities(self) -> Capabilities:
         return dict((await self._request(MessageType.CAPABILITIES)).payload)  # type: ignore[return-value]
 
-    async def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> TaskSpec:
-        payload: dict[str, Any] = {"task_name": str(task_name)}
-        if env_cfg_type is not None:
-            payload["env_cfg_type"] = str(env_cfg_type)
-        if action_type is not None:
-            payload["action_type"] = str(action_type)
-        return dict((await self._request(MessageType.DESCRIBE_TASK, payload)).payload)  # type: ignore[return-value]
-
-    async def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> str:
-        payload = {
-            key: str(value)
-            for key, value in (
-                ("task_name", task_name),
-                ("env_cfg_type", env_cfg_type),
-                ("action_type", action_type),
-            )
-            if value is not None
-        }
-        reply = await self._request(MessageType.GET_DOC, payload, session_id=self.session_id)
+    async def get_doc(self) -> str:
+        reply = await self._request(MessageType.GET_DOC, {}, session_id=self.session_id)
         return str(reply.payload.get("text", ""))
 
-    async def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
-        payload = {"env_cfg_type": str(env_cfg_type)} if env_cfg_type is not None else {}
+    async def get_robot_description(self, slot: int = 0) -> RobotDescription:
+        if type(slot) is not int or slot < 0:
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
         reply = await self._request(
-            MessageType.GET_ROBOT_DESCRIPTION, payload, session_id=self.session_id
+            MessageType.GET_ROBOT_DESCRIPTION, {"slot": slot}, session_id=self.session_id
         )
         return dict(reply.payload)  # type: ignore[return-value]
 
@@ -446,7 +430,6 @@ class AsyncRpcEnv:
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
         sensors: SensorConfig | None = None,
-        action_type: ActionType = "joint",
         reward_mode: RewardMode | None = None,
         image_encoding: ImageEncoding = "raw",
         jpeg_quality: int = 95,
@@ -461,7 +444,6 @@ class AsyncRpcEnv:
             raise ValueError("either 'tasks' or 'task_name' is required")
         payload: dict[str, Any] = {
             "sensors": sensor_options(sensors),
-            "action_type": action_type,
             "image_encoding": image_encoding,
             "jpeg_quality": int(jpeg_quality),
             "auto_reset": bool(auto_reset),
@@ -494,7 +476,6 @@ class AsyncRpcEnv:
         self._session.create(result)
         self.batch_id = None
         self.task_specs = tuple(clone_data(spec) for spec in result["task_specs"])
-        self.action_type = self.task_specs[0]["action_type"]
         self.action_spec = clone_data(session_action_spec(self.task_specs))
         return result  # type: ignore[return-value]
 
@@ -507,7 +488,6 @@ class AsyncRpcEnv:
             self.session_id = None
             self.batch_id = None
             self._session.end()
-            self.action_type = None
             self.action_spec = None
             self.task_specs = ()
         return dict(reply.payload)  # type: ignore[return-value]
@@ -517,7 +497,7 @@ class AsyncRpcEnv:
         *,
         env_ids: Sequence[int] | None = None,
         seeds: Sequence[int] | None = None,
-        layout_ids: Sequence[str | int] | None = None,
+        layout_ids: Sequence[str | int | None] | None = None,
         max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
         record_video: bool = False,
         hard_reset: bool = False,
@@ -560,6 +540,7 @@ class AsyncRpcEnv:
     async def take_action(
         self,
         actions: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -567,6 +548,9 @@ class AsyncRpcEnv:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid, "actions": actions}
+        if env_ids is not None:
+            n = self._session.config.get("num_envs") if sid == self.session_id else None
+            payload["env_ids"] = action_env_ids(actions, env_ids, n)
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
@@ -581,6 +565,7 @@ class AsyncRpcEnv:
     async def take_action_chunk(
         self,
         action_chunks: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -591,6 +576,9 @@ class AsyncRpcEnv:
             "session_id": sid,
             "action_chunks": action_chunks,
         }
+        if env_ids is not None:
+            n = self._session.config.get("num_envs") if sid == self.session_id else None
+            payload["env_ids"] = action_env_ids(action_chunks, env_ids, n)
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
@@ -662,6 +650,7 @@ class AsyncRpcEnv:
     async def score(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         final_check: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -669,6 +658,9 @@ class AsyncRpcEnv:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid, "final_check": bool(final_check)}
+        if env_ids is not None:
+            n = self._session.config.get("num_envs") if sid == self.session_id else None
+            payload["env_ids"] = select_env_ids(env_ids, n)
         if bid is not None:
             payload["batch_id"] = bid
         payload = (
@@ -779,10 +771,6 @@ class RpcEnv:
         return self._async.server_instance_id
 
     @property
-    def action_type(self) -> ActionType | None:
-        return self._async.action_type
-
-    @property
     def action_spec(self) -> ActionSpec | None:
         return clone_data(self._async.action_spec) if self._async.action_spec is not None else None
 
@@ -799,30 +787,11 @@ class RpcEnv:
     def capabilities(self) -> Capabilities:
         return self._run(self._async.capabilities())
 
-    def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> TaskSpec:
-        return self._run(
-            self._async.describe_task(
-                task_name, env_cfg_type=env_cfg_type, action_type=action_type
-            )
-        )
+    def get_doc(self) -> str:
+        return self._run(self._async.get_doc())
 
-    def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> str:
-        return self._run(self._async.get_doc(task_name, env_cfg_type, action_type=action_type))
-
-    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
-        return self._run(self._async.get_robot_description(env_cfg_type))
+    def get_robot_description(self, slot: int = 0) -> RobotDescription:
+        return self._run(self._async.get_robot_description(slot))
 
     def create_session(self, **kwargs: Any) -> CreateSessionResult:
         return self._run(self._async.create_session(**kwargs))
@@ -836,23 +805,27 @@ class RpcEnv:
     def take_action(
         self,
         actions: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> TakeActionResult:
         return self._run(
-            self._async.take_action(actions, session_id=session_id, batch_id=batch_id)
+            self._async.take_action(actions, env_ids, session_id=session_id, batch_id=batch_id)
         )
 
     def take_action_chunk(
         self,
         action_chunks: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> TakeActionChunkResult:
         return self._run(
-            self._async.take_action_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
+            self._async.take_action_chunk(
+                action_chunks, env_ids, session_id=session_id, batch_id=batch_id
+            )
         )
 
     def _session_snapshot(self, generation: str) -> dict[str, Any]:
@@ -887,13 +860,14 @@ class RpcEnv:
     def score(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         final_check: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> ScoreResult:
         return self._run(
             self._async.score(
-                final_check=final_check, session_id=session_id, batch_id=batch_id
+                env_ids=env_ids, final_check=final_check, session_id=session_id, batch_id=batch_id
             )
         )
 

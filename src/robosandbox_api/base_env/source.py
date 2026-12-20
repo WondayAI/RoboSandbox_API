@@ -14,7 +14,14 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from .session import SessionState, build_session_result, session_action_spec, session_task_specs
+from .session import (
+    SessionState,
+    action_env_ids,
+    build_session_result,
+    select_env_ids,
+    session_action_spec,
+    session_task_specs,
+)
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     ErrorCode,
@@ -24,7 +31,6 @@ from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionType,
     CancelChunkResult,
     Capabilities,
     CloseSessionResult,
@@ -170,7 +176,6 @@ class BaseEnv(ABC):
         self._cancel_boundary_ids: frozenset[int] | None = None
         self._active_session_id: str | None = None
         self._active_batch_id: str | None = None
-        self._active_action_type: ActionType | None = None
         self._active_action_spec: dict[str, Any] | None = None
         self._active_env_cfg_type: str | None = None
         self._active_task_specs: tuple[dict[str, Any], ...] = ()
@@ -200,10 +205,6 @@ class BaseEnv(ABC):
         return self._active_session_id
 
     @property
-    def action_type(self) -> ActionType | None:
-        return self._active_action_type
-
-    @property
     def action_spec(self) -> ActionSpec | None:
         """Slot 0's action spec. Read ``task_specs[i]`` when slots differ."""
         return clone_data(self._active_action_spec) if self._active_action_spec is not None else None
@@ -230,16 +231,6 @@ class BaseEnv(ABC):
         """Return static capability flags and available task_ids."""
 
     @abstractmethod
-    def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> TaskSpec:
-        """Return the static TaskSpec: instruction, limits and v2.0 metadata for one slot."""
-
-    @abstractmethod
     def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         """Allocate/bind simulation slots for a new session."""
 
@@ -252,9 +243,10 @@ class BaseEnv(ABC):
 
     @abstractmethod
     def _on_take_action(
-        self, session_id: str, actions: Any, *, batch_id: str | None = None
+        self, session_id: str, actions: Any, *, batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Advance simulation by one control step."""
+        """Step selected slots in request order and report all slots in session order."""
 
     def _on_take_action_chunk(
         self,
@@ -262,6 +254,7 @@ class BaseEnv(ABC):
         action_chunks: Any,
         *,
         batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         raise SandboxError(
             ErrorCode.UNSUPPORTED_OPERATION,
@@ -285,6 +278,7 @@ class BaseEnv(ABC):
         *,
         batch_id: str | None = None,
         final_check: bool = False,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Evaluate current (or final) scores/progress without ending the active batch."""
 
@@ -330,37 +324,28 @@ class BaseEnv(ABC):
     def health(self) -> HealthStatus:
         return clone_data(self._on_health())
 
-    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
-        """Describe the session's robot, or the robot of ``env_cfg_type``."""
+    def get_robot_description(self, slot: int = 0) -> RobotDescription:
+        """Describe the robot of one slot in the active session."""
         self._ensure_open()
         specs = self._active_task_specs
-        if specs and env_cfg_type in (None, self._active_env_cfg_type):
-            return clone_data(self._on_get_robot_description(specs[0], self._active_env_cfg_type))
-        task_ids = self.capabilities().get("task_ids") or []
-        if not task_ids:
-            raise SandboxError(ErrorCode.TASK_NOT_FOUND, "no task is available to describe the robot")
-        spec = dict(self.describe_task(str(task_ids[0]), env_cfg_type))
-        return clone_data(self._on_get_robot_description(spec, env_cfg_type))
+        if not specs:
+            raise SandboxError(
+                ErrorCode.SESSION_NOT_FOUND,
+                "create_session() must be called before get_robot_description()",
+            )
+        if type(slot) is not int or slot < 0 or slot >= len(specs):
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
+        return clone_data(self._on_get_robot_description(specs[slot], self._active_env_cfg_type))
 
-    def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> str:
+    def get_doc(self) -> str:
         """Explain the observation and action formats and the available calls.
 
-        With ``task_name``, document that task like ``describe_task``. Otherwise
-        document the active session, or list the tasks when there is none.
+        Documents the active session, or lists the available tasks when there is none.
         """
         self._ensure_open()
         robot: RobotDescription | None = None
         specs: list[TaskSpec] = []
-        if task_name is not None:
-            specs = [dict(self.describe_task(task_name, env_cfg_type, action_type=action_type))]
-            robot = self._on_get_robot_description(specs[0], env_cfg_type)  # type: ignore[assignment]
-        elif self._active_task_specs:
+        if self._active_task_specs:
             specs = distinct_specs(self._active_task_specs)  # type: ignore[arg-type]
             robot = self._on_get_robot_description(specs[0], self._active_env_cfg_type)  # type: ignore[assignment]
         return str(self._on_get_doc(clone_data(specs), clone_data(robot)))
@@ -373,7 +358,6 @@ class BaseEnv(ABC):
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
         sensors: SensorConfig | None = None,
-        action_type: ActionType = "joint",
         reward_mode: RewardMode | None = None,
         image_encoding: ImageEncoding = "raw",
         jpeg_quality: int = 95,
@@ -404,7 +388,6 @@ class BaseEnv(ABC):
             resolved_reward_mode = reward_mode or next(iter(supported_rewards), None)
             params: dict[str, Any] = {
                 "sensors": sensor_options(sensors, caps),
-                "action_type": action_type,
                 "image_encoding": image_encoding,
                 "jpeg_quality": int(jpeg_quality),
                 "auto_reset": bool(auto_reset),
@@ -450,7 +433,6 @@ class BaseEnv(ABC):
             self._active_session_id = sid
             self._session.create(result)
             self._active_batch_id = None
-            self._active_action_type = result["task_specs"][0]["action_type"]
             self._active_env_cfg_type = env_cfg_type
             self._active_task_specs = tuple(clone_data(s) for s in result["task_specs"])
             self._active_action_spec = session_action_spec(self._active_task_specs)
@@ -477,7 +459,7 @@ class BaseEnv(ABC):
         *,
         env_ids: Sequence[int] | None = None,
         seeds: Sequence[int] | None = None,
-        layout_ids: Sequence[str | int] | None = None,
+        layout_ids: Sequence[str | int | None] | None = None,
         max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
         record_video: bool = False,
         hard_reset: bool = False,
@@ -516,6 +498,7 @@ class BaseEnv(ABC):
     def take_action(
         self,
         actions: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -524,12 +507,16 @@ class BaseEnv(ABC):
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
             bid = self._resolve_batch_id(batch_id)
-            res = self._on_take_action(sid, actions, batch_id=bid)
-            return self._session.require().take_action(res)
+            episode = self._session.require()
+            ids = action_env_ids(actions, env_ids, episode.num_envs)
+            options = {"env_ids": ids} if ids is not None else {}
+            res = self._on_take_action(sid, actions, batch_id=bid, **options)
+            return self._session.require(episode.generation).take_action(res, env_ids=ids)
 
     def take_action_chunk(
         self,
         action_chunks: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -539,18 +526,20 @@ class BaseEnv(ABC):
             sid = self._resolve_session_id(session_id)
             bid = self._resolve_batch_id(batch_id)
             episode = self._session.require()
+            ids = action_env_ids(action_chunks, env_ids, episode.num_envs)
+            options = {"env_ids": ids} if ids is not None else {}
             episode.clear_cancel()
             self._cancel_event.clear()
             self._chunk_active = True
             self._cancel_boundary_ids = None
             try:
-                res = self._on_take_action_chunk(sid, action_chunks, batch_id=bid)
+                res = self._on_take_action_chunk(sid, action_chunks, batch_id=bid, **options)
             finally:
                 self._cancel_boundary_ids = None
                 self._chunk_active = False
                 episode.clear_cancel()
                 self._cancel_event.clear()
-            return self._session.require().take_action_chunk(res)
+            return self._session.require(episode.generation).take_action_chunk(res, env_ids=ids)
 
     def cancel_chunk(
         self,
@@ -608,7 +597,14 @@ class BaseEnv(ABC):
                 ErrorCode.STALE_EPISODE,
                 f"batch_id {batch_id!r} does not match active batch {active_bid!r}",
             )
-        resolved_ids = [int(i) for i in env_ids] if env_ids is not None else None
+        if env_ids is None:
+            resolved_ids = None
+        elif isinstance(env_ids, Sequence) and not isinstance(env_ids, (str, bytes, bytearray, memoryview)):
+            resolved_ids = list(env_ids)
+            if any(type(i) is not int or i < 0 or i >= episode.num_envs for i in resolved_ids):
+                raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
+        else:
+            raise SandboxError(ErrorCode.INVALID_FRAME, "env_ids must be a sequence of integers")
         res = self._on_get_obs(sid, batch_id=active_bid, env_ids=resolved_ids)
         self._session.require(episode.generation)
         return clone_data(episode.get_obs(resolved_ids, res))
@@ -616,6 +612,7 @@ class BaseEnv(ABC):
     def score(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         final_check: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -624,12 +621,15 @@ class BaseEnv(ABC):
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
             bid = self._resolve_batch_id(batch_id)
-            raw = self._on_score(sid, batch_id=bid, final_check=bool(final_check))
-            return clone_data(
-                _normalize_score_result(
-                    raw,
-                )
-            )
+            num_envs = self._session.require().num_envs
+            ids = select_env_ids(env_ids, num_envs) if env_ids is not None else None
+            options = {"env_ids": ids} if ids is not None else {}
+            raw = self._on_score(sid, batch_id=bid, final_check=bool(final_check), **options)
+            res = _normalize_score_result(raw)
+            expected = len(ids) if ids is not None else num_envs
+            if len(res["scores"]) != expected:
+                raise SandboxError(ErrorCode.INVALID_FRAME, "score results must match the requested slots")
+            return clone_data(res)
 
     def finish(
         self,
@@ -695,7 +695,6 @@ class BaseEnv(ABC):
     # ------------------------------------------------------------------
 
     def _clear_session_specs(self) -> None:
-        self._active_action_type = None
         self._active_action_spec = None
         self._active_env_cfg_type = None
         self._active_task_specs = ()

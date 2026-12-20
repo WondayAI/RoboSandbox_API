@@ -51,7 +51,6 @@ class RoboSandboxAdapter(RobotHarnessTools):
         self.slot_idx = slot_idx
         self._default_cameras = default_cameras
         self._image_max_side = image_max_side
-        self.action_type = env.action_type
         self._specs = env.task_specs
 
         # A link supplies its own filtered input. Never import the examiner's reset data.
@@ -162,7 +161,6 @@ class RoboSandboxAdapter(RobotHarnessTools):
             "robot": (metadata.get("robot_spec") or {}).get("name") or "robot",
             "task_name": self.task_name,
             "instruction": self.instruction,
-            "action_type": self.action_type,
             "action_paths": {f"{p}/{n}": _size(f) for p, n, f in iter_fields(action_spec)},
             "cameras": list(cameras or obs.get("vision") or {}),
             "max_steps": spec.get("max_steps"),

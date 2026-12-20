@@ -14,4 +14,8 @@ if __name__ == "__main__":
         tasks = env.capabilities()["task_ids"]
         print("Tasks", tasks)
         task = args.task or tasks[0]
-        print("Task description", env.describe_task(task))
+        session = env.create_session(tasks=task, num_envs=1)
+        try:
+            print("Task spec", session["task_specs"][0])
+        finally:
+            env.close_session()

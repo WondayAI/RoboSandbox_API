@@ -43,11 +43,12 @@ python demos/consumer/first_episode.py --hold
 
 ## Consumers
 
-**You choose the action.** Open [first_episode.py](consumer/first_episode.py) and look at `policy(state)`. It reads the current position and the target. The loop sends the move with `env.take_action()` and reads the next position.
+**You choose the action.** Open [first_episode.py](consumer/first_episode.py) and look at `policy(position_m, target_m)`. It reads the current position and the target. The loop sends the move with `env.take_action([action])` and reads the next position.
 
 | I want to… | Start here |
 | --- | --- |
 | Write a policy and compare scores | [Consumer guide](../docs/consumer-guide.md) |
+| Track active slots across a multi-step prediction on a CPU | [Batch policy demo](consumer/README.md#run-a-batch-policy) |
 | Inspect a robot or send several actions | [Basic API calls](consumer/README.md#basic-api-calls) |
 | Use a running service or Docker image | [Connect to an environment](consumer/README.md#connect-to-an-environment) |
 | Let a model choose actions | [Run inference](consumer/README.md#run-inference) |

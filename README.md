@@ -45,22 +45,33 @@ Score 1.0
 
 Try `python demos/consumer/first_episode.py --hold`. The same benchmark now scores **0.0** because the policy stays at 0 cm for all five steps.
 
+### Run a batch policy on a CPU
+
+Try the [policy-driven evaluation demo](demos/consumer/evaluation/demo_policy.py) with the same installation. An examiner resets three mock robots. A policy reads observations and predicts two actions per robot, then sends one step at a time.
+
+```bash
+python demos/consumer/evaluation/demo_policy.py --stagger
+```
+
+Slot 1 starts one step ahead. Watch `env_ids` shrink from `[0, 1, 2]` to `[0, 2]` in the middle of the last prediction. The examiner prints `Examiner scores [1.0, 1.0, 1.0]` when all three slots reach four steps. [Trace the loop](docs/consumer-guide.md#drive-a-batch-policy) or [try one robot in pose mode](demos/consumer/README.md#run-a-batch-policy).
+
 <a name="how-it-works"></a>
 
 ## 🧭 How the protocol works
 
 The [`SandboxEnv` protocol](src/robosandbox_api/base_env/protocol.py) defines the calls and their [input and output formats](docs/base-env-api.md). Providers implement those calls with a [`BaseEnv` adapter](docs/provider-guide.md). Consumers can [reuse the same episode loop](docs/consumer-guide.md#reuse-the-same-episode-loop) when they switch environments.
 
-For both the slider and the two-arm robot, call `result = env.take_action([action])` to execute the action. Check `result["executed"][0]` and read the next frame with `env.get_obs()["observations"][0]`. Observations and actions follow [Robot Data Format v2.0](docs/base-env-api.md#robot-data-format-v20): an action maps robot parts such as `arm` or `left_ee` to fields such as `joint_state`. The slider takes a move in meters, while the robot can take joint angles in radians. Check `describe_task()` or `get_doc()` for field names, units and coordinate frames, and `get_robot_description()` for the joint order and links.
+For both the slider and the two-arm robot, call `result = env.take_action([action])` to execute the action. Check `result["executed"][0]` and read the next frame with `env.get_obs()["observations"][0]`. Observations and actions follow [Robot Data Format v2.0](docs/base-env-api.md#robot-data-format-v20): an action maps robot parts such as `arm` or `left_ee` to fields such as `joint_state`. The slider takes a move in meters, while the robot can take joint angles in radians. Check `env.task_specs` or `get_doc()` for field names, units and coordinate frames, and `get_robot_description()` for the joint order and links.
 
 A **session** reserves one or more copies of an environment. Each copy is a **slot**. An **episode** is one attempt in a slot.
+
+For parallel episodes, `env.take_action(actions)` takes one action per slot in session order. As slots finish, pass the remaining IDs to both `get_obs(env_ids=ids)` and `take_action(actions, env_ids=ids)`. Observations and actions follow the requested order. The [step result](docs/base-env-api.md#take_action) still covers every slot in session order. On a [session link](docs/session-access.md), read `view.active_env_ids` before each step.
 
 | Consumer call | Provider implementation | What comes back |
 | --- | --- | --- |
 | [`capabilities()`](docs/base-env-api.md#capabilities) | `capabilities` | Available tasks and features |
-| [`describe_task()`](docs/base-env-api.md#describe_task) | `describe_task` | Goal, robot, state, action and camera specs |
-| [`get_doc()`](docs/base-env-api.md#get_doc) | Built in from `describe_task` | Text explanation of every field and call |
-| [`create_session()`](docs/base-env-api.md#create_session) | `_on_create_session` | Session ID and task assignments |
+| [`create_session()`](docs/base-env-api.md#create_session) | `_on_create_session` | Session ID and per-slot `TaskSpec`s (goal, robot, state, action and camera specs) |
+| [`get_doc()`](docs/base-env-api.md#get_doc) | Built in from `task_specs` | Text explanation of every field and call |
 | [`reset()`](docs/base-env-api.md#reset) | `_on_reset` | Episode ID, partial reset flag, step limits and seeds |
 | [`get_obs()`](docs/base-env-api.md#get_obs) | Built in or `_on_get_obs` | Observations, control-step counts and done flags |
 | [`take_action()`](docs/base-env-api.md#take_action) | `_on_take_action` | Step counts, done flags and whether each action ran |
@@ -72,9 +83,9 @@ A **session** reserves one or more copies of an environment. Each copy is a **sl
 
 ## 🛠️ Providers · Connect your environment
 
-Follow the [Provider guide](docs/provider-guide.md) to build a one-button task, or [trace the slider example](demos/provider/README.md). Both implement the six methods in the table above.
+Follow the [Provider guide](docs/provider-guide.md) to build a one-button task, or [trace the slider example](demos/provider/README.md). Both implement the five methods in the table above.
 
-1. **Describe your task.** Subclass [`BaseEnv`](src/robosandbox_api/base_env/source.py). Declare the controls, units, coordinate frames and available sensors in [`TaskSpec`](docs/base-env-api.md#describe_task).
+1. **Describe your task.** Subclass [`BaseEnv`](src/robosandbox_api/base_env/source.py). Declare the controls, units, coordinate frames and available sensors in [`TaskSpec`](docs/base-env-api.md#taskspec) returned by `_on_create_session`.
 2. **Connect your simulator.** Implement the session, reset, take-action and scoring hooks. Test a success and a failure with `open_source(YourEnv)`. The [mock robot](demos/provider/mock_robot.py) adds cameras, parallel slots and action sequences.
 3. **Share your environment.** Give Consumers the Python class, [serve it over RPC](demos/README.md#local-rpc-walkthrough) or [provide a Docker image](docs/wondersim.md#start-a-local-container). Only the host running the environment needs the simulator.
 

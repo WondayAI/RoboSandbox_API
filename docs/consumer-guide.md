@@ -2,7 +2,7 @@
 
 As an **Environment Consumer**, you use the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) to run a policy, evaluate a model or train an agent. The same `reset()`, `get_obs()` and `take_action()` calls work across environments. Each task describes the observations you can read and the actions you can send.
 
-[Run a first episode](#run-a-first-episode) · [Write a policy](#write-a-policy) · [Connect to an environment](#connect-to-an-environment) · [Reuse the loop](#reuse-the-same-episode-loop) · [Inspect a robot](#check-the-robots-inputs-and-outputs) · [Join an evaluation](#join-an-evaluation)
+[Run a first episode](#run-a-first-episode) · [Write a policy](#write-a-policy) · [Connect to an environment](#connect-to-an-environment) · [Reuse the loop](#reuse-the-same-episode-loop) · [Inspect a robot](#check-the-robots-inputs-and-outputs) · [Drive a batch policy](#drive-a-batch-policy) · [Join an evaluation](#join-an-evaluation)
 
 ## Run a first episode
 
@@ -100,9 +100,7 @@ from run_policy import run_episode
 
 
 def evaluate(env: SandboxEnv):
-    spec = env.describe_task("align_blocks", action_type="joint")
-    action_spec = spec["metadata"]["action_spec"]
-    return run_episode(env, "align_blocks", lambda obs: hold_action(obs, action_spec))["scores"]
+    return run_episode(env, "align_blocks", lambda obs: hold_action(obs, env.action_spec))["scores"]
 
 
 with open_source(DemoSourceRobotEnv) as env:
@@ -124,11 +122,11 @@ from robosandbox_api import iter_fields, open_source
 
 with open_source(DemoSourceRobotEnv) as env:
     print(env.capabilities()["task_ids"])
-    spec = env.describe_task("align_blocks", action_type="joint")
-    for part, name, field in iter_fields(spec["metadata"]["action_spec"]):
-        print(f"{part}/{name}", field["shape"], field.get("unit"), field.get("mode"))
-    env.create_session(tasks="align_blocks", action_type="joint", num_envs=1)
+    session = env.create_session(tasks="align_blocks", num_envs=1)
     try:
+        spec = session["task_specs"][0]
+        for part, name, field in iter_fields(spec["metadata"]["action_spec"]):
+            print(f"{part}/{name}", field["shape"], field.get("unit"), field.get("mode"))
         env.reset()
         obs = env.get_obs()["observations"][0]
         print(obs["state"]["left_arm"]["joint_state"].shape)  # (6,)
@@ -142,15 +140,74 @@ The mock robot accepts six joint targets and one gripper opening per arm, for ex
 
 If your recording combines both arms in one vector, follow the [dual-arm replay example](base-env-api.md#dual-arm-replay-example) to map it to the fields this robot accepts. [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20) lists every part and field an environment can declare.
 
-- **One slot.** Read `env.action_spec` after creating the session. To control end-effectors, use `action_type="ee"` in both `describe_task` and `create_session` if supported.
+- **One slot.** Read `env.action_spec` after creating the session. Each part accepts any one of its declared control fields (for example `joint_state` or `ee_pose` on an arm).
 - **Several slots.** Send `env.take_action([a, b])` for two robots. Check `result["executed"][i]` and read `env.get_obs()["observations"][i]` for slot `i`. Each slot can have its own task and `env.task_specs[i]["metadata"]["action_spec"]`.
 - **Several steps.** If `supports_action_chunk` is enabled, send `env.take_action_chunk([[a, b, c]])` for three moves in one slot. Check `executed_steps` and `cancelled` for early stops as in the [two-slot example](base-env-api.md#two-slot-example). Call `get_obs()` to read the current frames.
+
+## Run only the remaining slots
+
+When slots finish at different times, use the same IDs to request observations and send actions. If you own the session, start after a full reset with `auto_reset=False`. The policy below accepts one observation and returns one action for that slot.
+
+```python
+ids = list(range(len(env.task_specs)))
+while ids:
+    frames = env.get_obs(env_ids=ids)["observations"]
+    actions = [policy(obs) for obs in frames]
+    result = env.take_action(actions, env_ids=ids)
+    if not all(result["executed"][slot] for slot in ids):
+        raise RuntimeError("An active slot skipped its action")
+    ids = [slot for slot in ids if not result["dones"][slot]]
+```
+
+Suppose slot 1 has finished and you request `ids = [2, 0]`. The two calls use different indexing rules.
+
+| Value | Slot 2 | Slot 0 |
+| --- | --- | --- |
+| `get_obs(env_ids=ids)` returns the selected slots in request order | `frames[0]` | `frames[1]` |
+| `take_action(actions, env_ids=ids)` accepts actions in request order | `actions[0]` | `actions[1]` |
+| The [step result](base-env-api.md#take_action) covers all slots in session order | `result["executed"][2]` | `result["executed"][0]` |
+
+The same full-slot indexing applies to the step result's `step_counts` and `dones`. Omit `env_ids` to send one action per session slot. Supply unique IDs and exactly one action per ID when selecting slots. For portability across providers, include every unfinished slot unless `supports_independent_step` is advertised.
+
+## Drive a batch policy
+
+Run `python demos/consumer/evaluation/demo_policy.py --stagger` from the SDK root. The [example](../demos/consumer/evaluation/demo_policy.py) separates the examiner from the policy in one process. The examiner creates the session, resets the robots and scores the episode. The policy receives a [session link](session-access.md) and chooses when to observe, predict and act.
+
+| What the policy needs | Where it comes from |
+| --- | --- |
+| Session size and remaining slots | `view.num_envs` and `view.active_env_ids` are properties. The link updates the active list after each action result. |
+| Benchmark, task and robot configuration | Read `bench_name`, `task_name` and `env_cfg_type` from `view.task_specs[i]` when declared by the provider. |
+| Robot layout and action fields | `view.get_robot_description(i)["parts"]` describes the robot. `view.task_specs[i]["metadata"]["action_spec"]` gives the action shapes. `view.action_spec` refers to slot 0. |
+| Prediction length | The policy sets `action_horizon`. The examiner sets the step budget and keeps reset seeds and scores private. |
+
+The demo uses a shared action spec for all slots. Its `eval_episode` follows the same loop for one or many robots.
+
+1. Reset the policy's memory once. Read `ids = view.active_env_ids` before each step and stop when the list is empty.
+2. Read `view.get_obs(env_ids=ids)["observations"]` and call `update_obs` on every frame, including between predictions. The loop calls `robosandbox_api.decode_obs_images` first. It decodes local JPEG buffers in place and passes already decoded RGB arrays through unchanged.
+3. When the previous prediction runs out, call `get_action(ids)`. The output is indexed by batch position, then time. Validate all actions and equal, nonzero sequence lengths before moving any robot. Associate each sequence with its original slot ID.
+4. Select this step's actions for the current IDs and call `view.take_action(actions, env_ids=ids)`. Check `executed` by slot ID. If a slot finishes, discard its unused actions and keep the surviving slots' sequences.
+
+With `--stagger`, the examiner advances slot 1 once before the link opens. Only the mock needs to support independent steps for this setup. The policy always steps every active slot. See the [expected trace](../demos/consumer/README.md#run-a-batch-policy).
+
+A model can predict several steps while the policy still sends one step per call. This lets it refresh its observation history between actions. The separate [`take_action_chunk`](base-env-api.md#take_action_chunk) operation sends a sequence for every session slot together and returns a summary of execution.
 
 ## Join an evaluation
 
 If an examiner gave you a candidate credential, join with `link_session(auth=auth)`. The examiner has already started the episode. Your policy reads `view.get_obs()["observations"]`, sends actions with `view.take_action(...)` and stops when `view.is_done` or when it chooses to exit. Only the examiner receives the score.
 
-Run `python demos/consumer/evaluation/examiner.py` to launch a [candidate](../demos/consumer/evaluation/candidate.py) locally. It takes two steps. The examiner prints `Examiner scores [0.5]`. See [session access](session-access.md) for credentials and visible sensor data.
+For the same mock robot over RPC, reuse the local policy and loop with a `SessionAuth` object supplied by the examiner. Run this from the SDK checkout.
+
+```python
+from demos.consumer.evaluation.demo_policy import DemoPolicy, eval_episode
+from robosandbox_api.access import link_session
+
+
+def candidate(auth):
+    with link_session(auth=auth) as view:
+        eval_episode(view, DemoPolicy(view.action_spec))
+```
+
+Run `python demos/consumer/evaluation/examiner.py` after installing `.[rpc]` in the active interpreter. The [candidate](../demos/consumer/evaluation/candidate.py) starts in an isolated Python process and chooses to stop after two steps. The examiner prints `Examiner scores [0.5]`. See [session access](session-access.md) for credentials and visible sensor data.
 
 ## Next steps
 

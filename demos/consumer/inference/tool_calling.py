@@ -15,7 +15,7 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 async def main():
     harness = Harness(MockReActModel(action_turns=2))
     with open_source(DemoSourceRobotEnv) as env:
-        env.create_session(tasks="align_blocks", action_type="joint", max_steps=4)
+        env.create_session(tasks="align_blocks", max_steps=4)
         try:
             env.reset(seeds=[42])
             with exam_view(env=env) as view:

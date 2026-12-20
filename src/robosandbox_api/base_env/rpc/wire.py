@@ -47,8 +47,6 @@ class MessageType(str, Enum):
     HELLO_ACK = "hello_ack"
     CAPABILITIES = "capabilities"
     CAPABILITIES_RESULT = "capabilities_result"
-    DESCRIBE_TASK = "describe_task"
-    DESCRIBE_TASK_RESULT = "describe_task_result"
     GET_DOC = "get_doc"
     GET_DOC_RESULT = "get_doc_result"
     GET_ROBOT_DESCRIPTION = "get_robot_description"
@@ -88,7 +86,6 @@ REQUEST_RESPONSE_PAIRS: dict[str, str] = {
     MessageType.REVOKE_TOKEN.value: MessageType.REVOKE_TOKEN_RESULT.value,
     MessageType.HELLO.value: MessageType.HELLO_ACK.value,
     MessageType.CAPABILITIES.value: MessageType.CAPABILITIES_RESULT.value,
-    MessageType.DESCRIBE_TASK.value: MessageType.DESCRIBE_TASK_RESULT.value,
     MessageType.GET_DOC.value: MessageType.GET_DOC_RESULT.value,
     MessageType.GET_ROBOT_DESCRIPTION.value: MessageType.GET_ROBOT_DESCRIPTION_RESULT.value,
     MessageType.HEALTH.value: MessageType.HEALTH_RESULT.value,

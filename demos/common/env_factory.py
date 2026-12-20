@@ -92,12 +92,6 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
         help="Robot env_cfg_type (auto-discovered from capabilities() if omitted; e.g. dual_yam, pi_x5_mobile, tianji_wujihand2)",
     )
     group.add_argument(
-        "--action-type",
-        choices=("ee", "joint"),
-        default="ee",
-        help="Control space (ee or joint)",
-    )
-    group.add_argument(
         "--image-encoding",
         choices=("raw", "jpeg"),
         default="jpeg",

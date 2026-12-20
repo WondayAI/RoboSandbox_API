@@ -16,7 +16,7 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 
 
 async def examine(env):
-    env.create_session(tasks="align_blocks", action_type="joint", max_steps=4)
+    env.create_session(tasks="align_blocks", max_steps=4)
     try:
         env.reset(seeds=[42])
         auth = issue_token(env, ttl_s=60)

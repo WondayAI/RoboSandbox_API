@@ -26,7 +26,7 @@ git submodule update --init --depth 1 third_party/RoboDojo
 The submodules include source code and configuration. Install the simulator runtime and download the 3D assets separately.
 
 - **RoboTwin** uses `third_party/RoboTwin` from `RoboTwin-Platform/RoboTwin`. Follow the upstream instructions for `third_party/RoboTwin/scripts/_download_assets.sh`.
-- **RoboDojo** uses `third_party/RoboDojo` from `RoboDojo-Benchmark/RoboDojo`. Prepare the `Assets/` directory and set `ROBODOJO_ASSETS_ROOT=/path/to/Assets`.
+- **RoboDojo** uses `third_party/RoboDojo` from `RoboDojo-Benchmark/RoboDojo`. The pinned simulator reads `<RoboDojo>/Assets` directly. Make the assets available there, using a symlink for an external directory, and point `ROBODOJO_ASSETS_ROOT` at the same assets.
 
 ## Run in the simulator's Python process
 
@@ -34,12 +34,14 @@ The submodules include source code and configuration. Install the simulator runt
 
 Open a single task and read its initial observation. Insert your policy loop before `finish()`, as in the [environment guide](../docs/environments.md).
 
+The example replays an exact seed. For native evaluation, construct `RoboTwinEnv(native_evaluation=True, native_num_episodes=N)` and pass the first candidate seed to `reset`. The adapter enables evaluation mode, runs the expert privately and rebuilds an accepted scene with its generated instruction. Use the returned `seeds[0] + 1` as the next candidate. XPolicyLab starts the search at `100000 * (1 + seed)`. Both arms must use the same target field at each step.
+
 ```python
 from adapters.robotwin import RoboTwinEnv
 from robosandbox_api import open_source
 
 with open_source(RoboTwinEnv, task_config="demo_clean") as env:
-    env.create_session(tasks="beat_block_hammer", action_type="joint")
+    env.create_session(tasks="beat_block_hammer")
     env.reset(seeds=[0])
     obs = env.get_obs()["observations"]
     # Run your policy here.
@@ -56,14 +58,34 @@ from robosandbox_api import hold_action
 
 with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     env.create_session(tasks="align_blocks", env_cfg_type="arx_x5", num_envs=4, terminate_on_success=True)
-    env.reset(seeds=[0, 1, 2, 3])
-    obs = env.get_obs()["observations"]
+    env.reset(seeds=[0] * 4, layout_ids=[0, 1, 2, 3])
+    ids = list(range(len(env.task_specs)))
+    obs = env.get_obs(env_ids=ids)["observations"]
     actions = [hold_action(slot, env.action_spec) for slot in obs]
-    res = env.take_action(actions)
+    res = env.take_action(actions, env_ids=ids)
     summary = env.finish()
 ```
 
-Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. In `joint` mode an action sets `{arm}/joint_state`, in `ee` mode `{arm}/ee_pose` in the `base` frame, and both set `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
+In RoboDojo, the example replays the first four `align_blocks` layouts from `Assets/Eval_Layout/RoboDojo/arx_x5/0/`. With explicit layout indices, each seed selects a directory. Interactive tasks require one shared directory. With only `seeds`, the native adapter treats them as indices in directory `0`. Missing layouts and wholly unstable batches fail the reset. For a partial final batch, use `None` in `layout_ids` to pad unused slots. Unstable and padded slots are done and excluded from the mean. `finish()["summary"]` reports `invalid_env_ids` and `valid_count`. The per-slot lists keep their original order, with zero placeholders for excluded slots. Random tasks ending in `_random` respect the simulator's `clutter_env_limit` (default 5). If an arm pose has no inverse kinematics solution, the adapter rejects the step before applying any commands.
+
+RoboDojo accepts explicit `env_ids` on `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk`, and `score` (while Isaac Sim still advances a shared physics clock across slots). RoboTwin has one slot. The [CPU example](../docs/consumer-guide.md#drive-a-batch-policy) shows how to keep action sequences aligned when a slot finishes early.
+
+Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. For each arm, an action sets either `{arm}/joint_state` or `{arm}/ee_pose` in the `base` frame (mutually exclusive), and sets `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
+
+## Read the policy configuration
+
+After reset, a session link exposes each slot's `bench_name`, `task_name`,
+`env_cfg_type` in `link.task_specs[slot]`. RoboDojo reports
+the selected configuration, such as `arx_x5`. RoboTwin reports the resolved
+embodiment in the same spelling used by checkpoints, such as `aloha_agilex`. It accepts `arx_x5` for `ARX-X5`.
+The examiner retains the seeds, scores and provider extensions.
+
+Read `link.get_robot_description(slot)["parts"]` for the robot's dimensions.
+Each arm's `joint_dim` stays the same when switching from joint targets to
+seven-value poses. Each hand or gripper's `control_dim` counts independent
+commands. For example, a pair of coupled fingers takes one opening value.
+For older providers the SDK uses the declared `joint_state` vector width,
+preferring the action field to the state field. Unknown widths stay absent.
 
 ## Run the simulator as an RPC service
 
@@ -85,5 +107,5 @@ Install `python -m pip install -e '.[rpc]'` in the client's Python environment. 
 
 ```bash
 python demos/consumer/inference/run_inference.py --provider rpc \
-  --url ws://127.0.0.1:19100 --token-file "$TOKEN_FILE" --action-type joint
+  --url ws://127.0.0.1:19100 --token-file "$TOKEN_FILE"
 ```

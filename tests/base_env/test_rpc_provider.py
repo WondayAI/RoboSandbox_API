@@ -142,10 +142,10 @@ async def test_rpc_lock_free_get_obs_during_slow_take_action_chunk() -> None:
 async def test_rpc_sanitizes_internal_exceptions_and_detects_restart() -> None:
     backend = FakeRobotEnv()
 
-    def _exploding_describe(task_name: str, env_cfg_type: str | None = None) -> dict[str, Any]:
+    def _exploding_caps() -> dict[str, Any]:
         raise RuntimeError(f"leaked secret={backend._secret_scoring_key}")
 
-    backend.describe_task = _exploding_describe  # type: ignore[method-assign]
+    backend.capabilities = _exploding_caps  # type: ignore[method-assign]
     server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
     await server.start()
     port = int(server.url.rsplit(":", 1)[1])
@@ -154,7 +154,7 @@ async def test_rpc_sanitizes_internal_exceptions_and_detects_restart() -> None:
     try:
         await client.connect()
         with pytest.raises(SandboxError) as err:
-            await client.describe_task("align_blocks")
+            await client.capabilities()
         assert err.value.code is ErrorCode.INTERNAL
         assert "SUPER_SECRET_SCORING_KEY" not in err.value.message
 
@@ -315,12 +315,10 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             return {"ok": True, "ready": True, "status": "ready"}
         def get_capabilities(self) -> dict[str, Any]:
             return {"task_ids": ["demo"], "max_slots": 1}
-        def describe_task(
+        def _task_spec(
             self,
             task_name: str,
             env_cfg_type: str | None = None,
-            *,
-            action_type: str | None = None,
         ) -> dict[str, Any]:
             return {
                 "task_name": task_name,
@@ -336,7 +334,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 "max_steps_per_env": [1],
                 "terminate_on_success": False,
                 "num_envs": 1,
-                "task_specs": [self.describe_task("demo", action_type=params.get("action_type"))],
+                "task_specs": [self._task_spec("demo")],
                 "action_spec": {"arm": {"joint_state": joint_spec(["stale"], mode="absolute")}},
             }
         def close_session(self, session_id: str) -> dict[str, Any]:
@@ -390,7 +388,13 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
-            # Without get_doc() or get_robot_description(), the server derives both from describe_task().
+            # Without get_doc() or get_robot_description(), the server derives both from the active session.
+            assert "Tasks: `demo`." in await env.get_doc()
+            with pytest.raises(SandboxError) as err:
+                await env.get_robot_description()
+            assert err.value.code is ErrorCode.SESSION_NOT_FOUND
+
+            sess = await env.create_session(tasks="demo")
             robot = await env.get_robot_description()
             assert robot["name"] == "demo_arm"
             assert robot["control_mapping"] == [
@@ -400,8 +404,10 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                     "unit": "rad", "mode": "absolute",
                 }
             ]
-            assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc("demo")
-            sess = await env.create_session(tasks="demo")
+            with pytest.raises(SandboxError) as bad_slot:
+                await env.get_robot_description(slot=1)
+            assert bad_slot.value.code is ErrorCode.INVALID_FRAME
+            assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc()
             assert env.action_spec == {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
             assert set(sess) == CreateSessionResult.__required_keys__
             assert sess["sensors"] == SensorConfig()
@@ -427,7 +433,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             await env.reset()
             async with await exam_view_async(auth=await issue_token_async(env)) as exam:
                 assert exam.action_spec == env.action_spec and len(exam.task_specs) == 1
-                assert exam.task_names == ("demo",) and exam.action_type == "joint"
+                assert exam.task_names == ("demo",)
                 assert set((await exam.get_obs())["observations"][0]["vision"]["cam_head"]) == {"color"}
                 public = await exam.get_obs()
                 assert set(public["observations"][0]["vision"]["cam_head"]) == {"color"}
@@ -474,8 +480,8 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
         def get_capabilities(self) -> dict[str, Any]:
             return {"task_ids": ["demo"], "max_slots": 1}
 
-        def describe_task(
-            self, task_name: str, env_cfg_type: str | None = None, *, action_type: str | None = None
+        def _task_spec(
+            self, task_name: str, env_cfg_type: str | None = None
         ) -> dict[str, Any]:
             ee_pose = declared(7, "m+wxyz", frame="base", source="simulation")
             return {
@@ -485,14 +491,15 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
                     "state_spec": {"arm": {"ee_pose": ee_pose}},
                     "action_spec": parts,
                 },
-                "action_schema": schemas[action_type or "joint"],
+                "action_schema": schemas[env_cfg_type or "ee"],
             }
 
         def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
-            spec = self.describe_task("demo", action_type=params.get("action_type"))
+            cfg = params.get("env_cfg_type")
+            spec = self._task_spec("demo", env_cfg_type=cfg)
             spec["metadata"]["action_spec"] = {"control_mode": "joint", "parts": parts}
             created.append(f"ws-{len(created)}")
-            slots = [None, spec] if params.get("action_type") == "gap" else [spec]
+            slots = [None, spec] if cfg == "gap" else [spec]
             return {
                 "session_id": created[-1], "num_envs": len(slots), "terminate_on_success": False,
                 "max_steps_per_env": [1] * len(slots),
@@ -547,19 +554,15 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
-            described = await env.describe_task("demo", action_type="ee")
-            assert described["metadata"]["action_spec"] == ee_spec
-            assert described["metadata"]["state_spec"]["arm"]["ee_pose"]["source"] == "measured"
-            assert described["action_schema"] == schemas["ee"]
-            doc = await env.get_doc("demo", action_type="ee")
-            assert "| `action/arm/ee_pose` | [7] | m | base (arm_base) | absolute |" in doc
-
-            sess = await env.create_session(tasks="demo", action_type="ee")
+            sess = await env.create_session(tasks="demo", env_cfg_type="ee")
             assert set(sess) == CreateSessionResult.__required_keys__
             assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec == ee_spec
+            assert sess["task_specs"][0]["metadata"]["state_spec"]["arm"]["ee_pose"]["source"] == "measured"
             assert sess["task_specs"][0]["action_schema"] == schemas["ee"]
             assert sess["max_steps_per_env"] == [1]
             assert sess["task_specs"] == list(env.task_specs)
+            doc = await env.get_doc()
+            assert "| `action/arm/ee_pose` | [7] | m | base (arm_base) | absolute |" in doc
             # The legacy OpenGL camera pose arrives with OpenCV axes.
             await env.reset()
             snapshot = await env.get_obs()
@@ -575,9 +578,9 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
 
             # A schema path outside the format, a schema that cannot be read, or a slot
             # list with a gap closes the new session.
-            for action_type in ("legs", "broken", "gap"):
+            for cfg in ("legs", "broken", "gap"):
                 with pytest.raises(SandboxError) as err:
-                    await env.create_session(tasks="demo", action_type=action_type, force=True)
+                    await env.create_session(tasks="demo", env_cfg_type=cfg, force=True)
                 assert err.value.code is ErrorCode.INTERNAL
             assert created == ["ws-0", "ws-1", "ws-2", "ws-3"]
             assert closed == ["ws-1", "ws-2", "ws-3"]
@@ -592,38 +595,50 @@ async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() ->
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="tok") as env:
-            ee_spec = await env.describe_task("align_blocks", action_type="ee")
-            action_spec = ee_spec["metadata"]["action_spec"]
-            assert ee_spec["action_type"] == "ee"
-            assert action_spec["left_arm"]["ee_pose"]["shape"] == [7]
+            assert not hasattr(env, "describe_task")
+            # Before a session, get_doc() lists available tasks and get_robot_description() requires a session.
+            assert "Tasks: `align_blocks`, `cover_blocks`." in await env.get_doc()
+            with pytest.raises(SandboxError) as err:
+                await env.get_robot_description()
+            assert err.value.code is ErrorCode.SESSION_NOT_FOUND
 
-            # Before a session, the robot and the doc describe the named robot and task.
-            robot = await env.get_robot_description("arx_x5")
+            sess = await env.create_session(
+                tasks="align_blocks", num_envs=1, terminate_on_success=True, max_steps=3
+            )
+            spec = sess["task_specs"][0]
+            action_spec = spec["metadata"]["action_spec"]
+            assert "action_type" not in spec
+            assert action_spec["left_arm"]["ee_pose"]["shape"] == [7]
+            assert action_spec["left_arm"]["joint_state"]["shape"] == [6]
+            assert env.action_spec == action_spec
+
+            robot = await env.get_robot_description()
             assert robot["name"] == "arx_x5"
+            assert robot["control_mapping"][0]["path"] == "left_arm/joint_state"
             mapping = {row["path"]: row for row in robot["control_mapping"]}
             assert mapping["left_arm/joint_state"]["joints"] == [f"joint{i}" for i in range(1, 7)]
             assert mapping["left_arm/joint_state"]["in_state"] and mapping["left_arm/joint_state"]["in_action"]
-            doc = await env.get_doc("align_blocks", action_type="ee")
-            assert "| `action/left_arm/ee_pose` | [7] | m | base | absolute |" in doc
-            assert "the action has 14 values" in doc
+            with pytest.raises(SandboxError) as bad_slot:
+                await env.get_robot_description(slot=1)
+            assert bad_slot.value.code is ErrorCode.INVALID_FRAME
 
-            sess = await env.create_session(
-                tasks="align_blocks", num_envs=1, terminate_on_success=True, action_type="ee", max_steps=3
-            )
-            assert sess["task_specs"][0]["action_type"] == env.action_type == "ee"
-            assert env.action_spec == action_spec
-            assert "## Task `align_blocks`" in await env.get_doc()
-            assert (await env.get_robot_description())["control_mapping"][0]["path"] == "left_arm/ee_pose"
+            doc = await env.get_doc()
+            assert "## Task `align_blocks`" in doc
+            assert "| `action/left_arm/ee_pose` | [7] | m | base | absolute |" in doc
+            assert "the action has 12 values" in doc
 
             pose = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
             action = {"left_arm": {"ee_pose": pose}, "right_arm": {"ee_pose": pose}}
             rst1 = await env.reset(seeds=[1])
             bid1 = env.batch_id
-            await env.take_action([action])
+            step = await env.take_action([action], env_ids=[0])
+            assert step["executed"] == [True]
             sc = await env.score(final_check=False)
             assert set(sc) == {"scores", "goal_success", "dones", "step_counts", "reward_breakdown"}
             assert sc["scores"] == [0.0]
-            assert sc["reward_breakdown"][0]["progress"] == 0.0
+            # FakeRobotEnv reports fractional progress separately from binary success.
+            assert sc["step_counts"] == [1]
+            assert sc["reward_breakdown"][0]["progress"] == pytest.approx(1 / 3)
 
             fin1 = await env.finish()
             assert set(fin1) == {

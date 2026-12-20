@@ -1,6 +1,6 @@
 # BaseEnv API reference
 
-The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the six methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
+The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the five methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
 
 [Call order](#call-order) · [Slot order](#slot-order) · [Data formats](#data-formats) · [Robot Data Format v2.0](#robot-data-format-v20) · [Session properties](#session-properties) · [Two-slot example](#two-slot-example) · [Errors](#errors)
 
@@ -8,7 +8,6 @@ The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines
 | --- | --- | --- |
 | [`health()`](#health) | `_on_health` | `HealthStatus` |
 | [`capabilities()`](#capabilities) | **Required** · `capabilities` | `Capabilities` |
-| [`describe_task()`](#describe_task) | **Required** · `describe_task` | `TaskSpec` |
 | [`get_robot_description()`](#get_robot_description) | `_on_get_robot_description` | `RobotDescription` |
 | [`get_doc()`](#get_doc) | `_on_get_doc` | `str` |
 | [`create_session()`](#create_session) | **Required** · `_on_create_session` | `CreateSessionResult` |
@@ -28,12 +27,12 @@ For a first implementation, follow the [Provider tutorial](provider-guide.md). T
 ## Call order
 
 ```text
-health() / capabilities() / describe_task()      inspect before reserving slots
-get_doc() / get_robot_description()              read the formats, calls and robot
-create_session()                                 reserve slots
+health() / capabilities()                        inspect before reserving slots
+create_session()                                 reserve slots and receive task_specs
+    get_doc() / get_robot_description()          read the formats, calls and robot
     reset()                                      start a batch
     get_obs()                                    read the initial frames
-        take_action() / take_action_chunk()                    advance the robots
+        take_action() / take_action_chunk()      advance the robots
         get_obs() / score()                      inspect without advancing
     finish() or abort()                          end the batch
     reset() …                                    optionally reuse the session
@@ -46,7 +45,7 @@ A **session** reserves slots. A **slot** runs one copy of a task. An **episode**
 | Identifier | Where to read it | How to use it |
 | --- | --- | --- |
 | `session_id: str` | `create_session()` or `env.session_id` | Select the active reservation. Omit it to use the current session. |
-| `batch_id: str` | `score()` or the RPC client’s `batch_id` | Pass it to guard against acting on a different batch. Omit it to use the current batch. A partial reset can reuse it. |
+| `batch_id: str` | The RPC client's `batch_id` after reset | Pass it to guard against acting on a different batch. Omit it to use the current batch. A partial reset can reuse it. |
 | `episode_id: str` | `reset()` | Identifies this reset, even when the batch ID is reused. Every reset invalidates previous session links. Public `BaseEnv` methods take no `episode_id` argument. |
 
 **Reading the signatures.** The signatures omit `self`. Parameters after `*` are keyword-only. In hooks, `session_id` is the resolved string and `batch_id` is a string when a batch is active. Hooks return ordinary dictionaries unless specified otherwise. The [Python result types](../src/robosandbox_api/base_env/types.py) use `TypedDict`. Every field of `CreateSessionResult`, `ResetResult`, `GetObsResult`, `TakeActionResult`, `TakeActionChunkResult` and `ScoreResult` is required. The tables distinguish Provider fields from values supplied by `BaseEnv`. Check optional keys with `.get()`.
@@ -55,14 +54,17 @@ This reference describes the full environment. [Candidate access](#candidate-acc
 
 ### Slot order
 
-Let `N` be the number of slots, `M` the number selected by a reset or observation, `K` the number of requested steps in a chunk and `D` the action dimension for one slot. Slot IDs start at zero.
+Let `N` be the number of slots, `M` the number selected by `env_ids`, `K` the number of requested steps in a chunk and `D` the action dimension for one slot. Slot IDs start at zero.
 
-| Value | Indexing | Example |
+| Call | Input order | Result order |
 | --- | --- | --- |
-| `take_action(actions)` | `actions[slot]` | `[a, b]` sends one action to each of two slots. |
-| `take_action_chunk(action_chunks)` | `action_chunks[slot][time]` | `[[a0, a1, a2], [b0, b1, b2]]` sends three steps to each slot. |
-| `reset(env_ids=[2, 0])` | `max_steps_per_env[position]`, `seeds[position]` when available | Slot 2 followed by slot 0. |
-| `get_obs(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `take_action` still uses all `N` slots in session order. |
+| `reset(env_ids=[2, 0])` | Seeds and layouts for slot 2, then slot 0 | `max_steps_per_env` and any reported `seeds` follow the `M` requested IDs. |
+| `get_obs(env_ids=[2, 0])` | Slot 2, then slot 0 | `observations`, `step_counts` and `dones` follow the `M` requested IDs. |
+| `take_action([a, b], env_ids=[2, 0])` | `a` for slot 2, `b` for slot 0 | `step_counts`, `dones` and `executed` cover all `N` slots in session order. |
+| `take_action(actions)` | `actions[slot]` for all `N` slots | Same full-session result. |
+| `take_action_chunk(action_chunks)` | `action_chunks[slot][time]` for all `N` slots and `K` steps | `step_counts`, `dones` and `executed_steps` cover all `N` slots. `cancelled` applies to the chunk. |
+
+With `ids = [2, 0]`, read slot 2's frame at `env.get_obs(env_ids=ids)["observations"][0]`. After `result = env.take_action([a, b], env_ids=ids)`, check `result["dones"][2]` for that same slot. Only `get_obs()` returns fresh frames.
 
 Even with one slot, keep the outer list. In `[{"arm": {"joint_state": [0.01]}}]` the outer list selects the slot, the dictionary maps the part `arm` to its field `joint_state` and the inner list holds that field's values. See the [two-slot example](#two-slot-example) for a partial reset.
 
@@ -97,12 +99,14 @@ Takes no arguments. Implement this method directly. The [slider](../demos/provid
 
 | Output | Type | Meaning |
 | --- | --- | --- |
-| `task_ids`, `max_slots` | `list[str]`, `int` | Task names accepted by `describe_task` and the slot limit. |
+| `task_ids`, `max_slots` | `list[str]`, `int` | Task names accepted by `create_session` and the slot limit. |
+| `backend` | `str` | Adapter identifier when provided, for example `"robodojo"`. Use the slot's `TaskSpec` for policy configuration. |
 | `available_env_cfgs`, `default_env_cfg_type` | `list[str]`, `str` or `None` | Robot or environment configurations and the default selection. |
 | `api_version`, `protocol_version`, `server_instance_id` | `str` each | API version, transport version and server identity when provided. |
 | `preloaded_task`, `active_session_id` | `str` or `None` each | Preloaded task and active reservation, if any. |
 | `reset_mode` | `str` | Provider description of reset behavior. |
 | `supports_heterogeneous_tasks`, `supports_independent_reset`, `supports_auto_reset` | `bool` each | Mix tasks, reset selected slots or start a new attempt automatically. |
+| `supports_independent_step` | `bool` | Allow `take_action` to leave some unfinished slots idle. If absent or false, send an action for every unfinished slot. |
 | `supports_partial_score` | `bool` | The benchmark can report partial credit. |
 | `supports_action_chunk`, `supports_cancel_chunk`, `supports_get_obs` | `bool` each | Execute sequences, interrupt them or read a live snapshot. |
 | `supports_depth`, `supports_camera_meta` | `bool` each | Support for depth and camera calibration capture. |
@@ -110,52 +114,50 @@ Takes no arguments. Implement this method directly. The [slider](../demos/provid
 | `supported_reward_modes` | `list[str]` | Supported subset of `"progress_delta"`, `"progress"` and `"sparse"`, in default preference order. |
 | `supported_image_encodings` | `list[str]` | Supported subset of `"raw"` and `"jpeg"`. |
 
-### `describe_task()`
+The [mock robot](../demos/provider/mock_robot.py) can mix tasks, reset individual slots and advance them independently. [RoboDojo](../adapters/robodojo/env.py) runs copies of one task on a shared physics clock (reset all slots together; `env_ids` selects which slots receive actions or scores). [RoboTwin](../adapters/robotwin/env.py) runs one slot per instance. Both simulator adapters support action chunks and cancellation and require manual reset.
 
-```text
-describe_task(task_name: str, env_cfg_type: str | None = None,
-              *, action_type: ActionType | None = None) -> TaskSpec
-```
+### `TaskSpec`
 
-Implement this method directly. Pass a `task_name` from `task_ids`, an optional robot configuration and an optional control mode (`"joint"` or `"ee"` for end-effector control). With `action_type=None` the Provider selects its default. Use the same configuration and mode when creating the session.
+Each slot in `create_session()["task_specs"]` (also exposed as `env.task_specs[slot]`) is a `TaskSpec` describing that slot's task, robot, observations and actions.
 
-| Output | Type | Meaning |
+| Field | Type | Meaning |
 | --- | --- | --- |
 | `data_format_version` | `str` | `DATA_FORMAT_VERSION`, currently `"v2.0"`. |
+| `bench_name`, `env_cfg_type` | `str` each | Optional benchmark name and resolved environment configuration. The [simulator adapters](../adapters/README.md#read-the-policy-configuration) also expose both on session links. |
 | `task_name`, `task_id`, `instruction` | `str` each | Task name, identifier and public goal. |
 | `max_steps` | `int` | Default control-step budget. |
-| `action_type`, `action_types` | `ActionType`, `list[ActionType]` | Control mode described by `metadata.action_spec` and the modes the task supports. |
 | `metadata` | `EpisodeMetadata` | Timing, `robot_spec`, `state_spec`, `action_spec` and `camera_spec` for this slot. See [specs](#specs). |
 | `extensions` | `dict[str, Any]` | Optional Provider-specific data. Candidates never receive it. |
 
-Run `python demos/consumer/basic/inspect_task.py` to compare the two action modes of the [mock robot](../demos/provider/mock_robot.py). A Provider can raise `TASK_NOT_FOUND` for an unknown task or `UNSUPPORTED_OPERATION` for a configuration it cannot run.
+Run `python demos/consumer/basic/inspect_task.py` to create a session and inspect the specs of the [mock robot](../demos/provider/mock_robot.py).
 
 ### `get_robot_description()`
 
 ```text
-get_robot_description(env_cfg_type: str | None = None) -> RobotDescription
+get_robot_description(slot: int = 0) -> RobotDescription
 _on_get_robot_description(spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]
 ```
 
-Describes the robot of the active session, or the robot of `env_cfg_type` using the first advertised task. The default hook builds the result from the slot's `metadata`. Adapters override it to add a parsed URDF.
+Describes the robot in slot `slot` (default `0`) of the active session. Calling it outside a session raises `SESSION_NOT_FOUND`; an out-of-range or non-integer slot raises `INVALID_FRAME`. The default hook builds the result from the slot's `metadata`. Adapters can add a parsed URDF when assets are available. On a [session link](session-access.md), `view.get_robot_description(slot=0)` has the same signature and uses only that slot's public spec.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
 | `name`, `embodiment`, `is_mobile`, `base_link` | `str`, `str`, `bool`, `str` | Copied from `robot_spec`. `base_link` anchors the `base` frame and is `env` for a robot of separately mounted parts. |
-| `parts` | `dict[str, PartSpec]` | Per part: `kind`, `joint_names` in vector order, `base_link`, `ee_link` and `tcp_link`. |
+| `parts` | `dict[str, PartSpec]` | A part can report its `kind`, `joint_names` in vector order, `base_link`, `ee_link`, `tcp_link` and its `joint_dim` or `control_dim`. |
 | `camera_links` | `dict[str, str]` | Camera name to the link it is mounted on, from `camera_spec[cam].mount_link`. |
 | `control_mapping` | `list[ControlMapping]` | One row per state or action path: `path`, `part`, `field`, `in_state`, `in_action`, component `names`, the part's `joints`, the pose `link`, `frame`, `reference_link`, `unit` and action `mode`. Component `i` of a vector belongs to `names[i]`. |
 | `urdf` | `UrdfInfo` | Optional `file`, `robot_name`, `root_link`, `links` and `joints` with type, parent, child, axis, origin, limits and mimic relations. `parse_urdf(path)` builds it. |
 
+An arm's `joint_dim` counts joint coordinates even when the policy sends seven-value poses. A gripper's `control_dim` counts independent commands. Two coupled fingers can share one command. When a provider omits a dimension, the SDK checks the part's `joint_state` shape in `action_spec`, then `state_spec`. Unknown dimensions stay absent.
+
 ### `get_doc()`
 
 ```text
-get_doc(task_name: str | None = None, env_cfg_type: str | None = None,
-        *, action_type: ActionType | None = None) -> str
+get_doc() -> str
 _on_get_doc(task_specs: list[TaskSpec], robot: RobotDescription | None) -> str
 ```
 
-Returns Markdown that explains every observation and action field with its shape, dtype, unit, frame, source or mode, an example action, the robot and control mapping, the conventions and the calls this environment supports. With `task_name` it documents that task. Otherwise it documents the active session or lists the tasks. Adapters override the hook to append benchmark notes through `render_doc(..., notes=...)`.
+Returns Markdown that explains every observation and action field with its shape, dtype, unit, frame, source or mode, an example action, the robot and control mapping, the conventions and the calls this environment supports. During an active session it documents the session's `task_specs`; outside a session it lists the tasks advertised by `capabilities()`. Adapters override the hook to append benchmark notes through `render_doc(..., notes=...)`.
 
 ## Data formats
 
@@ -167,7 +169,7 @@ Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_
 
 | `Observation` field | Type | Meaning |
 | --- | --- | --- |
-| `data_format_version`, `instruction` | `str` each | Format version and the current instruction. The instruction can depend on the selected layout. |
+| `data_format_version`, `instruction` | `str` each | Format version and optional current instruction. The instruction can depend on the selected layout. |
 | `time` | `TimeInfo` | `timestamp_ns` (required), `action_timestamp_ns` when the action producing this frame was applied, `sim_step` and `sim_time_s`. |
 | `state` | `dict[str, dict[str, Any]]` | Readings by part and field, for example `state["left_arm"]["joint_state"]`. |
 | `vision` | `dict[str, CameraFrame]` | Camera name to frame, for example `obs["vision"]["cam_head"]`. |
@@ -193,7 +195,7 @@ For JPEG, install `.[rpc]`. The RPC client uses `decode_images=True` by default.
 | `frequency_hz`, `physics_dt_s`, `decimation` | `float`, `float`, `int` | Control rate, physics step in seconds and physics steps per control step. |
 | `robot_spec` | `RobotSpec` | `name`, `embodiment`, `is_mobile`, `base_link` and `parts`. `base_link` anchors the `base` frame and is `env` when the robot's parts are mounted separately. Each part has a `kind` and its `joint_names` in vector order. |
 | `state_spec` | `dict[str, dict[str, FieldSpec]]` | Required. One entry per `state/{part}/{field}` the slot reports. |
-| `action_spec` | `dict[str, dict[str, ActionFieldSpec]]` | The fields of one action in the session's `action_type`, in declaration order. |
+| `action_spec` | `dict[str, dict[str, ActionFieldSpec]]` | Supported control fields per part in declaration order. Mutually exclusive fields on the same part (such as `joint_state` and `ee_pose`) require providing exactly one. |
 | `camera_spec` | `dict[str, CameraSpec]` | Per camera: `sensor_type` (`camera` or `visuotactile`), `shape` `[H, W, C]`, `mount_link`, the `reference_link` its `extrinsics` are measured from when it is not the base link, `distortion_model`, `distortion_coefficients` and, for visuotactile sensors, the no-contact `reference_color`. |
 
 | `FieldSpec` attribute | Type | Meaning |
@@ -211,17 +213,17 @@ Providers build fields with `field_spec`, `joint_spec`, `pose_spec` and `gripper
 
 ### Actions
 
-An action for one slot maps parts to fields: `{"left_arm": {"joint_state": [...]}, "left_ee": {"joint_state": [1.0]}}`. Every field in the slot's `action_spec` is required. Flat vectors, flat keys such as `left_arm_joint_state`, unknown parts or fields, wrong sizes and non-finite values raise `INVALID_ACTION`. Providers validate with `check_action(action, action_spec)`, which returns `float64` arrays in spec order. Bounds are left to the Provider. Other encodings that a Provider may also accept are not portable.
+An action for one slot maps parts to fields: `{"left_arm": {"joint_state": [...]}, "left_ee": {"joint_state": [1.0]}}`. Every part in the slot's `action_spec` is required; mutually exclusive control fields on the same part (such as `joint_state` and `ee_pose`) require providing exactly one. Flat vectors, flat keys such as `left_arm_joint_state`, unknown parts or fields, conflicting exclusive fields, wrong sizes and non-finite values raise `INVALID_ACTION`. Providers validate with `check_action(action, action_spec)`, which returns `float64` arrays in spec order. Bounds are left to the Provider. Other encodings that a Provider may also accept are not portable.
 
 An absolute action field and the state field at the same path share shape, unit and frame, so a reading can be sent back as a target.
 
 | Helper | Use |
 | --- | --- |
 | `hold_action(obs, action_spec)` | Keep the robot where it is. Absolute fields copy the reading at the same path. Delta and velocity fields are zero, and a pose increment keeps the identity rotation. Raises `ValueError` when a reading is missing. |
-| `flatten_action(action, spec)`, `unflatten_action(vector, spec)`, `action_dim(spec)` | Convert between an action and a `float64` vector in spec order. |
+| `flatten_action(action, spec)`, `unflatten_action(vector, spec)`, `action_dim(spec)` | `action_dim` reports the default field widths. Use `len(flatten_action(action, spec))` for the fields in one action. Use a spec with the chosen fields for an unambiguous round trip. |
 | `iter_fields(spec)`, `get_field(data, path)` | Walk `(part, field, field_spec)` in order, or read `"state/left_arm/joint_state"`. |
 
-The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as `{"arm": {"joint_state": [0.01]}}`, `[0.0]` or `[-0.01]`. The mock robot's joint mode has two six-value arms and two one-value grippers (`action_dim == 14`). Its end-effector mode has two seven-value poses and the same grippers (`16`).
+The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as `{"arm": {"joint_state": [0.01]}}`, `[0.0]` or `[-0.01]`. On the mock robot, each arm accepts either a six-value `joint_state` (`action_dim == 14` with both grippers) or a seven-value `ee_pose` (`16` values flattened with both grippers).
 
 **Check the frame before replaying a pose.** Both bundled adapters report and accept poses and camera extrinsics in `base`. [RoboDojo](../adapters/robodojo/env.py) measures them from each parallel environment's origin, so its `base_link` is `env`. [RoboTwin](../adapters/robotwin/env.py) measures them from the root link of a robot built as one body, and from the world origin for two separately mounted arms. A matching path and size alone cannot establish that the same numbers describe the same pose.
 
@@ -242,7 +244,7 @@ The [shared policy](../src/robosandbox_api/access/policy.py) applies these rules
 ```text
 create_session(
     *, tasks=None, task_name=None, env_cfg_type=None, num_envs=None,
-    sensors=None, action_type="joint", reward_mode=None,
+    sensors=None, reward_mode=None,
     image_encoding="raw", jpeg_quality=95, max_steps=None,
     auto_reset=False, terminate_on_success=False,
     output_subdir=None, force=False, extra=None
@@ -259,7 +261,6 @@ Call on an open environment. Supply at least one of `tasks` and `task_name`. Pre
 | `task_name` | `str` | Alternative single-task selector. The key stays `task_name`. |
 | `env_cfg_type`, `num_envs` | `str`, `int` | Requested robot configuration and slot count. Use `num_envs` to repeat one name. |
 | `sensors` | `SensorConfig` | Always a dictionary of booleans, defaulting to `{"calibration": False, "depth": False}`. |
-| `action_type` | `ActionType` | `"joint"` by default or `"ee"`. |
 | `reward_mode` | `RewardMode` | One of `supported_reward_modes`. If omitted, the first advertised mode is used. If none are advertised the key is absent. |
 | `image_encoding`, `jpeg_quality` | `ImageEncoding`, `int` | `"raw"` or `"jpeg"` and the requested JPEG quality, default `95`. |
 | `max_steps` | `int`, `Sequence[int]` or `Mapping[str, int]` | One limit, a list in slot order or a dictionary keyed by task name. Providers can support a subset of these forms. |
@@ -271,7 +272,7 @@ Call on an open environment. Supply at least one of `tasks` and `task_name`. Pre
 
 For example, `tasks="align_blocks", num_envs=2` requests two copies. On a Provider supporting mixed tasks, `tasks=["align_blocks", "cover_blocks"]` assigns one task to each slot. `tasks={"align_blocks": 2, "cover_blocks": 1}` requests three slots. Read `[spec["task_name"] for spec in session["task_specs"]]` to confirm the final order.
 
-To collect depth and calibration, pass `sensors=SensorConfig(depth=True, calibration=True)`. `BaseEnv` checks both capability flags and any explicit reward mode before calling the hook. The Provider checks task names, slot capacity, control mode, encoding, reset support and limits. With `force=True` the hook may run without a preceding `_on_close_session`. Release old resources when replacing a session.
+To collect depth and calibration, pass `sensors=SensorConfig(depth=True, calibration=True)`. `BaseEnv` checks both capability flags and any explicit reward mode before calling the hook. The Provider checks task names, slot capacity, encoding, reset support and limits. With `force=True` the hook may run without a preceding `_on_close_session`. Release old resources when replacing a session.
 
 <details>
 <summary><strong>Follow one create_session call from the Consumer to the Provider</strong></summary>
@@ -281,7 +282,6 @@ The Consumer calls `env.create_session(tasks="reach_target", terminate_on_succes
 ```text
 {
     "tasks": "reach_target",
-    "action_type": "joint",
     "sensors": {"calibration": False, "depth": False},
     "image_encoding": "raw",
     "jpeg_quality": 95,
@@ -291,7 +291,7 @@ The Consumer calls `env.create_session(tasks="reach_target", terminate_on_succes
 }
 ```
 
-The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [self.step_limit]}`, where `spec` comes from `describe_task`. `BaseEnv` generates a session ID and fills in the session settings.
+The slider advertises no reward modes, so `reward_mode` is absent. The hook returns `{"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [self.step_limit]}`. `BaseEnv` generates a session ID and fills in the session settings.
 
 </details>
 
@@ -303,13 +303,13 @@ Local and RPC clients receive the same seven required fields. Both lists follow 
 | --- | --- | --- |
 | `session_id` | `str` | Session identifier supplied by the Provider or generated by `BaseEnv`. |
 | `num_envs` | `int` | Actual number of slots. |
-| `task_specs` | `list[TaskSpec]` | Task description for each slot, including its control mode and declared action fields. |
+| `task_specs` | `list[TaskSpec]` | Task description for each slot, including its declared action fields. |
 | `sensors` | `SensorConfig` | Capture settings. Read `session["sensors"].depth` and `session["sensors"].calibration`. |
 | `auto_reset` | `bool` | Whether the Provider resets finished slots automatically. |
 | `terminate_on_success` | `bool` | Whether success ends the episode early. |
 | `max_steps_per_env` | `list[int]` | Effective session step limit for each slot. A later `reset` can override it for one attempt. |
 
-For slot `i`, read the task name and control mode from `session["task_specs"][i]` and the action fields from its `metadata.action_spec`. For slot 0, `env.action_type` and `env.action_spec` provide shortcuts. Check `env.capabilities()["supports_independent_reset"]` for partial reset support.
+For slot `i`, read `spec = session["task_specs"][i]`. The key `task_name` identifies the task. The bundled simulator adapters also report `bench_name` and the resolved `env_cfg_type`. Build actions from `spec["metadata"]["action_spec"]`. The shortcut `env.action_spec` describes slot 0 only. Check `env.capabilities().get("supports_independent_reset", False)` for partial reset support.
 
 **How the Provider result is resolved**
 
@@ -324,7 +324,6 @@ Read these attributes without parentheses. `finish()` and `abort()` leave them i
 | Property | During a session | Before creation or after release |
 | --- | --- | --- |
 | `env.session_id` | `str` | `None` |
-| `env.action_type` | Slot 0's `ActionType` | `None` |
 | `env.action_spec` | Copy of slot 0's `ActionSpec` or `None` | `None` |
 | `env.task_specs` | Tuple of copied `TaskSpec` dictionaries in slot order | `()` |
 
@@ -342,11 +341,13 @@ _on_reset(session_id: str, params: dict[str, Any]) -> dict[str, Any]
 
 Requires a session. Start with a full reset before stepping or resetting a subset of slots. A later reset can replace the current attempt. Use `finish()` first if you need its report.
 
+For RoboDojo and RoboTwin, set a single integer `max_steps` at session creation. Both accept `seeds` on reset. Native RoboDojo replays saved layouts. With `layout_ids`, seeds select directories and indices select layouts within each directory. Without `layout_ids`, seeds select indices in directory `0`. Interactive tasks share one directory. A `None` entry in a RoboDojo layout list pads an unused slot. In RoboTwin native evaluation the requested seed starts the expert search and the returned seed identifies the accepted scene. Check `reset()["max_steps_per_env"]` for the effective limits of this attempt.
+
 | Consumer argument | Type | Hook input |
 | --- | --- | --- |
 | `session_id` | `str` or `None` | Resolved and passed separately from `params`. |
 | `env_ids` | `Sequence[int]` | List of selected slot IDs. Omit for all slots. Check `supports_independent_reset` for a subset. |
-| `seeds`, `layout_ids` | `Sequence[int]`, `Sequence[str \| int]` | Lists in selected slot order. Use one seed or layout ID per selected slot when supported. |
+| `seeds`, `layout_ids` | `Sequence[int]`, `Sequence[str \| int \| None]` | Lists in selected slot order. Use one seed or layout ID per selected slot when supported. |
 | `max_steps` | `int`, `Sequence[int]` or `Mapping[str, int]` | Per-attempt override, serialized as in [session creation](#create_session). |
 | `record_video`, `hard_reset` | `bool` each | Always present. Request recording or a full simulator reinitialization if supported. |
 | `video_tag` | `str` | Optional recording label. |
@@ -363,7 +364,7 @@ All four fields are required. For a partial reset, lists follow the order of the
 | `max_steps_per_env` | `list[int]` | Effective limits for the reset slots. A Provider override applies to this attempt. Otherwise the session limits apply. |
 | `seeds` | `list[int]` | Seeds reported by the Provider in slot order, or an empty list when no seeds are reported. |
 
-The Provider supplies the initial frames to the internal snapshot. Read them with `get_obs()`. For example, the slider starts at zero.
+The Provider supplies the initial frames to the internal snapshot. The reset hook may also supply `dones` with one boolean per reset slot. Slots already marked done are absent from the initial active IDs. By default all reset slots start active. Read the frames with `get_obs()`. For example, the slider starts at zero.
 
 ```python
 result = env.reset(max_steps=3)
@@ -375,15 +376,24 @@ assert obs["state"]["arm"]["joint_state"] == [0.0]
 ### `take_action()`
 
 ```text
-take_action(actions: Any, *, session_id: str | None = None,
-     batch_id: str | None = None) -> TakeActionResult
+take_action(actions: Any, env_ids: Sequence[int] | None = None, *,
+            session_id: str | None = None, batch_id: str | None = None) -> TakeActionResult
 
-_on_take_action(session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]
+_on_take_action(session_id: str, actions: Any, *, batch_id: str | None = None,
+                env_ids: list[int] | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Pass a list of `N` [actions](#actions), one per slot. `BaseEnv` forwards `actions` unchanged. Each action maps parts to fields, as declared by that slot's `action_spec`. RoboTwin expects a one-element outer list.
+Requires an active batch. Each [action](#actions) maps parts to fields as declared by its slot's `action_spec`. Keep the outer list even for a single slot.
 
-After a reset, the first slider move returns three required lists in session slot order.
+- Omit `env_ids` or pass `None` to supply `N` actions in session order.
+- To select slots, pass a list of `M` actions and a nonempty sequence of `M` distinct Python `int` IDs. `actions[i]` targets `env_ids[i]`. Empty selections, repeated IDs, booleans, non-integers, IDs outside `0..N-1` and mismatched lengths raise `SandboxError` with `INVALID_ACTION` before any slot advances.
+- Include every unfinished slot when portability across providers is required; providers with `supports_independent_step=True` (including RoboDojo and the mock robot) also allow advancing a subset of slots via `env_ids`.
+
+The three result lists always have length `N` in session order. With explicit IDs, unselected and previously finished slots keep their counts and report `executed=False`. For example, if slot 1 has finished in a three-slot session, `take_action([a, b], env_ids=[2, 0])` executes `a` on slot 2 and `b` on slot 0, yielding `executed=[True, False, True]`.
+
+**RPC compatibility.** The client checks `supports_take_action_env_ids` in the server's `hello_ack` before sending an explicit selection. With older servers, an explicit selection raises `UNSUPPORTED_OPERATION` before dispatch. Full batches sent without `env_ids` still work.
+
+After a reset, the first slider move returns the following result.
 
 ```python
 result = env.take_action([{"arm": {"joint_state": [0.01]}}])
@@ -399,7 +409,7 @@ obs = env.get_obs()["observations"][0]
 
 An action that ends the episode has `executed=True` and `done=True`. A previously stopped slot skipped by the adapter has `executed=False` and `done=True`. Invalid actions can raise `SandboxError`. Read fresh frames with `get_obs()` and episode scores with `score()` or `finish()`.
 
-The [Provider hook](provider-guide.md#reset-and-take-action) can supply frames for the internal snapshot. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
+The [Provider hook](provider-guide.md#reset-and-take-action) can supply frames for the internal snapshot. Validate each selected active slot's action with `check_action` and your bounds before moving any robot. With `env_ids`, callers can omit finished slots. With a full batch, follow the adapter's rules for placeholders such as `None`.
 
 ### `take_action_chunk()`
 
@@ -411,7 +421,7 @@ _on_take_action_chunk(session_id: str, action_chunks: Any, *,
                batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`.
+Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`. This call has no `env_ids` parameter. Use repeated `take_action` calls to change the selection between steps.
 
 All four fields are required. The lists follow session slot order.
 
@@ -495,7 +505,12 @@ with open_source(DemoSourceRobotEnv) as env:
         assert partial["is_partial"] and partial["max_steps_per_env"] == [4]
         assert partial["episode_id"] != start["episode_id"]
         assert env.get_obs(env_ids=[1, 0])["step_counts"] == [0, 3]
-        print(env.finish()["scores"])  # [0.75, 0.0] in session order
+        result = env.take_action([holds[1], holds[0]], env_ids=[1, 0])
+        assert result["dones"] == [True, False]
+        result = env.take_action([holds[1]], env_ids=[1])
+        assert result["executed"] == [False, True]
+        assert result["step_counts"] == [4, 2]
+        print(env.finish()["scores"])  # [1.0, 0.5] in session order
     finally:
         env.close_session()
 ```
@@ -524,7 +539,7 @@ The result contains exactly five required fields.
 | `step_counts` | `list[int]` | Actual control counts. Missing values default to zero for every score. |
 | `reward_breakdown` | `list[RewardBreakdown]` | One normalized breakdown per score. |
 
-Session and batch identifiers remain available on the environment or RPC envelope. The `final_check` input is not echoed in the result. Provider fields outside these five are removed from the `score()` result.
+Read the [session and batch identifiers](#call-order) separately. `score()` omits `final_check` and any extra Provider fields.
 
 A hook returning only scores and step counts receives generated `goal_success`, `dones` and reward breakdown values. Return one entry per slot for every list.
 
@@ -627,14 +642,14 @@ Catch `SandboxError` and inspect `exc.code` (an `ErrorCode`), `exc.message` and 
 | `SLOT_BUSY` | Another session is active | Release your own session or choose a free instance. |
 | `SESSION_NOT_FOUND` | Missing or mismatched session, or environment already closed | Use the current session or open a fresh environment. |
 | `STALE_EPISODE` | No current batch, old batch ID or expired episode | Check the last reset, finish or abort. A candidate needs a fresh link after a reset. |
-| `INVALID_ACTION` | Wrong slot count, missing field, flat vector, bad shape or invalid value | Compare each action with that slot's `action_spec`, or call `get_doc()`. |
-| `UNSUPPORTED_OPERATION` | Unavailable sensor, reward mode or optional hook | Check `capabilities()` and the Provider's supported combinations. |
+| `INVALID_ACTION` | Invalid slot IDs, wrong action count, missing field, flat vector, bad shape or invalid value | Match each action to its slot ID and that slot's `action_spec`. |
+| `UNSUPPORTED_OPERATION` | Missing a required running slot, unsupported RPC selection, unavailable sensor, reward mode or optional hook | Check `capabilities()`, [RPC compatibility](#take_action) and the Provider's supported combinations. |
 
 For training, inspect `fault_owner`, `retryable` and `has_valid_reward` before using a failed rollout. See [error definitions](../src/robosandbox_api/base_env/errors.py) and [parallel rollouts](../demos/consumer/rl/parallel_rollouts.py).
 
 ## Robot Data Format v2.0
 
-This is the full vocabulary shared by observations, actions, specs and recordings. Providers choose the parts and fields their hardware and controller support and declare them in [`metadata`](#specs). Consumers read the declarations with [`describe_task()`](#describe_task), [`get_doc()`](#get_doc) or [`get_robot_description()`](#get_robot_description).
+This is the full vocabulary shared by observations, actions, specs and recordings. Providers choose the parts and fields their hardware and controller support and declare them in [`metadata`](#specs). Consumers read the declarations from [`task_specs`](#taskspec), [`get_doc()`](#get_doc) or [`get_robot_description()`](#get_robot_description).
 
 The RPC `protocol_version` (`"3.0"`) and the data's `data_format_version` (`"v2.0"`) are independent.
 
@@ -805,8 +820,9 @@ metadata = {
         "is_mobile": False,
         "base_link": "base_link",
         "parts": {
-            "arm": {"kind": "arm", "joint_names": joints, "base_link": "base_link", "ee_link": "link6"},
-            "ee": {"kind": "gripper", "joint_names": ["finger_left", "finger_right"]},
+            "arm": {"kind": "arm", "joint_names": joints, "joint_dim": 6,
+                    "base_link": "base_link", "ee_link": "link6"},
+            "ee": {"kind": "gripper", "joint_names": ["finger_left", "finger_right"], "control_dim": 1},
         },
     },
     "state_spec": {
@@ -830,7 +846,7 @@ metadata = {
 assert action_dim(metadata["action_spec"]) == 7
 ```
 
-Return this dictionary as `metadata` from [`describe_task()`](#describe_task) for `action_type="joint"`. In `_on_take_action`, call `check_action(actions[i], action_spec)` and expand the opening into two calibrated finger targets. The format describes the action. The Provider implements the conversion.
+Include this dictionary as `metadata` in each slot's [`TaskSpec`](#taskspec) returned by `_on_create_session`. In `_on_take_action`, call `check_action(actions[i], action_spec)` and expand the opening into two calibrated finger targets. The format describes the action. The Provider implements the conversion.
 
 ### Dual-arm replay example
 
@@ -846,7 +862,7 @@ targets = dict(zip(names, [0.1] * 6 + [-0.2] * 6))
 openings = {"left_ee": [0.8], "right_ee": [0.3]}
 
 with open_source(DemoSourceRobotEnv) as env:
-    env.create_session(tasks="align_blocks", action_type="joint", num_envs=1)
+    env.create_session(tasks="align_blocks", num_envs=1)
     try:
         env.reset()
         action = {

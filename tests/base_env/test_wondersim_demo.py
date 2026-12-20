@@ -27,13 +27,13 @@ class SampleServer(DemoSourceRobotEnv):
     def capabilities(self):
         return {**super().capabilities(), "task_ids": [TRACE["task_name"]], "available_env_cfgs": ["pi_x5_mobile"]}
 
-    def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
-        assert (task_name, env_cfg_type, action_type) == (TRACE["task_name"], "pi_x5_mobile", "ee")
-        spec = super().describe_task("align_blocks", env_cfg_type, action_type=action_type)
+    def _build_task_spec(self, task_name, env_cfg_type=None):
+        assert (task_name, env_cfg_type) == (TRACE["task_name"], "pi_x5_mobile")
+        spec = super()._build_task_spec("align_blocks", env_cfg_type)
         return {**spec, "task_name": task_name, "instruction": "Sample task"}
 
 
-SAMPLE_SPEC = SampleServer().describe_task(TRACE["task_name"], "pi_x5_mobile", action_type="ee")
+SAMPLE_SPEC = SampleServer()._build_task_spec(TRACE["task_name"], "pi_x5_mobile")
 HOLD_STATE = {
     "left_arm": {"ee_pose": [0.35, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]},
     "left_ee": {"joint_state": [1.0]},
@@ -167,7 +167,7 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
         env = launch.return_value.__enter__.return_value
         env.health.return_value = {"ready": True}
         env.capabilities.return_value = {"task_ids": [TRACE["task_name"]]}
-        env.describe_task.return_value = SAMPLE_SPEC
+        env.create_session.return_value = {"task_specs": [SAMPLE_SPEC]}
         env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
         env.get_obs.return_value = {"observations": [{"state": HOLD_STATE}]}
         env.take_action.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
@@ -195,6 +195,7 @@ def test_cleanup_only_after_session_creation():
     env.close_session.assert_not_called()
 
     env.create_session.side_effect = None
+    env.create_session.return_value = {"task_specs": [SAMPLE_SPEC]}
     env.get_obs.return_value = {"observations": [{"state": "initial"}]}
     env.take_action.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
     policy = Mock(return_value={"right_ee": {"joint_state": [1.0]}})

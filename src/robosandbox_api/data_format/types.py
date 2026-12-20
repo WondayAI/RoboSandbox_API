@@ -128,10 +128,17 @@ ActionSpec = dict[str, dict[str, ActionFieldSpec]]
 
 
 class PartSpec(TypedDict, total=False):
-    """One robot part. ``joint_names`` lists its physical joints in order."""
+    """One robot part. ``joint_names`` lists its physical joints in order.
+
+    An arm's ``joint_dim`` gives its joint-space width even in pose control.
+    An end effector's ``control_dim`` counts independent control values, so a
+    gripper with two coupled fingers can have a single opening command.
+    """
 
     kind: str
     joint_names: list[str]
+    joint_dim: int
+    control_dim: int
     base_link: str
     ee_link: str
     tcp_link: str

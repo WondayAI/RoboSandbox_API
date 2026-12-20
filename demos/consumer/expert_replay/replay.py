@@ -89,11 +89,6 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
 
     task_name = args.task or (trace_data["task_name"] if trace_data else None)
     env_cfg_type = args.env_cfg_type or (trace_data["env_cfg_type"] if trace_data else "pi_x5_mobile")
-    action_type = (
-        args.action_type
-        if args.action_type_explicit
-        else (trace_data["action_type"] if trace_data else "joint")
-    )
     seed = args.seed if args.seed is not None else int(trace_data.get("seed", 42) if trace_data else 42)
     if not task_name:
         raise ValueError("--task is required when using --bundle-dir")
@@ -101,7 +96,6 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
     report: dict[str, Any] = {
         "task_name": task_name,
         "env_cfg_type": env_cfg_type,
-        "action_type": action_type,
         "seed": seed,
         "nop_baseline": None,
         "replay": None,
@@ -119,7 +113,6 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 env_cfg_type=env_cfg_type,
                 num_envs=1,
                 terminate_on_success=True,
-                action_type=action_type,
                 reward_mode="sparse",
                 image_encoding=args.image_encoding,
                 max_steps=30,
@@ -141,7 +134,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             assert report["nop_baseline"]["score"] == 0.0 and not report["nop_baseline"]["goal_success"]
 
         # Closed-box terminate_on_success=True expert trajectory replay
-        print(f"=== Closed-Box Replay ({task_name} | {env_cfg_type} | action_type={action_type} | seed={seed}) ===", flush=True)
+        print(f"=== Closed-Box Replay ({task_name} | {env_cfg_type} | seed={seed}) ===", flush=True)
         t0 = time.perf_counter()
         expected_len = len(trace_data["actions"]) if trace_data else 400
         env.create_session(
@@ -149,7 +142,6 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             env_cfg_type=env_cfg_type,
             num_envs=1,
             terminate_on_success=True,
-            action_type=action_type,
             reward_mode="sparse",
             image_encoding=args.image_encoding,
             max_steps=expected_len + args.settle_steps + 40,
@@ -224,10 +216,7 @@ def main() -> None:
     parser.add_argument("--frame-stride", type=int, default=2, help="Save every Nth frame when --save-frames-dir is set")
     parser.add_argument("--camera", type=str, default="cam_head", help="Camera name when saving frames")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path")
-    # Track whether --action-type was explicitly passed by caller
-    raw_argv = sys.argv[1:]
-    args = parser.parse_args(raw_argv)
-    args.action_type_explicit = "--action-type" in raw_argv
+    args = parser.parse_args()
 
     if args.provider == "source":
         parser.error(

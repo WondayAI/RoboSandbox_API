@@ -52,10 +52,17 @@ from robosandbox_api.base_env.rpc.wire import (
 )
 from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.source import _normalize_finish_result, _normalize_score_result
-from robosandbox_api.base_env.types import ActionType, CreateSessionResult
+from robosandbox_api.base_env.types import CreateSessionResult
 from robosandbox_api.data_format import robot_description
 from robosandbox_api.data_format.normalize import normalize_frames, normalize_task_spec
-from ..session import SessionState, build_session_result, expected_episode, session_task_specs
+from ..session import (
+    SessionState,
+    action_env_ids,
+    build_session_result,
+    expected_episode,
+    select_env_ids,
+    session_task_specs,
+)
 from .auth import authenticates, resolve_server_auth_token
 
 logger = logging.getLogger(__name__)
@@ -84,33 +91,35 @@ _PRE_AUTH_METHODS = frozenset(
 class SimEnvHandler(Protocol):
     """Low-level backend handler contract for multi-session simulator servers.
 
-    ``get_obs``, ``cancel_chunk``, ``get_doc(task_name, env_cfg_type,
-    action_type)`` and ``get_robot_description(env_cfg_type)`` are optional.
-    Without the last two, the server derives both from ``describe_task``.
+    ``get_obs``, ``cancel_chunk``, ``get_doc()`` and ``get_robot_description(slot)``
+    are optional. Without the last two, the server derives both from the active
+    session's ``task_specs``.
     """
 
     def get_health(self) -> dict[str, Any]: ...
     def get_capabilities(self) -> dict[str, Any]: ...
-    def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> dict[str, Any]: ...
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def close_session(self, session_id: str) -> dict[str, Any]: ...
     def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]: ...
-    def take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]: ...
+    def take_action(
+        self, session_id: str, actions: Any, *, batch_id: str | None = None,
+        env_ids: list[int] | None = None,
+    ) -> dict[str, Any]: ...
     def take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
         *,
         batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]: ...
     def score(
-        self, session_id: str, *, batch_id: str | None = None, final_check: bool = False
+        self,
+        session_id: str,
+        *,
+        batch_id: str | None = None,
+        final_check: bool = False,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]: ...
     def finish(self, session_id: str, *, batch_id: str | None = None) -> dict[str, Any]: ...
     def abort(
@@ -131,25 +140,11 @@ class _SandboxEnvHandlerAdapter:
     def get_capabilities(self) -> dict[str, Any]:
         return self._env.capabilities()
 
-    def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> dict[str, Any]:
-        return dict(self._env.describe_task(task_name, env_cfg_type, action_type=action_type))
+    def get_doc(self) -> str:
+        return self._env.get_doc()
 
-    def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        action_type: ActionType | None = None,
-    ) -> str:
-        return self._env.get_doc(task_name, env_cfg_type, action_type=action_type)
-
-    def get_robot_description(self, env_cfg_type: str | None = None) -> dict[str, Any]:
-        return dict(self._env.get_robot_description(env_cfg_type))
+    def get_robot_description(self, slot: int = 0) -> dict[str, Any]:
+        return dict(self._env.get_robot_description(slot))
 
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
         known = {
@@ -158,7 +153,6 @@ class _SandboxEnvHandlerAdapter:
             "env_cfg_type",
             "num_envs",
             "sensors",
-            "action_type",
             "reward_mode",
             "image_encoding",
             "jpeg_quality",
@@ -192,9 +186,11 @@ class _SandboxEnvHandlerAdapter:
         return self._env.reset(session_id=session_id, **kwargs)
 
     def take_action(
-        self, session_id: str, actions: Any, *, batch_id: str | None = None
+        self, session_id: str, actions: Any, *, batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        return self._env.take_action(actions, session_id=session_id, batch_id=batch_id)
+        options = {"env_ids": env_ids} if env_ids is not None else {}
+        return self._env.take_action(actions, session_id=session_id, batch_id=batch_id, **options)
 
     def take_action_chunk(
         self,
@@ -202,8 +198,12 @@ class _SandboxEnvHandlerAdapter:
         action_chunks: Any,
         *,
         batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        return self._env.take_action_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
+        options = {"env_ids": env_ids} if env_ids is not None else {}
+        return self._env.take_action_chunk(
+            action_chunks, session_id=session_id, batch_id=batch_id, **options
+        )
 
     def get_obs(
         self,
@@ -233,9 +233,11 @@ class _SandboxEnvHandlerAdapter:
         *,
         batch_id: str | None = None,
         final_check: bool = False,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
+        options = {"env_ids": env_ids} if env_ids is not None else {}
         return self._env.score(
-            final_check=final_check, session_id=session_id, batch_id=batch_id
+            final_check=final_check, session_id=session_id, batch_id=batch_id, **options
         )
 
     def finish(
@@ -898,31 +900,9 @@ class RpcEnvServer:
             },
         )
 
-    async def _describe(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        """Run a read-only description call where the backend wants it."""
-        if getattr(self._handler, "describe_task_on_main_thread", False):
-            return await self._call_sim(fn, *args, **kwargs)
-        return await asyncio.to_thread(fn, *args, **kwargs)
-
-    @staticmethod
-    def _optional_text(frame: RpcFrame, key: str) -> str | None:
-        value = frame.payload.get(key)
-        if value is not None and not isinstance(value, str):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must be a string")
-        return value
-
     def _session_specs(self, session_id: str | None) -> list[dict[str, Any]]:
         state = self._source_state or self._states.get(session_id or "")
         return session_task_specs(state.config) if state is not None else []
-
-    def _spec_for(self, task_name: str, env_cfg_type: str | None, action_type: str | None) -> dict[str, Any]:
-        return self._format_spec(
-            self._handler.describe_task(task_name, env_cfg_type, action_type=action_type)
-        )
-
-    def _format_spec(self, spec: Mapping[str, Any]) -> dict[str, Any]:
-        """A handler's task description in the format. ``BaseEnv`` already returns one."""
-        return normalize_task_spec(spec) if self._source_state is None else dict(spec)
 
     def _format_frames(self, res: dict[str, Any]) -> dict[str, Any]:
         """A handler's reset, take_action or get_obs result with its frames in the format."""
@@ -941,32 +921,24 @@ class RpcEnvServer:
                 await self._call_sim(self._handler.close_session, sid, session_id=sid)
             raise
 
-    def _derived_doc(
-        self,
-        session_id: str | None,
-        task_name: str | None,
-        env_cfg_type: str | None,
-        action_type: str | None,
-    ) -> str:
-        specs = (
-            [self._spec_for(task_name, env_cfg_type, action_type)]
-            if task_name is not None
-            else distinct_specs(self._session_specs(session_id))
-        )
+    def _derived_doc(self, session_id: str | None) -> str:
+        specs = distinct_specs(self._session_specs(session_id))
         return render_doc(
             capabilities=self._handler.get_capabilities(),
             task_specs=specs,
             robot=robot_description(specs[0]) if specs else None,
         )
 
-    def _derived_robot(self, session_id: str | None, env_cfg_type: str | None) -> dict[str, Any]:
-        specs = self._session_specs(session_id) if env_cfg_type is None else []
+    def _derived_robot(self, session_id: str | None, slot: int = 0) -> dict[str, Any]:
+        specs = self._session_specs(session_id)
         if not specs:
-            task_ids = (self._handler.get_capabilities() or {}).get("task_ids") or []
-            if not task_ids:
-                raise SandboxError(ErrorCode.TASK_NOT_FOUND, "no task is available to describe the robot")
-            specs = [self._spec_for(str(task_ids[0]), env_cfg_type, None)]
-        return dict(robot_description(specs[0]))
+            raise SandboxError(
+                ErrorCode.SESSION_NOT_FOUND,
+                "create_session() must be called before get_robot_description()",
+            )
+        if type(slot) is not int or slot < 0 or slot >= len(specs):
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
+        return dict(robot_description(specs[slot]))
 
     @staticmethod
     def _require_session_id(frame: RpcFrame) -> str:
@@ -996,6 +968,7 @@ class RpcEnvServer:
                     "ok": True,
                     "server": self.config.server_name,
                     "protocol_version": PROTOCOL_VERSION,
+                    "supports_take_action_env_ids": True,
                     "server_instance_id": self.instance_id,
                     **({"linked": connection.snapshot()} if connection != "full" else {}),
                 },
@@ -1043,43 +1016,23 @@ class RpcEnvServer:
             )
             return self._reply(frame, MessageType.CAPABILITIES_RESULT.value, caps)
 
-        if mtype == MessageType.DESCRIBE_TASK.value:
-            task_name = frame.payload.get("task_name")
-            if not isinstance(task_name, str) or not task_name.strip():
-                raise SandboxError(ErrorCode.INVALID_FRAME, "describe_task requires 'task_name'")
-            env_cfg_type = frame.payload.get("env_cfg_type")
-            action_type = frame.payload.get("action_type")
-            res = self._format_spec(
-                await self._describe(
-                    self._handler.describe_task,
-                    task_name,
-                    env_cfg_type,
-                    action_type=action_type,
-                )
-            )
-            return self._reply(frame, MessageType.DESCRIBE_TASK_RESULT.value, res)
-
         if mtype == MessageType.GET_DOC.value:
-            task_name, env_cfg_type, action_type = (
-                self._optional_text(frame, key)
-                for key in ("task_name", "env_cfg_type", "action_type")
-            )
             get_doc = getattr(self._handler, "get_doc", None)
             if callable(get_doc):
-                text = await self._describe(get_doc, task_name, env_cfg_type, action_type)
+                text = await asyncio.to_thread(get_doc)
             else:
-                text = await self._describe(
-                    self._derived_doc, frame.session_id, task_name, env_cfg_type, action_type
-                )
+                text = await asyncio.to_thread(self._derived_doc, frame.session_id)
             return self._reply(frame, MessageType.GET_DOC_RESULT.value, {"text": str(text)})
 
         if mtype == MessageType.GET_ROBOT_DESCRIPTION.value:
-            env_cfg_type = self._optional_text(frame, "env_cfg_type")
+            slot = frame.payload.get("slot", 0)
+            if type(slot) is not int or slot < 0:
+                raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid slot index: {slot!r}")
             describe_robot = getattr(self._handler, "get_robot_description", None)
             if callable(describe_robot):
-                res = await self._describe(describe_robot, env_cfg_type)
+                res = await asyncio.to_thread(describe_robot, slot)
             else:
-                res = await self._describe(self._derived_robot, frame.session_id, env_cfg_type)
+                res = await asyncio.to_thread(self._derived_robot, frame.session_id, slot)
             return self._reply(frame, MessageType.GET_ROBOT_DESCRIPTION_RESULT.value, dict(res))
 
         if mtype == MessageType.CREATE_SESSION.value:
@@ -1131,12 +1084,15 @@ class RpcEnvServer:
             episode = self._state(sid).require()
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            actions = frame.payload["actions"]
+            ids = action_env_ids(actions, frame.payload.get("env_ids"), episode.num_envs)
+            options = {"env_ids": ids} if ids is not None else {}
             res = await self._call_sim(
-                self._handler.take_action, sid, frame.payload["actions"], batch_id=bid, session_id=sid
+                self._handler.take_action, sid, actions, batch_id=bid, session_id=sid, **options
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.take_action(self._format_frames(dict(res)))
+                res = episode.take_action(self._format_frames(dict(res)), env_ids=ids)
             reply = self._reply(frame, MessageType.TAKE_ACTION_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
@@ -1151,12 +1107,15 @@ class RpcEnvServer:
             episode = self._state(sid).require()
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            chunks = frame.payload["action_chunks"]
+            ids = action_env_ids(chunks, frame.payload.get("env_ids"), episode.num_envs)
+            options = {"env_ids": ids} if ids is not None else {}
             res = await self._call_sim(
-                self._handler.take_action_chunk, sid, frame.payload["action_chunks"], batch_id=bid, session_id=sid
+                self._handler.take_action_chunk, sid, chunks, batch_id=bid, session_id=sid, **options
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.take_action_chunk(self._format_frames(dict(res)))
+                res = episode.take_action_chunk(self._format_frames(dict(res)), env_ids=ids)
             reply = self._reply(frame, MessageType.TAKE_ACTION_CHUNK_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
@@ -1167,12 +1126,19 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            raw_ids = frame.payload.get("env_ids")
-            env_ids = [int(i) for i in raw_ids] if raw_ids is not None else None
             state = self._state(sid)
             episode = state.require()
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            raw_ids = frame.payload.get("env_ids")
+            if raw_ids is None:
+                env_ids = None
+            elif isinstance(raw_ids, list) and not any(
+                type(i) is not int or i < 0 or i >= episode.num_envs for i in raw_ids
+            ):
+                env_ids = list(raw_ids)
+            else:
+                raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
             res = None
             if callable(get_obs_fn):
                 if inspect.iscoroutinefunction(get_obs_fn):
@@ -1229,14 +1195,25 @@ class RpcEnvServer:
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             final_check = bool(frame.payload.get("final_check", False))
+            raw_ids = frame.payload.get("env_ids")
+            ids = (
+                select_env_ids(raw_ids, self._state(sid).require().num_envs)
+                if raw_ids is not None
+                else None
+            )
+            options = {"env_ids": ids} if (ids is not None and self._source_state is not None) else {}
             raw = await self._call_sim(
                 self._handler.score,
                 sid,
                 batch_id=bid,
                 final_check=final_check,
                 session_id=sid,
+                **options,
             )
             res = dict(_normalize_score_result(raw))
+            if ids is not None and self._source_state is None:
+                for key in ("scores", "goal_success", "dones", "step_counts", "reward_breakdown"):
+                    res[key] = [res[key][i] for i in ids]
             self._touch_session(sid)
             reply = self._reply(frame, MessageType.SCORE_RESULT.value, res)
             reply.session_id = sid
@@ -1314,6 +1291,17 @@ class RpcEnvServer:
     ) -> bytes | None:
         try:
             connection = self._authorize_frame(frame, ws)
+            selection = None
+            if frame.payload.get("env_ids") is not None:
+                if frame.message_type == MessageType.TAKE_ACTION:
+                    ids = action_env_ids(frame.payload.get("actions"), frame.payload["env_ids"])
+                    selection = None if ids is None else tuple(ids)
+                elif frame.message_type == MessageType.TAKE_ACTION_CHUNK:
+                    ids = action_env_ids(frame.payload.get("action_chunks"), frame.payload["env_ids"])
+                    selection = None if ids is None else tuple(ids)
+                elif frame.message_type == MessageType.SCORE:
+                    ids = select_env_ids(frame.payload["env_ids"])
+                    selection = None if ids is None else tuple(ids)
         except SandboxError as exc:
             return encode_frame(
                 self._error_reply(
@@ -1333,7 +1321,7 @@ class RpcEnvServer:
         gate = None if connection in ("full", None) else connection
         generation = gate.generation if gate else frame.payload.get("episode_id")
         key = (gate.grant_id if gate else connection, frame.request_id)
-        fp = (frame.message_type, frame.session_id, frame.batch_id, frame.step, generation)
+        fp = (frame.message_type, frame.session_id, frame.batch_id, frame.step, generation, selection)
         if frame.message_type in (
             MessageType.HELLO,
             MessageType.SESSION_SNAPSHOT,

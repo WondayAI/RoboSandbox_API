@@ -5,9 +5,8 @@ its task descriptions and frames with these functions so that clients, session
 links and generated documents all read the format:
 
 - ``metadata.action_spec`` may nest the per-part fields under ``parts`` beside
-  controller settings, and it declares the fields of every ``action_type``.
-  The task's ``action_schema["keys"]`` lists the fields of the requested
-  ``action_type`` in flat-vector order, and only those fields are kept.
+  controller settings, declaring all supported control fields. When a handler
+  also supplies ``action_schema["keys"]``, only those fields are kept in order.
 - Units ``m+wxyz`` and ``normalized_0_1`` become ``m`` and ``normalized``, and
   a ``[7]`` pose gains the component names ``x, y, z, qw, qx, qy, qz``. Sources
   ``simulation``, ``simulation_estimated`` and ``simulation_gt`` become

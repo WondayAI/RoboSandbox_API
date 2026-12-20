@@ -14,7 +14,7 @@ if __name__ == "__main__":
 
     with connect_rpc(args.url, auth_token=token) as env:
         print("Tasks", env.capabilities()["task_ids"])
-        env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=1)
+        env.create_session(tasks="align_blocks", num_envs=1, max_steps=1)
         try:
             env.reset(seeds=[42])
             obs = env.get_obs()["observations"][0]

@@ -6,6 +6,7 @@ import threading
 
 from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
+from ..base_env.session import action_env_ids
 from ..base_env.types import (
     GetObsResult,
     TakeActionChunkResult,
@@ -52,10 +53,6 @@ class _Snapshot:
         return tuple(clone_data(self._data["task_specs"]))
 
     @property
-    def action_type(self):
-        return self._data["action_type"]
-
-    @property
     def action_spec(self):
         return clone_data(self._data["action_spec"])
 
@@ -82,6 +79,10 @@ class _Snapshot:
             return clone_data(
                 observations if env_ids is None else [observations[i] for i in env_ids]
             )
+
+    def _action_payload(self, value, env_ids, *, key="actions"):
+        ids = action_env_ids(value, env_ids, self.num_envs)
+        return {key: value} if ids is None else {key: value, "env_ids": ids}
 
     def get_robot_description(self, slot=0):
         """Describe the robot of one slot from the specs this link may see."""
@@ -120,11 +121,13 @@ class SessionLink(_Snapshot):
     def get_obs(self, env_ids=None) -> GetObsResult:
         return self._call("get_obs", env_ids=env_ids)
 
-    def take_action(self, actions) -> TakeActionResult:
-        return self._update(self._call("take_action", actions=actions))
+    def take_action(self, actions, env_ids=None) -> TakeActionResult:
+        return self._update(self._call("take_action", **self._action_payload(actions, env_ids)))
 
-    def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
-        return self._update(self._call("take_action_chunk", action_chunks=action_chunks))
+    def take_action_chunk(self, action_chunks, env_ids=None) -> TakeActionChunkResult:
+        return self._update(
+            self._call("take_action_chunk", **self._action_payload(action_chunks, env_ids, key="action_chunks"))
+        )
 
     def cancel_chunk(self, env_ids=None):
         return self._call("cancel_chunk", env_ids=env_ids)
@@ -150,11 +153,13 @@ class AsyncSessionLink(_Snapshot):
     async def get_obs(self, env_ids=None) -> GetObsResult:
         return await self._call("get_obs", env_ids=env_ids)
 
-    async def take_action(self, actions) -> TakeActionResult:
-        return self._update(await self._call("take_action", actions=actions))
+    async def take_action(self, actions, env_ids=None) -> TakeActionResult:
+        return self._update(await self._call("take_action", **self._action_payload(actions, env_ids)))
 
-    async def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
-        return self._update(await self._call("take_action_chunk", action_chunks=action_chunks))
+    async def take_action_chunk(self, action_chunks, env_ids=None) -> TakeActionChunkResult:
+        return self._update(
+            await self._call("take_action_chunk", **self._action_payload(action_chunks, env_ids, key="action_chunks"))
+        )
 
     async def cancel_chunk(self, env_ids=None):
         return await self._call("cancel_chunk", env_ids=env_ids)

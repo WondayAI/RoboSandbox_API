@@ -156,7 +156,6 @@ def test_urdf_summary_and_robot_description(tmp_path):
 
     spec = {
         "task_name": "reach",
-        "action_type": "ee",
         "metadata": {
             "robot_spec": {
                 "name": "demo", "embodiment": "single_arm", "is_mobile": True,
@@ -210,28 +209,40 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
     with FakeRobotEnv() as env:
         listing = env.get_doc()
         assert "Tasks: `align_blocks`, `cover_blocks`." in listing
-        assert env.get_robot_description()["name"] == "arx_x5"
+        with pytest.raises(SandboxError) as exc:
+            env.get_robot_description()
+        assert exc.value.code is ErrorCode.SESSION_NOT_FOUND
 
-        env.create_session(tasks=["align_blocks", "cover_blocks"], action_type="ee", sensors=SensorConfig(calibration=True))
+        env.create_session(tasks=["align_blocks", "cover_blocks"], sensors=SensorConfig(calibration=True))
         doc = env.get_doc()
         assert "## Task `align_blocks`" in doc and "## Task `cover_blocks`" in doc
-        assert "Other modes for `create_session(action_type=...)`: joint." in doc
+        assert "mutually exclusive control fields" in doc
         assert "`reset(env_ids=[...])` restarts only the selected slots." in doc
-        assert env.get_robot_description()["control_mapping"][0]["path"] == "left_arm/ee_pose"
+        assert "| `take_action(actions, env_ids=None)` | yes |" in doc
+        assert "| `get_obs(*, env_ids=None)` | yes |" in doc
+        assert env.get_robot_description()["name"] == "arx_x5"
+        assert env.get_robot_description()["control_mapping"][0]["path"] == "left_arm/joint_state"
+        assert env.get_robot_description(slot=1)["name"] == "arx_x5"
+        for bad_slot in (-1, 2, True):
+            with pytest.raises(SandboxError) as exc:
+                env.get_robot_description(slot=bad_slot)
+            assert exc.value.code is ErrorCode.INVALID_FRAME
 
         env.reset()
         with exam_view(env=env) as view:
             link_doc = view.get_doc()
             # The link was granted no calibration, so its camera rows offer none.
-            for hidden in ("create_session", "reset(", "finish(", "describe_task", "`intrinsics` [3, 3]"):
+            for hidden in ("create_session", "reset(", "finish(", "`intrinsics` [3, 3]"):
                 assert hidden not in link_doc
-            assert "`get_obs(env_ids=None)`" in link_doc and "`take_action(actions)`" in link_doc
             assert "| `get_obs(env_ids=None)` | yes |" in link_doc
+            assert "| `take_action(actions, env_ids=None)` | yes |" in link_doc
+            assert "| `get_robot_description(slot=0)` | yes |" in link_doc
+            assert "`active_env_ids`" in link_doc and "`active_env_ids()`" not in link_doc
         with exam_view(env=env, sensors=SensorConfig(calibration=True)) as view:
             assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_base_cam`" in view.get_doc()
             robot = view.get_robot_description(slot=1)
             assert [row["path"] for row in robot["control_mapping"]] == [
-                "left_arm/ee_pose", "right_arm/ee_pose", "left_arm/joint_state",
+                "left_arm/joint_state", "left_arm/ee_pose", "right_arm/joint_state", "right_arm/ee_pose",
             ]
 
 
@@ -283,7 +294,7 @@ def test_wondersim_specs_become_the_session_action_fields():
         "left_arm": {"ee_pose": {"shape": [7], "unit": "m+wxyz", "source": "simulation"}},
         "base": {"pose": {"shape": [7], "unit": "m+wxyz", "source": "simulation_gt"}},
     }
-    # describe_task: the union of fields beside the schema of the requested action_type.
+    # TaskSpec with the union of fields beside the schema of the requested mode.
     ee_paths = ["left_arm/ee_pose", "left_ee/joint_state", "base/twist"]
     described = normalize_task_spec({
         "metadata": {
@@ -346,7 +357,7 @@ def test_wondersim_specs_become_the_session_action_fields():
 
     # Specs already in the format pass through unchanged.
     with FakeRobotEnv() as env:
-        spec = env.describe_task("align_blocks", action_type="ee")
+        spec = env._build_task_spec("align_blocks")
     assert normalize_task_spec(spec) == spec
 
 

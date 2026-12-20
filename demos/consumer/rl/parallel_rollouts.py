@@ -15,7 +15,7 @@ Usage
       --statefulset-name wondersim-server --headless-service wondersim-headless --replicas 4 \\
       --token-file /run/secrets/sim_auth_token \\
       --task manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170 \\
-      --env-cfg pi_x5_mobile --action-type ee --rollouts 8 --steps 5
+      --env-cfg pi_x5_mobile --rollouts 8 --steps 5
 
 3. Or pass explicit comma-separated Pod URLs::
 
@@ -80,7 +80,6 @@ async def _run_local_demo(num_pods: int, num_rollouts: int, steps: int) -> PoolS
                     pool.run_rollout(
                         episode_idx=i,
                         task_name="align_blocks",
-                        action_type="joint",
                         image_encoding="jpeg",
                         max_steps=steps,
                         seed=100 + i,
@@ -121,7 +120,6 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--token-file", type=str, default=None, help="Path to auth token file")
     p.add_argument("--task", type=str, default="align_blocks", help="Task name")
     p.add_argument("--env-cfg", type=str, default=None, help="Optional env_cfg_type")
-    p.add_argument("--action-type", type=str, default="joint", choices=("joint", "ee"))
     p.add_argument("--rollouts", type=int, default=6, help="Total concurrent rollouts")
     p.add_argument("--steps", type=int, default=5, help="Max steps per episode")
     p.add_argument("--local-pods", type=int, default=2, help="Local fake Pods when no URLs given")
@@ -163,7 +161,6 @@ async def _main_async() -> None:
                         episode_idx=i,
                         task_name=args.task,
                         env_cfg_type=args.env_cfg,
-                        action_type=args.action_type,
                         image_encoding="jpeg",
                         max_steps=args.steps,
                         seed=1000 + i,

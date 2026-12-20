@@ -257,7 +257,6 @@ async def generate_rollout(
     group_index = int(getattr(sample, "group_index", 0) or 0)
     task_name = str(meta.get("task") or getattr(args, "task_name", "align_blocks"))
     env_cfg_type = str(meta.get("env_cfg_type") or getattr(args, "env_cfg_type", "dual_yam"))
-    action_type = str(getattr(args, "action_type", "ee"))
     image_encoding = str(getattr(args, "image_encoding", "jpeg"))
     seed = int(meta.get("seed", 1000))
     max_steps = int(getattr(args, "max_steps", 20))
@@ -281,7 +280,6 @@ async def generate_rollout(
                 env_cfg_type=env_cfg_type,
                 num_envs=1,
                 terminate_on_success=True,
-                action_type=action_type,
                 reward_mode=getattr(args, "reward_mode", None),
                 image_encoding=image_encoding,
                 jpeg_quality=85,

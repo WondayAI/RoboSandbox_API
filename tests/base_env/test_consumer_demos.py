@@ -60,7 +60,7 @@ def test_parse_react_reply_xml_and_json_fallback() -> None:
 
 def test_robot_harness_tools_over_exam_view() -> None:
     with FakeRobotEnv() as env:
-        env.create_session(tasks="align_blocks", num_envs=1, action_type="joint", max_steps=5)
+        env.create_session(tasks="align_blocks", num_envs=1, max_steps=5)
         env.reset(seeds=[42])
         view = exam_view(env=env)
 
@@ -70,8 +70,12 @@ def test_robot_harness_tools_over_exam_view() -> None:
         # 1) describe_robot
         desc = tools.execute("describe_robot")
         assert desc.ok is True
-        assert desc.data["action_paths"] == {"left_arm/joint_state": 6, "right_arm/joint_state": 6}
-        assert desc.data["action_type"] == "joint"
+        assert desc.data["action_paths"] == {
+            "left_arm/joint_state": 6,
+            "left_arm/ee_pose": 7,
+            "right_arm/joint_state": 6,
+            "right_arm/ee_pose": 7,
+        }
         assert "left_arm/joint_state: float64[6] (rad, absolute)" in desc.data["action_signature"]
         assert "state/left_arm/joint_state: float64[6] (rad)" in desc.data["observation_signature"]
         assert "vision/cam_head/color: uint8[16, 16, 3] (RGB)" in desc.data["observation_signature"]
@@ -101,8 +105,8 @@ def test_robot_harness_tools_over_exam_view() -> None:
         assert act_res.data["step_count"] == 2
 
         # Unknown paths and flat keys return structured errors without stepping.
-        bad = tools.execute("act", {"delta": {"left_arm": {"ee_pose": [0.0] * 7}}})
-        assert bad.ok is False and "Unknown delta paths ['left_arm/ee_pose']" in bad.data["error"]
+        bad = tools.execute("act", {"delta": {"left_arm": {"tcp_pose": [0.0] * 7}}})
+        assert bad.ok is False and "Unknown delta paths ['left_arm/tcp_pose']" in bad.data["error"]
         flat = tools.execute("act", {"action": {"right_arm_joint_state": [0.0] * 6}})
         assert flat.ok is False and "must map parts to fields" in flat.data["error"]
         unk = tools.execute("teleport_robot")
@@ -224,7 +228,7 @@ async def test_harness_accepts_a_remote_grant():
         server = RpcEnvServer(env, ServerConfig(port=0, auth_token="examiner-only"))
         await server.start()
         try:
-            env.create_session(tasks="align_blocks", action_type="ee", max_steps=4)
+            env.create_session(tasks="align_blocks", max_steps=4)
             env.reset()
             auth = issue_token(env)
             view = await asyncio.to_thread(link_session, auth=auth)
@@ -251,7 +255,6 @@ def test_infer_demo_closed_book_eval_end_to_end() -> None:
                 env,
                 model=model,
                 task_name="align_blocks",
-                action_type="joint",
                 image_encoding="raw",
                 seed=101,
                 max_steps=5,
@@ -275,7 +278,6 @@ def test_slime_rl_hooks_and_mock_training_loop() -> None:
         hook_args = Namespace(
             task_name="align_blocks",
             env_cfg_type="arx_x5",
-            action_type="joint",
             image_encoding="raw",
             max_steps=4,
             max_turns=6,
@@ -337,7 +339,6 @@ def test_slime_rl_hooks_and_mock_training_loop() -> None:
         task_config="demo_clean",
         task="align_blocks",
         env_cfg_type="arx_x5",
-        action_type="joint",
         image_encoding="raw",
         max_steps=4,
         seed=100,
@@ -418,7 +419,7 @@ def test_describe_robot_reads_signatures_from_the_active_slot() -> None:
             return obs
 
     with PartialObservationEnv() as env:
-        env.create_session(tasks=["align_blocks", "cover_blocks"], action_type="ee")
+        env.create_session(tasks=["align_blocks", "cover_blocks"])
         env.reset()
         with exam_view(env=env) as view:
             for handle in (env, view):
@@ -452,7 +453,7 @@ def test_robot_harness_act_empty_args_marks_noop_hold() -> None:
 
 def test_robot_harness_act_refreshes_state_after_step() -> None:
     with FakeRobotEnv() as env:
-        env.create_session(tasks="align_blocks", num_envs=1, action_type="joint", max_steps=5)
+        env.create_session(tasks="align_blocks", num_envs=1, max_steps=5)
         env.reset(seeds=[7])
         tools = RoboSandboxAdapter(env)
         action = {
@@ -490,7 +491,6 @@ def test_env_factory_docker_wspkg_cli_args(tmp_path: Path) -> None:
     )
     assert args.provider == "docker"
     assert args.wspkg_dir == wspkg
-    assert args.action_type == "ee"
     assert args.docker_renderer == "ovrtx"
     assert args.docker_volume == [f"{wspkg}:/extra:ro"]
 
@@ -520,11 +520,15 @@ def test_replay_uses_same_robot_for_docker_and_session(
         argv.extend(["--env-cfg-type", override])
     monkeypatch.setattr(sys, "argv", argv)
 
-    sample = DemoSourceRobotEnv().describe_task("align_blocks", action_type="ee")
+    sample = DemoSourceRobotEnv()._build_task_spec("align_blocks")
     state = {
-        part: {name: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] if name == "ee_pose" else [1.0]}
+        part: {
+            name: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            if name == "ee_pose"
+            else ([0.0] * 6 if part.endswith("_arm") else [1.0])
+            for name in fields
+        }
         for part, fields in sample["metadata"]["action_spec"].items()
-        for name in fields
     }
     with patch("robosandbox_api.open_docker") as launch:
         env = launch.return_value.__enter__.return_value

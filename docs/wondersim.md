@@ -33,13 +33,13 @@ The script prints the instruction, camera names and action paths before running.
 
 In [`run_episode`](../demos/consumer/wondersim.py), the consumer calls `reset()`, then calls `get_obs()` before each action and checks the done flag returned by `take_action()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
 
-For a different task, read its `action_spec` or `env.get_doc(task_name)` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
+For a different task, create a session and read its `action_spec` or `env.get_doc()` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
 ### How WonderSim data is converted
 
 WonderSim runs as a low-level handler behind `RpcEnvServer`, which [converts](../src/robosandbox_api/data_format/normalize.py) its task descriptions and frames before any client, session link or generated document reads them:
 
-- WonderSim declares the action fields of every control mode, either per part or under `parts` beside its controller settings. Each slot's `action_spec` keeps only the fields that `action_schema["keys"]` lists for the session's `action_type`, in the same order as WonderSim's flat vector. The schema sets each field's size, and it describes the fields of a slot that WonderSim could not describe.
+- WonderSim declares the action fields of every control mode, either per part or under `parts` beside its controller settings. When `action_schema["keys"]` is present, each slot's `action_spec` keeps those fields in WonderSim's flat-vector order. The schema sets each field's size, and it describes the fields of a slot that WonderSim could not describe.
 - The units `m+wxyz` and `normalized_0_1` become `m` and `normalized`, and seven-value poses gain the component names `x, y, z, qw, qx, qy, qz`. The sources `simulation`, `simulation_estimated` and `simulation_gt` become `measured`, `estimated` and `ground_truth`.
 - WonderSim's top-level `is_mobile` becomes `robot_spec.is_mobile` unless `robot_spec` declares it, so session links apply the mobile-robot rules.
 - WonderSim's `control_mapping` is removed. `get_robot_description()` builds the mapping from the converted specs.
@@ -150,7 +150,7 @@ async def run_episode(task_id, policy, token, *, statefulset, service, replicas,
     ) as pool:
         return await pool.run_rollout(
             episode_idx=0, task_name=task_id, env_cfg_type="dual_yam",
-            action_type="ee", policy_fn=policy,
+            policy_fn=policy,
         )
 ```
 

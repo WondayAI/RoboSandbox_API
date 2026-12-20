@@ -60,7 +60,8 @@ class Local:
         gate, fn, params = self._prepare(method, payload)
         token = expected_episode.set(gate.generation)
         try:
-            return gate.project(fn(**params), env_ids=params.get("env_ids"))
+            ids = params.get("env_ids") if method == "get_obs" else None
+            return gate.project(fn(**params), env_ids=ids)
         except SandboxError as exc:
             raise SandboxError(exc.code, "operation failed") from None
         finally:
@@ -72,7 +73,8 @@ class Local:
             return await asyncio.to_thread(self.call, method, payload)
         token = expected_episode.set(gate.generation)
         try:
-            return gate.project(await fn(**params), env_ids=params.get("env_ids"))
+            ids = params.get("env_ids") if method == "get_obs" else None
+            return gate.project(await fn(**params), env_ids=ids)
         except SandboxError as exc:
             raise SandboxError(exc.code, "operation failed") from None
         finally:

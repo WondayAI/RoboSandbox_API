@@ -33,7 +33,6 @@ from robosandbox_api.base_env.protocol import (
 from robosandbox_api.base_env.source import BaseEnv, open_source
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionType,
     CancelChunkResult,
     Capabilities,
     CloseSessionResult,
@@ -110,7 +109,6 @@ __all__ = [
     "classify_exception",
     # Requests and results
     "AbortResult",
-    "ActionType",
     "CancelChunkResult",
     "Capabilities",
     "CloseSessionResult",

@@ -1,7 +1,7 @@
 """Tests for read+write concurrency across Source, Async RPC, Sync RPC, and SessionLink.
 
 Verifies that external Harnesses calling read-only tools (get_obs/health/capabilities/
-describe_task) concurrently with slow write tools (step/take_action_chunk) on a SINGLE handle
+get_doc/get_robot_description) concurrently with slow write tools (step/take_action_chunk) on a SINGLE handle
 or WebSocket connection experience zero head-of-line blocking, while concurrent writes
 still serialize safely without corrupting simulator state.
 """
@@ -34,7 +34,12 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
         self.max_concurrent_writers = 0
 
     def _on_take_action(
-        self, session_id: str, actions: Any, *, batch_id: str | None = None
+        self,
+        session_id: str,
+        actions: Any,
+        *,
+        batch_id: str | None = None,
+        env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         with self._writer_guard:
             self._active_writers += 1
@@ -42,7 +47,7 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
                 self.max_concurrent_writers, self._active_writers
             )
         try:
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id, env_ids=env_ids)
         finally:
             with self._writer_guard:
                 self._active_writers -= 1
@@ -50,7 +55,7 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
 
 @pytest.mark.asyncio
 async def test_single_connection_async_rpc_read_write_concurrency() -> None:
-    """One AsyncRpcEnv connection runs take_action_chunk + get_obs/health/describe_task in parallel."""
+    """One AsyncRpcEnv connection runs take_action_chunk + get_obs/health/capabilities/get_doc/get_robot_description in parallel."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.15)
     server = RpcEnvServer(
         backend,
@@ -71,30 +76,32 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
                 chunk_done_at.append(time.perf_counter())
                 return res
 
-            async def _concurrent_reads() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+            async def _concurrent_reads() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, dict[str, Any]]:
                 await asyncio.sleep(0.05)
                 t0 = time.perf_counter()
-                obs, health, caps, spec = await asyncio.gather(
+                obs, health, caps, doc, robot = await asyncio.gather(
                     env.get_obs(),
                     env.health(),
                     env.capabilities(),
-                    env.describe_task("align_blocks"),
+                    env.get_doc(),
+                    env.get_robot_description(),
                 )
                 now = time.perf_counter()
                 read_done_at.append(now)
                 read_elapsed.append(now - t0)
-                return obs, health, caps, spec
+                return obs, health, caps, doc, robot
 
-            chunk_res, (obs, health, caps, spec) = await asyncio.gather(
+            chunk_res, (obs, health, caps, doc, robot) = await asyncio.gather(
                 _slow_write(), _concurrent_reads()
             )
 
             assert chunk_res["step_counts"] == [3]
             assert health["ok"] is True
             assert caps["supports_get_obs"] is True
-            assert spec["task_name"] == "align_blocks"
+            assert "## Task `align_blocks`" in doc
+            assert robot["name"] == "arx_x5"
             assert len(obs["observations"]) == 1
-            # All 4 read tools MUST complete strictly before take_action_chunk finishes!
+            # All 5 read tools MUST complete strictly before take_action_chunk finishes!
             assert read_done_at[0] < chunk_done_at[0]
             assert read_elapsed[0] < 0.25
             assert obs["step_counts"][0] < 3

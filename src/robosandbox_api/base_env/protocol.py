@@ -20,7 +20,6 @@ from robosandbox_api.base_env.errors import (
 from robosandbox_api.base_env.observations import SensorConfig
 from robosandbox_api.base_env.types import (
     AbortResult,
-    ActionType,
     CancelChunkResult,
     Capabilities,
     CloseSessionResult,
@@ -34,7 +33,6 @@ from robosandbox_api.base_env.types import (
     ScoreResult,
     TakeActionChunkResult,
     TakeActionResult,
-    TaskSpec,
 )
 from robosandbox_api.data_format import RobotDescription
 
@@ -50,23 +48,9 @@ class SandboxEnv(Protocol):
 
     def capabilities(self) -> Capabilities: ...
 
-    def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> TaskSpec: ...
+    def get_doc(self) -> str: ...
 
-    def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> str: ...
-
-    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription: ...
+    def get_robot_description(self, slot: int = 0) -> RobotDescription: ...
 
     def create_session(
         self,
@@ -76,7 +60,6 @@ class SandboxEnv(Protocol):
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
         sensors: SensorConfig | None = None,
-        action_type: ActionType = "joint",
         reward_mode: RewardMode | None = None,
         image_encoding: ImageEncoding = "raw",
         jpeg_quality: int = 95,
@@ -95,7 +78,7 @@ class SandboxEnv(Protocol):
         *,
         env_ids: Sequence[int] | None = None,
         seeds: Sequence[int] | None = None,
-        layout_ids: Sequence[str | int] | None = None,
+        layout_ids: Sequence[str | int | None] | None = None,
         max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
         record_video: bool = False,
         hard_reset: bool = False,
@@ -107,6 +90,7 @@ class SandboxEnv(Protocol):
     def take_action(
         self,
         actions: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -115,6 +99,7 @@ class SandboxEnv(Protocol):
     def take_action_chunk(
         self,
         action_chunks: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -139,6 +124,7 @@ class SandboxEnv(Protocol):
     def score(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         final_check: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -174,23 +160,9 @@ class AsyncSandboxEnv(Protocol):
 
     async def capabilities(self) -> Capabilities: ...
 
-    async def describe_task(
-        self,
-        task_name: str,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> TaskSpec: ...
+    async def get_doc(self) -> str: ...
 
-    async def get_doc(
-        self,
-        task_name: str | None = None,
-        env_cfg_type: str | None = None,
-        *,
-        action_type: ActionType | None = None,
-    ) -> str: ...
-
-    async def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription: ...
+    async def get_robot_description(self, slot: int = 0) -> RobotDescription: ...
 
     async def create_session(
         self,
@@ -200,7 +172,6 @@ class AsyncSandboxEnv(Protocol):
         env_cfg_type: str | None = None,
         num_envs: int | None = None,
         sensors: SensorConfig | None = None,
-        action_type: ActionType = "joint",
         reward_mode: RewardMode | None = None,
         image_encoding: ImageEncoding = "raw",
         jpeg_quality: int = 95,
@@ -219,7 +190,7 @@ class AsyncSandboxEnv(Protocol):
         *,
         env_ids: Sequence[int] | None = None,
         seeds: Sequence[int] | None = None,
-        layout_ids: Sequence[str | int] | None = None,
+        layout_ids: Sequence[str | int | None] | None = None,
         max_steps: int | Sequence[int] | Mapping[str, int] | None = None,
         record_video: bool = False,
         hard_reset: bool = False,
@@ -231,6 +202,7 @@ class AsyncSandboxEnv(Protocol):
     async def take_action(
         self,
         actions: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -239,6 +211,7 @@ class AsyncSandboxEnv(Protocol):
     async def take_action_chunk(
         self,
         action_chunks: Any,
+        env_ids: Sequence[int] | None = None,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
@@ -263,6 +236,7 @@ class AsyncSandboxEnv(Protocol):
     async def score(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         final_check: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,

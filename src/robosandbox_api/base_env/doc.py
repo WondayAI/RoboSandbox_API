@@ -17,29 +17,29 @@ from .types import TaskSpec
 # (name, signature, capability flag or None, purpose). ``get_obs`` and
 # ``take_action`` are the observation and action calls exposed to consumers.
 OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
-    ("get_obs", "get_obs(env_ids=None)", None,
-     "read the latest observations without advancing the simulation"),
-    ("take_action", "take_action(actions)", None,
-     "take_action: apply one action per slot and return step_counts, dones and executed"),
-    ("take_action_chunk", "take_action_chunk(action_chunks)",
-     "supports_action_chunk", "run an action sequence per slot and report executed_steps, step_counts, dones and cancelled"),
-    ("cancel_chunk", "cancel_chunk(env_ids=None)", "supports_cancel_chunk",
-     "stop selected slots in a running take_action_chunk at the next step boundary"),
-    ("get_doc", "get_doc()", None, "this document"),
-    ("get_robot_description", "get_robot_description()", None,
-     "robot name, links, cameras, control mapping and parsed URDF"),
+    ("get_obs", "get_obs(*, env_ids=None)", None,
+     "read `observations`, `step_counts` and `dones` in requested ID order without advancing"),
+    ("take_action", "take_action(actions, env_ids=None)", None,
+     "apply one action per ID and return `step_counts`, `dones` and `executed` for all slots in session order"),
+    ("take_action_chunk", "take_action_chunk(action_chunks, env_ids=None)",
+     "supports_action_chunk", "run one action sequence per ID and report `executed_steps`, "
+     "`step_counts`, `dones` and one `cancelled` flag for all slots in session order"),
+    ("cancel_chunk", "cancel_chunk(*, env_ids=None)", "supports_cancel_chunk",
+     "request a stop for selected slots at the next chunk step boundary"),
+    ("get_doc", "get_doc()", None,
+     "document the active session or list available tasks"),
+    ("get_robot_description", "get_robot_description(slot=0)", None,
+     "robot parts, cameras, control mapping and an optional parsed URDF for the selected slot"),
     ("capabilities", "capabilities()", None, "tasks and supported features"),
-    ("describe_task", "describe_task(task_name, env_cfg_type=None, *, action_type=None)", None,
-     "static TaskSpec with metadata (robot_spec, state_spec, action_spec, camera_spec)"),
     ("create_session",
-     "create_session(tasks=..., env_cfg_type=None, num_envs=None, action_type='joint', ...)",
+     "create_session(*, tasks=..., env_cfg_type=None, num_envs=None, ...)",
      None, "reserve slots"),
-    ("reset", "reset(env_ids=None, seeds=None, layout_ids=None, max_steps=None)", None,
+    ("reset", "reset(*, env_ids=None, seeds=None, layout_ids=None, max_steps=None, ...)", None,
      "start an attempt, then read initial frames with get_obs()"),
-    ("score", "score(final_check=False)", None, "read scores without ending the batch"),
+    ("score", "score(*, env_ids=None, final_check=False)", None, "read scores without ending the batch"),
     ("finish", "finish()", None, "end the batch and return the final scores"),
-    ("abort", "abort(reason='')", None, "end the batch without a score"),
-    ("close_session", "close_session()", None, "release the slots"),
+    ("abort", "abort(*, reason='')", None, "end the batch without a score"),
+    ("close_session", "close_session(session_id=None)", None, "release the slots"),
 )
 ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS)
 LINK_OPERATIONS = (
@@ -95,11 +95,11 @@ def render_doc(
 
 
 def distinct_specs(specs: Sequence[Mapping[str, Any]]) -> list[TaskSpec]:
-    """Keep the first spec of each task and control mode, in slot order."""
+    """Keep the first spec of each task, in slot order."""
     seen: set[str] = set()
     distinct = []
     for spec in specs:
-        key = json.dumps([spec.get("task_name"), spec.get("action_type")], default=str)
+        key = json.dumps([spec.get("task_name"), spec.get("env_cfg_type")], default=str)
         if key not in seen:
             seen.add(key)
             distinct.append(spec)
@@ -116,19 +116,14 @@ def _task_section(
 ) -> list[str]:
     metadata = spec.get("metadata") or {}
     lines = [f"## Task `{spec.get('task_name') or spec.get('task_id') or 'task'}`", ""]
+    for key in ("bench_name", "env_cfg_type"):
+        if spec.get(key):
+            lines.append(f"`{key}` = `{spec[key]}`.")
     if spec.get("instruction"):
         lines.append(f"Instruction: {spec['instruction']}")
     timing = _timing(metadata, spec.get("max_steps"))
     if timing:
         lines.append("Timing: " + ", ".join(timing) + ".")
-    if spec.get("action_type"):
-        others = [mode for mode in spec.get("action_types") or [] if mode != spec["action_type"]]
-        hint = (
-            f" Other modes for `create_session(action_type=...)`: {', '.join(others)}."
-            if others and "create_session" in allowed
-            else ""
-        )
-        lines.append(f"Control mode `{spec['action_type']}`.{hint}")
     return [
         *lines,
         "",
@@ -141,13 +136,13 @@ def _task_section(
 def _observation_section(
     metadata: Mapping[str, Any], caps: Mapping[str, Any], allowed: Sequence[str]
 ) -> list[str]:
-    readers = ["`get_obs()`"] if "get_obs" in allowed else []
+    read = "Read fresh frames with `get_obs()`. " if "get_obs" in allowed else ""
     lines = [
         "### Observation",
         "",
-        f"Read one observation per slot with {_join(readers)}. Each frame has "
-        f"`data_format_version` (`{DATA_FORMAT_VERSION}`), `instruction`, `time/timestamp_ns` "
-        "and optionally `time/action_timestamp_ns`, `time/sim_step` and `time/sim_time_s`.",
+        f"{read}Each frame has "
+        f"`data_format_version` (`{DATA_FORMAT_VERSION}`) and `time/timestamp_ns`. Optional fields include "
+        "`instruction`, `time/action_timestamp_ns`, `time/sim_step` and `time/sim_time_s`.",
     ]
     state_spec = metadata.get("state_spec") or {}
     if state_spec:
@@ -161,7 +156,12 @@ def _observation_section(
     cameras = metadata.get("camera_spec") or {}
     if cameras:
         header = ("Camera", "Sensor", "Mount link", "Fields")
-        rows = [_camera_row(name, camera, caps) for name, camera in cameras.items()]
+        robot = metadata.get("robot_spec") or {}
+        mobile = robot.get("is_mobile", "base" in state_spec or "base" in (metadata.get("action_spec") or {}))
+        mobile_link = "create_session" not in allowed and mobile
+        rows = [
+            _camera_row(name, camera, caps, mobile_link=mobile_link) for name, camera in cameras.items()
+        ]
         lines += ["", *_table(header, rows)]
     return lines
 
@@ -182,10 +182,10 @@ def _action_section(action_spec: Mapping[str, Any]) -> list[str]:
     }
     return [
         *lines,
-        "Send one action per slot: `take_action([action_slot0, action_slot1, ...])`. Every field "
-        "below is required. `mode` says whether a value is an absolute target, a change from "
-        "the current value or a velocity. Flattened in this order the action has "
-        f"{action_dim(action_spec)} values.",
+        "Every declared part is required. Within a part, mutually exclusive control fields "
+        "(such as `joint_state` and `ee_pose`) require providing exactly one. `mode` says whether "
+        "a value is an absolute target, a change from the current value or a velocity. Flattened "
+        f"with each part's default field, the action has {action_dim(action_spec)} values.",
         "",
         *_table(header, rows),
         "",
@@ -212,13 +212,21 @@ def _robot_section(robot: Mapping[str, Any]) -> list[str]:
     ]
     parts = robot.get("parts") or {}
     if parts:
-        header = ("Part", "Kind", "Joints in order", "Base link", "EE link", "TCP link")
+        header = (
+            "Part", "Kind", "`joint_dim`", "`control_dim`", "Joints in order", "Base link", "EE link", "TCP link",
+        )
         rows = [
-            (f"`{name}`", part.get("kind"), part.get("joint_names"), part.get("base_link"),
-             part.get("ee_link"), part.get("tcp_link"))
+            (f"`{name}`", part.get("kind"), part.get("joint_dim"), part.get("control_dim"),
+             part.get("joint_names"), part.get("base_link"), part.get("ee_link"), part.get("tcp_link"))
             for name, part in parts.items()
         ]
-        lines += ["", *_table(header, rows)]
+        lines += [
+            "",
+            "`joint_dim` counts arm joints even in pose control. `control_dim` counts independent "
+            "end-effector commands. Coupled fingers can share one command.",
+            "",
+            *_table(header, rows),
+        ]
     mapping = robot.get("control_mapping") or []
     if mapping:
         header = ("Path", "In state", "In action", "Components", "Joints", "Link and frame")
@@ -255,19 +263,47 @@ def _robot_section(robot: Mapping[str, Any]) -> list[str]:
 
 
 def _calls_section(caps: Mapping[str, Any], allowed: Sequence[str], *, link: bool) -> list[str]:
-    rows = [
-        (f"`{signature}`", _availability(flag, caps, link), purpose)
-        for name, signature, flag, purpose in OPERATIONS
-        if name in allowed
-    ]
+    rows = []
+    for name, signature, flag, purpose in OPERATIONS:
+        if name not in allowed:
+            continue
+        if link:
+            if name in ("get_obs", "cancel_chunk"):
+                signature = f"{name}(env_ids=None)"
+            elif name == "get_doc":
+                signature, purpose = "get_doc()", "document this link's public fields and calls"
+            elif name == "get_robot_description":
+                signature = "get_robot_description(slot=0)"
+                purpose = "robot parts, cameras and control mapping from the selected slot's public spec"
+        rows.append((f"`{signature}`", _availability(flag, caps, link), purpose))
     lines = ["## Calls", "", *_table(("Call", "Available", "Purpose"), rows)]
+    if "get_obs" in allowed and "take_action" in allowed:
+        lines += [
+            "",
+            "Use `take_action(actions)` for all slots in session order. To skip finished slots, pass "
+            "the remaining IDs to `get_obs(env_ids=ids)` and `take_action(actions, env_ids=ids)`. "
+            "Frame `i` and action `i` correspond to `ids[i]`. Read the action result at slot `ids[i]`. "
+            "Use distinct integer IDs. Stop when none remain.",
+        ]
     if link:
+        if "get_obs" in allowed:
+            lines += [
+                "",
+                "`initial_obs()` copies the frames from when you joined. For portability, send all "
+                "`active_env_ids` on each step. Only providers with independent stepping can leave a "
+                "running slot idle. Read `task_specs[slot]` for each slot's public fields. "
+                "`action_spec` describes slot 0.",
+            ]
         return lines
     bullets = []
     if caps.get("supports_seed_layout"):
-        bullets.append("- `reset(seeds=..., layout_ids=...)` selects the scene of each slot.")
+        bullets.append("- `reset(seeds=...)` selects a seed per slot. Layout replay depends on the adapter.")
     if caps.get("supports_independent_reset"):
         bullets.append("- `reset(env_ids=[...])` restarts only the selected slots.")
+    if caps.get("supports_independent_step"):
+        bullets.append("- `supports_independent_step` is enabled. `take_action` can advance a subset of running slots.")
+    else:
+        bullets.append("- Include every unfinished slot when calling `take_action`.")
     if caps.get("max_slots"):
         bullets.append(f"- A session holds up to {caps['max_slots']} slots.")
     return [*lines, "", *bullets] if bullets else lines
@@ -287,18 +323,17 @@ def _availability(flag: str | None, caps: Mapping[str, Any], link: bool) -> str:
     return _yes(caps.get(flag))
 
 
-def _camera_row(name: str, camera: Any, caps: Mapping[str, Any]) -> tuple[Any, ...]:
+def _camera_row(name: str, camera: Any, caps: Mapping[str, Any], *, mobile_link: bool) -> tuple[Any, ...]:
     camera = camera if isinstance(camera, Mapping) else {}
     fields = [f"`color` uint8 {_fmt(camera.get('shape'))} RGB"]
     if caps.get("supports_depth"):
         fields.append("`depth` float32 [H, W] m when the depth sensor is enabled")
-    if caps.get("supports_camera_meta"):
+    if caps.get("supports_camera_meta") and mobile_link:
+        fields.append("`intrinsics` [3, 3] when calibration is granted. Mobile links omit camera poses")
+    elif caps.get("supports_camera_meta"):
         reference = camera.get("reference_link")
         pose = f"pose relative to `{reference}`" if reference else "`T_base_cam`"
-        fields.append(
-            f"`intrinsics` [3, 3] and `extrinsics` [4, 4] ({pose}, not sent to the links "
-            "of a mobile robot) when calibration is enabled"
-        )
+        fields.append(f"`intrinsics` [3, 3] and `extrinsics` [4, 4] ({pose}) when calibration is enabled")
     sensor = camera.get("sensor_type", "camera")
     return (f"`vision/{name}`", sensor, camera.get("mount_link"), "; ".join(fields))
 
@@ -312,7 +347,7 @@ def _timing(metadata: Mapping[str, Any], max_steps: Any) -> list[str]:
     if metadata.get("decimation"):
         timing.append(f"{metadata['decimation']} physics steps per control step")
     if max_steps:
-        timing.append(f"budget {max_steps} steps")
+        timing.append(f"task spec budget {max_steps} steps")
     return timing
 
 
@@ -374,8 +409,3 @@ def _fmt(value: Any) -> str:
     if isinstance(value, float):
         return f"{value:g}"
     return str(value)
-
-
-def _join(items: Sequence[str]) -> str:
-    """``a``, ``a and b`` or ``a, b and c``."""
-    return ", ".join(items[:-1]) + f" and {items[-1]}" if len(items) > 1 else "".join(items)

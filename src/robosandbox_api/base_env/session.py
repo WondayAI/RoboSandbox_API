@@ -29,6 +29,36 @@ def _is_list(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value)
 
 
+def select_env_ids(
+    env_ids: Sequence[int] | None, num_envs: int | None = None
+) -> list[int] | None:
+    """Validate a nonempty, duplicate-free sequence of session slot IDs."""
+    if env_ids is None:
+        return None
+    if not _is_list(env_ids) or isinstance(env_ids, (bytearray, memoryview)):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "env_ids must be a nonempty sequence of integers")
+    ids = list(env_ids)
+    if any(type(i) is not int or i < 0 or (num_envs is not None and i >= num_envs) for i in ids):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "env_ids must contain valid session slot IDs")
+    if len(set(ids)) != len(ids):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "env_ids must be unique")
+    return ids
+
+
+def action_env_ids(
+    actions: Any, env_ids: Sequence[int] | None, num_envs: int | None = None
+) -> list[int] | None:
+    """Validate a compact selection before it can be serialized or reach a simulator."""
+    ids = select_env_ids(env_ids, num_envs)
+    if ids is None:
+        if num_envs is not None and isinstance(actions, (list, tuple)) and len(actions) != num_envs:
+            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected {num_envs} actions")
+        return None
+    if not isinstance(actions, (list, tuple)) or len(actions) != len(ids):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "expected one action per selected slot")
+    return ids
+
+
 def session_task_specs(result: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read a provider's per-slot declarations in order."""
     if _is_list(result.get("task_specs")):
@@ -63,7 +93,6 @@ def build_session_result(
         raise ValueError("max_steps_per_env must provide one integer per slot")
 
     for spec in task_specs:
-        spec.setdefault("action_type", params.get("action_type", "joint"))
         if action_spec := (spec.get("metadata") or {}).get("action_spec"):
             check_action_spec(action_spec)
 
@@ -117,7 +146,9 @@ class Episode:
                 return bool(self.cancel_env_ids)
             return env_id in self.cancel_env_ids
 
-    def take_action(self, result: Mapping[str, Any]) -> TakeActionResult:
+    def take_action(
+        self, result: Mapping[str, Any], *, env_ids: list[int] | None = None
+    ) -> TakeActionResult:
         """Record one control step. Providers may supply frames for the snapshot."""
         if result.get("env_ids") and result["env_ids"] != list(range(self.num_envs)):
             raise SandboxError(ErrorCode.INVALID_FRAME, "take_action returned slots out of order")
@@ -134,12 +165,22 @@ class Episode:
         else:
             # A final action advances its counter. A previously stopped slot stays put.
             executed = [bool(now > prev) for now, prev in zip(counts, self.snapshot["step_counts"])]
+        if env_ids is not None:
+            selected = set(env_ids)
+            for i, done in enumerate(self.snapshot["dones"]):
+                if (done or i not in selected) and (
+                    executed[i] or counts[i] != self.snapshot["step_counts"][i]
+                    or result["dones"][i] != done
+                ):
+                    raise SandboxError(ErrorCode.INVALID_FRAME, f"provider advanced skipped slot {i}")
         self.update(result)
         return TakeActionResult(
             step_counts=list(counts), dones=list(result["dones"]), executed=list(executed)
         )
 
-    def take_action_chunk(self, result: Mapping[str, Any]) -> TakeActionChunkResult:
+    def take_action_chunk(
+        self, result: Mapping[str, Any], *, env_ids: list[int] | None = None
+    ) -> TakeActionChunkResult:
         """Cache any provider frames and report execution per slot."""
         if result.get("env_ids") and result["env_ids"] != list(range(self.num_envs)):
             raise SandboxError(ErrorCode.INVALID_FRAME, "take_action_chunk returned slots out of order")
@@ -151,6 +192,15 @@ class Episode:
         cancelled = result.get("cancelled", False)
         if not isinstance(cancelled, bool):
             raise SandboxError(ErrorCode.INVALID_FRAME, "cancelled must be a bool")
+        if env_ids is not None:
+            selected = set(env_ids)
+            for i, done in enumerate(self.snapshot["dones"]):
+                if (done or i not in selected) and (
+                    result["executed_steps"][i] != 0
+                    or result["step_counts"][i] != self.snapshot["step_counts"][i]
+                    or result["dones"][i] != done
+                ):
+                    raise SandboxError(ErrorCode.INVALID_FRAME, f"provider advanced skipped slot {i}")
         self.update(result)
         return TakeActionChunkResult(
             step_counts=list(result["step_counts"]),
@@ -235,10 +285,19 @@ class SessionState:
         batch_id = result.get("batch_id")
         if batch_id is None:
             batch_id = previous.batch_id if partial and previous else f"batch-{uuid4().hex[:12]}"
+        # A provider may exclude slots at reset (e.g. unstable layouts or an
+        # incomplete final batch). The first grant must already see them as done.
+        dones = result.get("dones", [False] * len(ids))
+        if (
+            not isinstance(dones, (list, tuple))
+            or len(dones) != len(ids)
+            or any(type(done) is not bool for done in dones)
+        ):
+            raise SandboxError(ErrorCode.INVALID_FRAME, "reset dones must provide one bool per selected slot")
         current = {
             "observations": result["observations"],
             "step_counts": [0] * len(ids),
-            "dones": [False] * len(ids),
+            "dones": list(dones),
         }
         if partial and previous is not None:
             for key, values in current.items():

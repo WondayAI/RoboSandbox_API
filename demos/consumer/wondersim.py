@@ -26,10 +26,9 @@ def run_episode(env, trace, policy=None):
     A recorded step moves one arm. The other fields hold their current readings.
     """
     print("Creating a session and loading the scene...", flush=True)
-    env.create_session(
+    session = env.create_session(
         tasks=trace["task_name"],
         env_cfg_type=trace["env_cfg_type"],
-        action_type=trace["action_type"],
         num_envs=1,
         image_encoding="jpeg",
         reward_mode="sparse",
@@ -38,6 +37,11 @@ def run_episode(env, trace, policy=None):
         force=False,
     )
     try:
+        spec = (session.get("task_specs") or [{}])[0] if isinstance(session, dict) else {}
+        metadata = spec.get("metadata") or {}
+        print("Instruction", spec.get("instruction") or trace["task_name"])
+        print("Cameras", list(metadata.get("camera_spec") or {}))
+        print("Action fields", [f"{p}/{f}" for p, f, _ in iter_fields(metadata.get("action_spec"))])
         env.reset(seeds=[trace["seed"]])
         print("Running up to", len(trace["actions"]), "steps.", flush=True)
         for step, recorded_action in enumerate(trace["actions"], start=1):
@@ -73,13 +77,6 @@ def check_sandbox(env, trace):
         raise RuntimeError("This sample needs sparse rewards.")
     if caps.get("supported_image_encodings") and "jpeg" not in caps["supported_image_encodings"]:
         raise RuntimeError("This sample needs JPEG camera support.")
-    spec = env.describe_task(task, env_cfg_type=robot, action_type=trace["action_type"])
-    metadata = spec.get("metadata") or {}
-    print("Instruction", spec.get("instruction") or task)
-    print("Cameras", list(metadata.get("camera_spec") or {}))
-    if spec.get("action_type", trace["action_type"]) != trace["action_type"]:
-        raise RuntimeError("This task must support end-effector control.")
-    print("Action fields", [f"{p}/{f}" for p, f, _ in iter_fields(metadata.get("action_spec"))])
 
 
 def connect_to_service(args):
