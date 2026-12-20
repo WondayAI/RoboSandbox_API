@@ -23,6 +23,8 @@ import ast
 import copy
 import json
 import os
+import re
+import signal
 import sys
 import threading
 import time
@@ -35,7 +37,7 @@ import numpy as np
 import yaml
 
 from adapters._arm_specs import Arm, action_spec, arm_parts, robot_spec, state_spec
-from adapters._poses import pose_matrix
+from adapters._poses import pose_matrix, quat_matrix
 from robosandbox_api import (
     DATA_FORMAT_VERSION,
     BaseEnv,
@@ -238,6 +240,9 @@ def _build_native_robodojo_runtime(
     task_name: str,
     env_cfg: Any,
     app: Any,
+    *,
+    native_evaluation: bool = False,
+    check_physics: Callable[[list[int]], None] | None = None,
 ) -> Any:
     """Instantiate RoboDojo's native ``TaskEnv`` + ``ObsManager`` without XPolicyLab."""
     from env.observation_manager.obs_manager import ObsManager
@@ -250,6 +255,8 @@ def _build_native_robodojo_runtime(
         def __init__(self, config: Any, sim_app: Any) -> None:
             super().__init__(config, sim_app)
             self.task_name = resolved_name
+            self.native_evaluation = native_evaluation
+            self.check_physics = check_physics
             self._config_name = str(config.eval_cfg.get("config_name", "arx_x5"))
             self._seed_managers: dict[int, Any] = {}
             # Physics steps since the last reset. Every slot shares the scene clock.
@@ -402,6 +409,9 @@ def _build_native_robodojo_runtime(
             if getattr(self, "contact_monitor", None) is not None:
                 self.contact_monitor.clear_buffers()
 
+            # set_origin_endpose itself converts rotation matrices.
+            if self.check_physics is not None:
+                self.check_physics([i for i in active if not self.end_flag[i]])
             self.robot_manager.set_origin_endpose()
             self.robot_manager.set_robot_init_state()
             self.reward_manager.init_state()
@@ -424,6 +434,8 @@ def _build_native_robodojo_runtime(
 
         def _frames(self) -> list[dict[str, Any]]:
             """Capture every slot with scene-origin camera poses and the physics step count."""
+            if self.check_physics is not None:
+                self.check_physics([i for i in range(self.num_envs) if not self.end_flag[i]])
             self.obs_manager.render_for_capture()
             raw = self.obs_manager.get_obs(env_idx_list=list(range(self.num_envs)))
             frames = []
@@ -472,6 +484,24 @@ def _build_native_robodojo_runtime(
                             seq[i][arm_key]["position"] = ((1 - alpha) * c_arr + alpha * t_arr).tolist()
                         for i in range(interp_count, steps):
                             seq[i][arm_key]["position"] = t_arr.tolist()
+                if robot.ee_type != "gripper":
+                    continue
+                key = self.robot_manager.process_name(robot.gripper_name)
+                if key not in control_info:
+                    continue
+                current = self.robot_manager.control_manager.get_last_commanded_gripper(env_idx, key)
+                if current is None:
+                    measured = self.robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
+                    if measured is None:
+                        continue
+                    current = measured[0]
+                target = control_info[key]["position"][0]
+                lo, hi = robot.gripper_scale[:2]
+                factor, offset = robot.gripper_move["mimic"][1:3]
+                for i, frame in enumerate(seq):
+                    alpha = min(1.0, (i + 1) / (interp_count + 1))
+                    position = float(np.clip((1 - alpha) * current + alpha * target, lo, hi))
+                    frame[key]["position"] = [position, position * factor + offset]
             return seq
 
         def step_batch(
@@ -494,13 +524,16 @@ def _build_native_robodojo_runtime(
                             target_pose=arm["ee_pose"], env_idx=env_idx, robot=robot
                         )
                         target = ik.get("joint_value") if ik and ik.get("status") == "Success" else None
-                        if target is None or not np.size(target) or not np.isfinite(target).all():
+                        if target is not None and np.size(target) and np.isfinite(target).all():
+                            ctrl[arm_key] = {"position": target}
+                        elif not self.native_evaluation or not ik or ik.get("status") == "Success":
+                            # EvalEnv skips an unsolved arm and still moves the gripper.
+                            # A corrupt solution always rejects the step.
                             raise SandboxError(
                                 ErrorCode.INVALID_ACTION,
                                 f"Inverse kinematics failed for slot {env_idx}, arm {robot.arm_name}",
                                 details={"env_idx": env_idx, "arm": robot.arm_name},
                             )
-                        ctrl[arm_key] = {"position": target}
                     else:
                         raise SandboxError(
                             ErrorCode.INVALID_ACTION,
@@ -516,15 +549,20 @@ def _build_native_robodojo_runtime(
                         ctrl[ee_key] = {"position": ee["joint_state"]}
                 control_seqs.append(self._build_control_seq(ctrl, env_idx))
 
-            # Consume support commands only after all target IK solves succeed.
+            # Consume support commands only after all target controls are prepared.
             if getattr(self, "interact", False):
                 for idx, seq in zip(active_ids, control_seqs, strict=True):
+                    if self.end_flag[idx]:
+                        continue
                     pending = self.support_arm_action[idx]
                     for frame, support in zip(seq, pending):
                         frame.update(support)
                     del pending[:len(seq)]
 
-            with self.reward_action_context(active_ids):
+            # Fixed-length exam grants keep accepting controls after a native
+            # terminal verdict. No further events can change that verdict.
+            scoring_ids = [i for i in active_ids if not self.end_flag[i]]
+            with self.reward_action_context(scoring_ids):
                 if control_seqs:
                     self.robot_manager.control_manager.push(active_ids, control_seqs)
                     decimation = int(getattr(self.sim_config, "decimation", 1))
@@ -534,15 +572,17 @@ def _build_native_robodojo_runtime(
                             super().step(meta_control_list=meta_control_list)
                             self.sim_step(render=False)
                             self._sandbox_physics_steps += 1
-                if active_ids:
-                    self.reward_manager.step(env_idx_list=active_ids)
+                        if self.check_physics is not None:
+                            self.check_physics(scoring_ids)
+                if scoring_ids:
+                    self.reward_manager.step(env_idx_list=scoring_ids)
 
             if getattr(self, "interact", False):
-                for idx in active_ids:
+                for idx in scoring_ids:
                     self.query_support_arm_traj(env_idx=idx)
-                for idx in active_ids:
+                for idx in scoring_ids:
                     self.check_support_arm_stable(env_idx=idx)
-            rewards, scores = self._evaluate(active_ids, final_check=False)
+            rewards, scores = self._evaluate(scoring_ids, final_check=False)
             return self._frames(), rewards, scores
 
         def evaluate_final(self, env_ids: list[int]) -> tuple[list[float], list[float] | None]:
@@ -577,6 +617,7 @@ class RoboDojoEnv(BaseEnv):
         headless: bool = True,
         device_id: int = 0,
         app: Any = None,
+        native_evaluation: bool = False,
         native_factory: Callable[[str, Any, dict[str, Any]], Any] | None = None,
     ) -> None:
         super().__init__()
@@ -598,6 +639,10 @@ class RoboDojoEnv(BaseEnv):
         self._external_app = app
         self._owned_app: Any = None
         self._native_factory = native_factory
+        self._native_evaluation = native_evaluation
+        self._physx_monitor: Any = None
+        self._physx_error: dict[str, Any] | None = None
+        self._batch_started = False
 
         self._tasks = self._discover_tasks()
         self._robot_info = _load_json(self._repo_root / "env_cfg" / "robot" / "_robot_info.json")
@@ -622,6 +667,7 @@ class RoboDojoEnv(BaseEnv):
         self._step_counts: list[int] = []
         self._dones: list[bool] = []
         self._invalid_env_ids: set[int] = set()
+        self._terminal_ids: set[int] = set()
         self._successes: list[bool] = []
         self._prev_progress: list[float] = []
         self._obs_lock = threading.Lock()
@@ -653,6 +699,29 @@ class RoboDojoEnv(BaseEnv):
             return self._max_slots
         _, sim_cfg = self._load_config(env_cfg_type or self._default_env_cfg_type)
         return min(self._max_slots, int(sim_cfg.get("scene", {}).get("clutter_env_limit", 5)))
+
+    def _native_assets(self) -> Path:
+        # The pinned SeedManager imports ASSETS_PATH from env.global_configs.
+        # A symlink is supported, a different tree would select different layouts.
+        assets = self._repo_root / "Assets"
+        if assets.resolve() != self._assets_root.resolve():
+            raise ValueError(
+                f"ROBODOJO_ASSETS_ROOT ({self._assets_root}) must resolve to {assets}. "
+                "Link the external asset directory at <RoboDojo>/Assets."
+            )
+        return assets
+
+    def evaluation_limits(self, task_name: str, env_cfg_type: str, seed: int) -> tuple[int, int]:
+        """Native task budget and SeedManager inventory, without launching Isaac."""
+        if task_name not in self._tasks:
+            raise SandboxError(ErrorCode.TASK_NOT_FOUND, f"unknown RoboDojo task: {task_name!r}")
+        self._load_config(env_cfg_type)
+        config = _load_yaml(self._repo_root / "task" / "RoboDojo" / "config" / "_task.yml")
+        task = config["tasks"].get(task_name, {})
+        budget = int(task.get("eval_nums", config.get("common", {}).get("eval_nums", 50)))
+        folder = self._native_assets() / "Eval_Layout" / "RoboDojo" / env_cfg_type / str(int(seed))
+        pattern = re.compile(rf"{re.escape(task_name)}_\d+\.json")
+        return budget, sum(1 for path in folder.iterdir() if pattern.fullmatch(path.name))
 
     def _load_env_bundle(
         self, task_name: str, env_cfg_type: str, num_envs: int
@@ -802,13 +871,90 @@ class RoboDojoEnv(BaseEnv):
             return self._owned_app
         from isaaclab.app import AppLauncher
 
-        launcher = AppLauncher(
-            headless=self._headless,
-            enable_cameras=True,
-            device=f"cuda:{self._device_id}",
-        )
+        options = {}
+        if self._native_evaluation:
+            from env.camera_manager.capture.render_sync import zero_delay_kit_args
+
+            options["kit_args"] = zero_delay_kit_args()
+        # IsaacLab installs a SIGTERM handler which closes Kit immediately.
+        # Preserve the examiner's policy cleanup and session shutdown order.
+        restore = self._native_evaluation and threading.current_thread() is threading.main_thread()
+        previous = signal.getsignal(signal.SIGTERM) if restore else None
+        try:
+            launcher = AppLauncher(
+                headless=self._headless,
+                enable_cameras=True,
+                device=f"cuda:{self._device_id}",
+                **options,
+            )
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
         self._owned_app = launcher.app
         return self._owned_app
+
+    def consume_physx_error(self) -> dict[str, Any] | None:
+        """Return a simulator fault once to the local controller, outside policy RPC."""
+        result, self._physx_error = self._physx_error, None
+        return result
+
+    def _check_physics(self, env_ids: list[int] | None = None) -> None:
+        """Mirror the native PhysX log monitor and synchronous end-pose backstop."""
+        monitor = self._physx_monitor
+        if monitor is None:
+            return
+        native = self._native_env
+        if monitor.is_fatal():
+            details = {"physx_fatal": True}
+            message = str(monitor.get_fatal_message() or "RoboDojo fatal PhysX error")
+        else:
+            ended = getattr(native, "end_flag", None)
+            bad = {
+                int(i) for i in monitor.get_broken_envs()
+                if 0 <= i < self._num_envs and (ended is None or not ended[i])
+            }
+            if not bad and env_ids:
+                manager = native.robot_manager
+                for robot in manager.robot_list:
+                    poses = manager.get_real_endpose(robot, env_idx_list=env_ids, is_relative=True)
+                    for i in env_ids:
+                        pose = poses.get(i)
+                        if pose is None:
+                            continue
+                        if not np.isfinite(pose).all():
+                            bad.add(i)
+                            continue
+                        try:
+                            with np.errstate(invalid="ignore", divide="ignore"):
+                                rotation = quat_matrix(pose[-4:]) @ robot.delta_matrix
+                            finite = np.isfinite(rotation).all()
+                        except Exception:
+                            # EvalEnv treats a failed matrix conversion like a NaN pose.
+                            finite = False
+                        if not finite:
+                            bad.add(i)
+                if bad:
+                    monitor.add_broken_envs(bad)
+            if not bad:
+                return
+            details = {"physx_broken_envs": sorted(bad)}
+            # Preserve exclusions when retrying the other layouts in this batch.
+            unstable = getattr(native, "unstable_envs", None)
+            if unstable:
+                details["unstable_envs"] = sorted(unstable)
+            message = f"RoboDojo PhysX failed in slots {sorted(bad)}"
+        self._physx_error = details
+        raise SandboxError(ErrorCode.SIMULATOR_CRASHED, message, details=details)
+
+    @contextmanager
+    def _watch_physics(self):
+        # Native calls can fail before the next substep, including while
+        # rendering. Attribute only faults confirmed by the native monitor.
+        try:
+            yield
+        finally:
+            if self._physx_error is None:
+                self._check_physics()
 
     def _close_native(self) -> None:
         native = self._native_env
@@ -968,6 +1114,9 @@ class RoboDojoEnv(BaseEnv):
         self._step_counts = [0] * num_envs
         self._dones = [False] * num_envs
         self._invalid_env_ids.clear()
+        self._terminal_ids.clear()
+        self._batch_started = False
+        self._physx_error = None
         self._successes = [False] * num_envs
         self._prev_progress = [0.0] * num_envs
         with self._obs_lock:
@@ -976,6 +1125,8 @@ class RoboDojoEnv(BaseEnv):
         if self._native_factory is not None:
             self._native_env = self._native_factory(task_name, bundle, {**params, "num_envs": num_envs})
         else:
+            if self._native_evaluation:
+                self._native_assets()
             if not self._assets_root.is_dir():
                 raise FileNotFoundError(
                     f"RoboDojo assets directory not found: {self._assets_root}. "
@@ -983,9 +1134,17 @@ class RoboDojoEnv(BaseEnv):
                 )
             os.environ["ROBODOJO_ASSETS_ROOT"] = str(self._assets_root)
             self._ensure_sys_path()
+            if self._native_evaluation and bundle["task_env"].get("Articulation"):
+                # The native monitor redirects fds before Kit starts.
+                from src.eval_client.physx_warning_monitor import get_monitor
+
+                self._physx_monitor = get_monitor()
+                self._physx_monitor.start(enabled=True)
             app = self._ensure_isaac_app()
             self._native_env = _build_native_robodojo_runtime(
-                self._repo_root, task_name, _native_env_cfg(bundle, task_name), app
+                self._repo_root, task_name, _native_env_cfg(bundle, task_name), app,
+                native_evaluation=self._native_evaluation,
+                check_physics=self._check_physics if self._physx_monitor is not None else None,
             )
 
         raw_max = params.get("max_steps")
@@ -1009,7 +1168,8 @@ class RoboDojoEnv(BaseEnv):
         }
 
     def _on_close_session(self, session_id: str) -> dict[str, Any]:
-        self._close_native()
+        if self._physx_monitor is None or not self._physx_monitor.is_fatal():
+            self._close_native()
         with self._obs_lock:
             self._obs_snapshot = None
         return {"ok": True, "session_id": session_id}
@@ -1043,9 +1203,18 @@ class RoboDojoEnv(BaseEnv):
                 f"expected {self._num_envs} layout_ids, got {len(layout_ids)}",
             )
 
-        raw_obs_list = self._native_env.reset_batch(seeds, layout_ids=layout_ids)
+        if self._native_evaluation and self._batch_started and callable(getattr(self._native_env, "close", None)):
+            # EvalEnv.close tears down the stage, TaskEnv.reset recreates it.
+            self._native_env.close()
+        self._batch_started = True
+        self._physx_error = None
+        if self._physx_monitor is not None:
+            self._physx_monitor.reset()
+        with self._watch_physics():
+            raw_obs_list = self._native_env.reset_batch(seeds, layout_ids=layout_ids)
         self._invalid_env_ids = {i for i, layout_id in enumerate(layout_ids or ()) if layout_id is None}
         self._invalid_env_ids.update(getattr(self._native_env, "unstable_envs", ()))
+        self._terminal_ids.clear()
         self._step_counts = [0] * self._num_envs
         self._dones = [idx in self._invalid_env_ids for idx in full_ids]
         self._successes = [False] * self._num_envs
@@ -1083,6 +1252,32 @@ class RoboDojoEnv(BaseEnv):
             return progress
         return delta
 
+    def _apply_rewards(
+        self, ids: list[int], rewards: list[float], progress: list[float] | None, *, final: bool
+    ) -> None:
+        """Native vectors are session-wide. Injected runtimes can return compact subsets."""
+        for pos, i in enumerate(ids):
+            if i in self._terminal_ids or i in self._invalid_env_ids:
+                continue
+            reward = rewards[i] if len(rewards) == self._num_envs else rewards[pos]
+            success = bool(reward > 1.0 - 1e-3)
+            score = float(success)
+            if progress is not None and not success:
+                score = float(progress[i] if len(progress) == self._num_envs else progress[pos])
+            self._successes[i] = success
+            self._compute_step_reward(i, success, score)
+            if success or final:
+                self._terminal_ids.add(i)
+                if hasattr(self._native_env, "end_flag"):
+                    self._native_env.end_flag[i] = True
+                    self._native_env.success[i] = success
+
+    def _finalize(self, ids: list[int], *, terminal: bool = True) -> None:
+        if ids and callable(getattr(self._native_env, "evaluate_final", None)):
+            with self._watch_physics():
+                rewards, progress = self._native_env.evaluate_final(ids)
+            self._apply_rewards(ids, rewards, progress, final=terminal)
+
     def _on_take_action(
         self,
         session_id: str,
@@ -1111,10 +1306,13 @@ class RoboDojoEnv(BaseEnv):
 
         if active_ids:
             action_ns = time.time_ns()
-            raw_obs_list, raw_rewards, raw_progress = self._native_env.step_batch(
-                active_actions, active_ids
+            with self._watch_physics():
+                raw_obs_list, raw_rewards, raw_progress = self._native_env.step_batch(
+                    active_actions, active_ids
+                )
+            self._invalid_env_ids.update(
+                i for i in getattr(self._native_env, "unstable_envs", ()) if i not in self._terminal_ids
             )
-            self._invalid_env_ids.update(getattr(self._native_env, "unstable_envs", ()))
             obs_list = [
                 self._observation(raw, action_ns if i in active_ids else None)
                 for i, raw in enumerate(raw_obs_list)
@@ -1123,16 +1321,13 @@ class RoboDojoEnv(BaseEnv):
             # Every selected slot is done or cancelled: nothing moves.
             with self._obs_lock:
                 obs_list = list(self._obs_snapshot[0]) if self._obs_snapshot is not None else []
-            raw_rewards = [1.0 if s else 0.0 for s in self._successes]
-            raw_progress = list(self._prev_progress)
 
-        compact_r = len(raw_rewards) == len(active_ids) and len(raw_rewards) != self._num_envs
-        compact_p = (
-            raw_progress is not None
-            and len(raw_progress) == len(active_ids)
-            and len(raw_progress) != self._num_envs
-        )
-        for pos, idx in enumerate(active_ids):
+        # Match EvalEnv.is_episode_end. Native success is a viability flag
+        # until reward checks complete. A failure or the last step needs its
+        # terminal checks immediately, before another slot advances physics.
+        final_ids = []
+        viable = getattr(self._native_env, "success", None)
+        for idx in active_ids:
             self._step_counts[idx] += 1
             # The step ran, but its support-arm outcome invalidated this trial.
             if idx in self._invalid_env_ids:
@@ -1140,19 +1335,18 @@ class RoboDojoEnv(BaseEnv):
                 self._successes[idx] = False
                 self._prev_progress[idx] = 0.0
                 continue
-            reward_val = raw_rewards[pos] if compact_r else raw_rewards[idx]
-            goal_ok = bool(reward_val > 1.0 - 1e-3)
-            prog = (
-                float(raw_progress[pos] if compact_p else raw_progress[idx])
-                if raw_progress is not None
-                else float(goal_ok)
-            )
-            if goal_ok:
-                self._successes[idx] = True
+            if idx not in self._terminal_ids and (
+                self._step_counts[idx] >= self._max_steps or (viable is not None and not viable[idx])
+            ):
+                final_ids.append(idx)
+        if active_ids:
+            self._finalize(final_ids)
+            self._apply_rewards(active_ids, raw_rewards, raw_progress, final=False)
+        for idx in active_ids:
             at_limit = self._step_counts[idx] >= self._max_steps
-            # Success is latched. An eval slot keeps running until its step limit.
-            self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
-            self._compute_step_reward(idx, goal_ok, prog)
+            self._dones[idx] = (
+                idx in self._invalid_env_ids or (self._successes[idx] and self._terminate_on_success) or at_limit
+            )
 
         with self._obs_lock:
             self._obs_snapshot = (obs_list, list(self._step_counts), list(self._dones))
@@ -1183,6 +1377,11 @@ class RoboDojoEnv(BaseEnv):
         chunk_len = len(action_chunks[0])
         if chunk_len < 1 or any(len(c) != chunk_len for c in action_chunks):
             raise SandboxError(ErrorCode.INVALID_ACTION, "all per-env chunks must share chunk_len >= 1")
+        # Validate each live sequence in full before advancing any slot.
+        for i, chunk in zip(ids, action_chunks, strict=True):
+            if not self._dones[i]:
+                for action in chunk:
+                    check_action(action, self._action_spec)
         before = list(self._step_counts)
         last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
@@ -1236,21 +1435,9 @@ class RoboDojoEnv(BaseEnv):
         env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         ids = list(range(self._num_envs)) if env_ids is None else list(env_ids)
-        eval_ids = sorted(i for i in ids if i not in self._invalid_env_ids)
-        if final_check and eval_ids and callable(getattr(self._native_env, "evaluate_final", None)):
-            raw_rewards, raw_scores = self._native_env.evaluate_final(eval_ids)
-            compact_r = len(raw_rewards) == len(eval_ids) and len(raw_rewards) != self._num_envs
-            compact_s = (
-                raw_scores is not None
-                and len(raw_scores) == len(eval_ids)
-                and len(raw_scores) != self._num_envs
-            )
-            for pos, i in enumerate(eval_ids):
-                reward_val = raw_rewards[pos] if compact_r else raw_rewards[i]
-                if reward_val > 1.0 - 1e-3:
-                    self._successes[i] = True
-                if raw_scores is not None:
-                    self._prev_progress[i] = float(raw_scores[pos] if compact_s else raw_scores[i])
+        if final_check:
+            # The owner may request final checks without ending an open batch.
+            self._finalize(sorted(set(ids) - self._invalid_env_ids - self._terminal_ids), terminal=False)
         scores = [1.0 if self._successes[i] else float(self._prev_progress[i]) for i in ids]
         return {
             "scores": scores,
@@ -1307,9 +1494,19 @@ class RoboDojoEnv(BaseEnv):
         return super()._on_abort(session_id, batch_id=batch_id, reason=reason)
 
     def _on_close(self) -> None:
-        self._close_native()
-        if self._owned_app is not None:
-            app = self._owned_app
-            self._owned_app = None
-            if callable(getattr(app, "close", None)):
-                app.close()
+        try:
+            # Native recovery avoids touching a dead CUDA context. The host
+            # replaces this process after persisting completed trials.
+            if self._physx_monitor is not None and self._physx_monitor.is_fatal():
+                return
+            self._close_native()
+            if self._owned_app is not None:
+                app = self._owned_app
+                self._owned_app = None
+                if callable(getattr(app, "close", None)):
+                    app.close()
+        finally:
+            if self._physx_monitor is not None:
+                self._physx_monitor.restore_stdio()
+                self._physx_monitor.shutdown()
+                self._physx_monitor = None

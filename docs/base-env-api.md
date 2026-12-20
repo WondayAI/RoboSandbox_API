@@ -554,7 +554,7 @@ The result contains exactly five required fields.
 
 Read the [session and batch identifiers](#call-order) separately. `score()` omits `final_check` and any extra Provider fields.
 
-A hook returning only scores and step counts receives generated `goal_success`, `dones` and reward breakdown values. Return one entry per slot for every list.
+A hook returning only scores and step counts receives generated `goal_success`, `dones` and reward breakdown values. Return one entry per slot for every list. Supplied scores must be finite real numbers, step counts must be nonnegative integers and verdicts and completion flags must be booleans. Source and RPC providers validate these vectors before converting scalar types.
 
 ### Reward details
 

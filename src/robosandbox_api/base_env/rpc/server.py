@@ -1235,11 +1235,8 @@ class RpcEnvServer:
             bid = self._optional_batch_id(frame)
             final_check = bool(frame.payload.get("final_check", False))
             raw_ids = frame.payload.get("env_ids")
-            ids = (
-                select_env_ids(raw_ids, self._state(sid).require().num_envs)
-                if raw_ids is not None
-                else None
-            )
+            num_envs = self._state(sid).require().num_envs
+            ids = select_env_ids(raw_ids, num_envs)
             options = {"env_ids": ids} if (ids is not None and self._source_state is not None) else {}
             raw = await self._call_sim(
                 self._handler.score,
@@ -1249,7 +1246,10 @@ class RpcEnvServer:
                 session_id=sid,
                 **options,
             )
-            res = dict(_normalize_score_result(raw))
+            # Source providers select slots themselves. Handler results are
+            # session-wide and must be checked before indexing the subset.
+            expected = len(options["env_ids"]) if options else num_envs
+            res = dict(_normalize_score_result(raw, expected=expected))
             if ids is not None and self._source_state is None:
                 for key in ("scores", "goal_success", "dones", "step_counts", "reward_breakdown"):
                     res[key] = [res[key][i] for i in ids]
@@ -1262,10 +1262,11 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
+            num_envs = self._state(sid).require().num_envs
             raw = await self._call_sim(
                 self._handler.finish, sid, batch_id=bid, session_id=sid
             )
-            res = dict(_normalize_finish_result(raw))
+            res = dict(_normalize_finish_result(raw, expected=num_envs))
             self._touch_session(sid)
             if sid in self._states:
                 self._states[sid].end()

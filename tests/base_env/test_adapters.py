@@ -341,16 +341,214 @@ def test_robotwin_native_evaluation_limits_first_frame_retries(failures: int) ->
         assert native.ep_num == 0
 
 
-def test_robotwin_native_evaluation_rejects_missing_instruction() -> None:
+def test_robotwin_native_evaluation_falls_back_to_task_name_without_candidates() -> None:
     native = _EvaluationTwin("beat_block_hammer")
     native.play_once = lambda: {"info": {"{unknown}": "bad"}}  # type: ignore[method-assign]
     native.check_success = lambda: True  # type: ignore[method-assign]
     with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
         env.create_session(tasks=native.task_name, terminate_on_success=True)
-        with pytest.raises(SandboxError, match="instruction") as err:
-            env.reset(seeds=[17])
-        assert err.value.code is ErrorCode.RESET_FAILED
+        env.reset(seeds=[17])
+        assert native.custom_instruction == native.task_name
+        assert env.get_obs()["observations"][0]["instruction"] == native.task_name
+
+
+@pytest.mark.parametrize("config", ["demo_clean", "demo_randomized"])
+@pytest.mark.parametrize("profile", ["arx_x5", "ARX-X5", "aloha_agilex"])
+def test_robotwin_native_profile_does_not_replace_task_embodiment(config, profile) -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+    with RoboTwinEnv(task_config=config, native_evaluation=True, native_factory=lambda _: native) as env:
+        spec = env.create_session(tasks=native.task_name, env_cfg_type=profile)["task_specs"][0]
+        assert spec["env_cfg_type"] == "aloha_agilex"
+        assert spec["metadata"]["requested_profile"] == profile.lower().replace("-", "_")
+        assert spec["metadata"]["robot_spec"]["name"] == "aloha-agilex"
+        assert env.get_robot_description()["name"] == "aloha-agilex"
+        env.reset(seeds=[17])
+        assert [c["kwargs"]["embodiment"] for c in native.setup_demo_calls] == [["aloha-agilex"]] * 2
+
+
+@pytest.mark.parametrize("profile", ["franka", "missing_robot", "../arx_x5"])
+def test_robotwin_native_profile_must_match_arm_and_gripper_sizes(profile) -> None:
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: pytest.fail("unexpected launch")) as env:
+        with pytest.raises(SandboxError) as err:
+            env.create_session(tasks="beat_block_hammer", env_cfg_type=profile)
+        assert err.value.code is ErrorCode.INVALID_FRAME
+
+
+def test_robotwin_native_expert_search_interrupts_before_next_seed() -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+
+    def stop():
+        if native.expert:
+            raise InterruptedError("cancelled")
+
+    native.expert = False
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native, check_stop=stop) as env:
+        env.create_session(tasks=native.task_name)
+        with pytest.raises(InterruptedError, match="cancelled"):
+            env.reset(seeds=[14])
+        assert [c["seed"] for c in native.setup_demo_calls] == [14]
         assert native.closed
+
+
+def test_robotwin_native_first_action_failure_aborts_and_reuses_episode_number() -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+    original = native.take_action
+
+    def fail_first(*args):
+        if native.seed == 17:
+            raise RuntimeError("simulator unavailable")
+        original(*args)
+
+    native.take_action = fail_first
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        env.create_session(tasks=native.task_name, max_steps=2)
+        env.reset(seeds=[17])
+        with pytest.raises(SandboxError) as err:
+            env.take_action([_joint_action()])
+        assert err.value.code is ErrorCode.SIMULATOR_CRASHED
+        assert err.value.details == {"retry_seed": True}
+        assert native.closed and native.close_env_calls[-1]
+        env.abort()
+        assert env.consume_retry_seed() == 17
+        assert env.consume_retry_seed() is None
+        assert env.reset()["seeds"] == [18]
+        assert native.ep_num == 0
+        env.take_action_chunk([[_joint_action()] * 2])
+        assert env.finish()["scores"] == [1.0]
+        env.reset()
+        assert native.ep_num == 1
+
+
+def test_robotwin_native_capture_and_first_action_share_retry_cap() -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+    original = native.get_obs
+
+    def capture():
+        if native.seed < 21:
+            raise RuntimeError("camera error")
+        return original()
+
+    def fail(*args):
+        raise RuntimeError("simulator failure")
+
+    native.get_obs = capture
+    native.take_action = fail
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        env.create_session(tasks=native.task_name)
+        assert env.reset(seeds=[17])["seeds"] == [21]
+        with pytest.raises(SandboxError, match="5 consecutive") as err:
+            env.take_action([_joint_action()])
+        assert not err.value.retryable
+        assert env.consume_retry_seed() is None
+
+
+@pytest.mark.asyncio
+async def test_robotwin_native_retry_is_confirmed_by_owner_over_rpc() -> None:
+    from robosandbox_api.access import link_session_async, revoke_token_async
+
+    native = _EvaluationTwin("beat_block_hammer")
+    original = native.take_action
+
+    def fail(*args):
+        raise RuntimeError("first motion fault")
+
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        server = RpcEnvServer(env, ServerConfig(host="127.0.0.1", port=0, auth_token="ctrl"))
+        await server.start()
+        try:
+            async with connect_rpc_async(server.url, auth_token="ctrl") as owner:
+                session = await owner.create_session(
+                    tasks=native.task_name, env_cfg_type="arx_x5", max_steps=2,
+                )
+                assert session["task_specs"][0]["metadata"]["requested_profile"] == "arx_x5"
+                await owner.reset(seeds=[17])
+                native.take_action = fail
+                grant = await issue_token_async(owner)
+                async with await link_session_async(auth=grant) as link:
+                    with pytest.raises(SandboxError) as err:
+                        await link.take_action([_joint_action()])
+                    assert err.value.code is ErrorCode.SIMULATOR_CRASHED
+                    assert not err.value.details
+                await revoke_token_async(owner, grant.grant_id)
+                assert env.consume_retry_seed() == 17
+                await owner.abort()
+                native.take_action = original
+                await owner.reset(seeds=[18])
+                async with await link_session_async(auth=await issue_token_async(owner)) as link:
+                    await link.take_action_chunk([[_joint_action()] * 2])
+                assert (await owner.finish())["scores"] == [1.0]
+                assert native.ep_num == 0
+        finally:
+            await server.stop()
+
+
+@pytest.mark.parametrize("failure_step,expected", [(2, 0.0), (3, 1.0)])
+def test_robotwin_native_rollout_fault_keeps_verdict_and_public_horizon(failure_step, expected) -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+    original = native.take_action
+    calls = []
+
+    def fail(*args):
+        calls.append(native.take_action_cnt)
+        if len(calls) == failure_step:
+            raise RuntimeError("scene failed")
+        original(*args)
+
+    native.take_action = fail
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        env.create_session(tasks=native.task_name, max_steps=4)
+        env.reset(seeds=[17])
+        env.take_action_chunk([[_joint_action()] * 4])
+        report = env.finish()
+        assert len(calls) == failure_step
+        assert native.closed
+        assert report["scores"] == [expected]
+        assert report["step_counts"] == [4]
+        assert env.consume_retry_seed() is None
+
+
+def test_robotwin_native_success_survives_a_fault_in_the_same_motion() -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+
+    def act(*args):
+        native.take_action_cnt = 3
+        assert not native.check_success()  # Hidden until the owner asks for the score.
+        raise RuntimeError("physics failed after the winning substep")
+
+    native.take_action = act
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        env.create_session(tasks=native.task_name, max_steps=3)
+        env.reset(seeds=[17])
+        env.take_action_chunk([[_joint_action()] * 3])
+        assert env.consume_retry_seed() is None
+        assert env.finish()["scores"] == [1.0]
+
+
+@pytest.mark.parametrize("max_steps", [1, 3])
+def test_robotwin_native_does_not_require_a_terminal_frame(max_steps) -> None:
+    native = _EvaluationTwin("beat_block_hammer")
+    original = native.get_obs
+    reads = []
+
+    def capture():
+        reads.append(native.take_action_cnt)
+        if native.take_action_cnt:
+            raise RuntimeError("renderer failed")
+        return original()
+
+    native.get_obs = capture
+    with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
+        env.create_session(tasks=native.task_name, max_steps=max_steps)
+        env.reset(seeds=[17])
+        invalid = _joint_action()
+        invalid["left_arm"]["joint_state"][0] = np.nan
+        with pytest.raises(SandboxError) as err:
+            env.take_action([invalid])
+        assert err.value.code is ErrorCode.INVALID_ACTION
+        assert env.consume_retry_seed() is None
+        env.take_action_chunk([[_joint_action()] * max_steps])
+        assert reads == ([0] if max_steps == 1 else [0, 1])
+        assert env.finish()["scores"] == [0.0]
 
 
 def test_robotwin_native_evaluation_uses_rollout_verdict_only() -> None:
@@ -387,7 +585,7 @@ def test_robotwin_missing_embodiment_fails_before_simulator_import(tmp_path: Pat
     root = Path(__file__).resolve().parents[2] / "third_party" / "RoboTwin"
     (tmp_path / "env_cfg").symlink_to(root / "env_cfg", target_is_directory=True)
     with RoboTwinEnv(repo_root=tmp_path, native_evaluation=True) as env:
-        with pytest.raises(FileNotFoundError, match="assets/embodiments/ARX-X5/config.yml"):
+        with pytest.raises(FileNotFoundError, match="assets/embodiments/aloha-agilex/config.yml"):
             env.create_session(tasks="beat_block_hammer", env_cfg_type="arx_x5")
 
 

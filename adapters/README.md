@@ -36,6 +36,8 @@ Open a single task and read its initial observation. Insert your policy loop bef
 
 The example replays an exact seed. For native evaluation, construct `RoboTwinEnv(native_evaluation=True, native_num_episodes=N)` and pass the first candidate seed to `reset`. The adapter enables evaluation mode, runs the expert privately and rebuilds an accepted scene with its generated instruction. Use the returned `seeds[0] + 1` as the next candidate. XPolicyLab starts the search at `100000 * (1 + seed)`. Both arms must use the same target field at each step.
 
+The native serial launcher defaults to 100 trials. Match its trial count when comparing prompts. A failure before the first completed motion lets the examiner abort the grant and retry from the next seed, up to five consecutive failures. Later simulator errors keep the verdict reached so far. A restricted link still runs to its public step limit. Pass a `check_stop` callback that raises `InterruptedError` to interrupt expert search between native calls.
+
 ```python
 from adapters.robotwin import RoboTwinEnv
 from robosandbox_api import open_source
@@ -66,7 +68,11 @@ with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     summary = env.finish()
 ```
 
-In RoboDojo, the example replays the first four `align_blocks` layouts from `Assets/Eval_Layout/RoboDojo/arx_x5/0/`. With explicit layout indices, each seed selects a directory. Interactive tasks require one shared directory. With only `seeds`, the native adapter treats them as indices in directory `0`. Missing layouts and wholly unstable batches fail the reset. For a partial final batch, use `None` in `layout_ids` to pad unused slots. Unstable and padded slots are done and excluded from the mean. `finish()["summary"]` reports `invalid_env_ids` and `valid_count`. The per-slot lists keep their original order, with zero placeholders for excluded slots. Random tasks ending in `_random` respect the simulator's `clutter_env_limit` (default 5). If an arm pose has no inverse kinematics solution, the adapter rejects the step before applying any commands.
+The example replays the first four `align_blocks` layouts from `Assets/Eval_Layout/RoboDojo/arx_x5/0/`. With explicit layout indices, each seed selects a directory. Interactive tasks require one shared directory. With only `seeds`, the adapter treats them as indices in directory `0`. Call `env.evaluation_limits("align_blocks", "arx_x5", 0)` before startup to read the native task budget and available layout count. Random tasks ending in `_random` respect the simulator's `clutter_env_limit` (default 5).
+
+Missing layouts and wholly unstable batches fail the reset. For a partial final batch, use `None` in `layout_ids` to pad unused slots. Unstable and padded slots are done and excluded from the mean. `finish()["summary"]` reports `invalid_env_ids` and `valid_count`. The per-slot lists keep their original order, with zero placeholders for excluded slots. A fixed-length exam continues accepting controls after a native success or failure. The adapter freezes that slot's score and stops evaluating its support arm at the terminal step.
+
+Both modes validate every active action sequence before the first step and interpolate arm and gripper commands over the first 80% of each control interval. An unsolved inverse kinematics target rejects the whole step by default. With `RoboDojoEnv(native_evaluation=True)`, RoboDojo skips that arm's target and still applies the gripper command. This mode also synchronizes Kit rendering, rebuilds the stage between batches and enables the native PhysX monitor for articulation tasks. The local controller can use `consume_physx_error()` after a `SIMULATOR_CRASHED` error to identify broken slots or a fatal GPU fault. As in native RoboDojo, the monitor can exit the process with status 99 if the simulator hangs after a fatal error.
 
 RoboDojo accepts explicit `env_ids` on `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk`, and `score` (while Isaac Sim still advances a shared physics clock across slots). RoboTwin has one slot. The [CPU example](../docs/consumer-guide.md#drive-a-batch-policy) shows how to keep action sequences aligned when a slot finishes early.
 
@@ -77,7 +83,7 @@ Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data
 After reset, a session link exposes each slot's `bench_name`, `task_name`,
 `env_cfg_type` in `link.task_specs[slot]`. RoboDojo reports
 the selected configuration, such as `arx_x5`. RoboTwin reports the resolved
-embodiment in the same spelling used by checkpoints, such as `aloha_agilex`. It accepts `arx_x5` for `ARX-X5`.
+embodiment in the same spelling used by checkpoints, such as `aloha_agilex`. In direct replay, `arx_x5` selects `ARX-X5`. With `native_evaluation=True`, the task YAML selects the simulated robot. The adapter validates the requested profile against its arm and gripper widths and stores the profile in `metadata.requested_profile`. Both default YAML configurations use `aloha-agilex` with the `arx_x5` profile.
 The examiner retains the seeds, scores and provider extensions.
 
 Read `link.get_robot_description(env_ids=[slot])[0]["parts"]` for the robot's dimensions.

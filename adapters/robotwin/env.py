@@ -140,8 +140,10 @@ def action_to_robotwin_flat(
             targets["right"],
             checked["right_ee"]["joint_state"].reshape(-1),
         ]
-    ).astype(np.float32)
-    return flat, native_type
+    )
+    if np.any(np.abs(flat) > np.finfo(np.float32).max) or not np.isfinite(flat).all():
+        raise SandboxError(ErrorCode.INVALID_ACTION, "RoboTwin targets must fit finite float32 values")
+    return flat.astype(np.float32), native_type
 
 
 def _camera_pose(extrinsic_cv: Any) -> np.ndarray:
@@ -238,7 +240,9 @@ class RoboTwinEnv(BaseEnv):
     Native evaluation treats each reset seed as the first candidate, searches
     for an expert-solvable scene and reports the accepted seed. Set
     ``native_num_episodes`` to the run length for RoboTwin's instruction sampler
-    and total seed budget. Direct SDK replay uses the requested seed exactly.
+    and total seed budget. In this mode the task YAML selects the physical
+    robot and ``env_cfg_type`` selects a compatible action profile. Direct SDK
+    replay uses the requested seed and embodiment exactly.
     """
 
     def __init__(
@@ -250,6 +254,7 @@ class RoboTwinEnv(BaseEnv):
         native_factory: Callable[[str], Any] | None = None,
         native_evaluation: bool = False,
         native_num_episodes: int = 1,
+        check_stop: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else DEFAULT_ROBOTWIN_ROOT
@@ -269,6 +274,10 @@ class RoboTwinEnv(BaseEnv):
             raise ValueError("native_num_episodes must be a positive integer")
         self._native_evaluation = native_evaluation
         self._native_num_episodes = native_num_episodes
+        self._check_stop = check_stop or (lambda: None)
+        self._retry_seed: int | None = None
+        self._pre_action_errors = 0
+        self._rollout_failed = False
         self._seed_attempts = 0
         self._next_seed = 0
 
@@ -315,13 +324,13 @@ class RoboTwinEnv(BaseEnv):
                 sys.path.insert(0, p)
 
     def _task_config(self, env_cfg_type: str | None) -> dict[str, Any]:
-        """Task config with the embodiment of ``env_cfg_type`` and camera sizes, without sensors."""
+        """Resolve the physical robot independently from the evaluation profile."""
         cfg_root = self._repo_root / "env_cfg" / "task_config"
         args = _load_yaml(cfg_root / f"{self._task_config_name}.yml")
         embodiment_types = _load_yaml(cfg_root / "_embodiment_config.yml")
         camera_cfg = _load_yaml(cfg_root / "_camera_config.yml")
 
-        if env_cfg_type is not None:
+        if env_cfg_type is not None and not self._native_evaluation:
             requested = env_cfg_type.lower().replace("-", "_")
             configured = "+".join(map(str, args["embodiment"][:2]))
             # Preserve a configured mixed pair and its separation distance.
@@ -365,7 +374,30 @@ class RoboTwinEnv(BaseEnv):
             args["left_embodiment_config"] = _load_yaml(left_cfg_path)
         if right_cfg_path.is_file():
             args["right_embodiment_config"] = _load_yaml(right_cfg_path)
+        if self._native_evaluation and env_cfg_type is not None:
+            self._validate_profile(env_cfg_type, args)
         return args
+
+    def _validate_profile(self, requested: str, args: Mapping[str, Any]) -> None:
+        """The native launcher accepts action profiles compatible with the selected task."""
+        key = requested.lower().replace("-", "_")
+        if key == _config_name("+".join(map(str, args["embodiment"][:2]))):
+            return
+        if re.fullmatch(r"[a-z0-9_]+", key):
+            profile = self._repo_root / "env_cfg" / f"{key}.yml"
+            robot = _load_yaml(profile)["config"]["robot"] if profile.is_file() else key
+            dims = self._robot_info.get(robot)
+            if dims is not None:
+                arms = self._arms(args)
+                if (
+                    dims["arm_dim"] == [arm.dof for arm in arms]
+                    and dims["ee_dim"] == [arm.ee_dof for arm in arms]
+                ):
+                    return
+        raise SandboxError(
+            ErrorCode.INVALID_FRAME,
+            f"Unknown or incompatible RoboTwin action profile {requested!r} for {args['embodiment']}",
+        )
 
     def _build_native_task_args(self, task_name: str, env_cfg_type: str | None) -> dict[str, Any]:
         args = self._task_config(env_cfg_type)
@@ -533,6 +565,10 @@ class RoboTwinEnv(BaseEnv):
             "instruction": task_name.replace("_", " "),
             "max_steps": self._step_limits[task_name],
             "metadata": {
+                **(
+                    {"requested_profile": _config_name(env_cfg_type)}
+                    if self._native_evaluation and env_cfg_type is not None else {}
+                ),
                 # A step runs a planned trajectory of varying length, so there is
                 # no fixed control frequency.
                 "physics_dt_s": float(args.get("timestep", 1 / 250)),
@@ -547,7 +583,10 @@ class RoboTwinEnv(BaseEnv):
                 "action_spec": action_spec(arms),
                 "camera_spec": self._camera_spec(args),
             },
-            "extensions": {"task_config": self._task_config_name},
+            "extensions": {
+                "task_config": self._task_config_name,
+                "eval_instruction": args.get("eval_instruction"),
+            },
         }
 
     def _on_get_robot_description(self, spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]:
@@ -619,6 +658,9 @@ class RoboTwinEnv(BaseEnv):
         self._episode_counter = 0
         self._seed_attempts = 0
         self._next_seed = 0
+        self._retry_seed = None
+        self._pre_action_errors = 0
+        self._rollout_failed = False
         self._scene_initialized = False
         self._actual_seed = None
         self._native_env = self._instantiate_native(task_name)
@@ -677,12 +719,14 @@ class RoboTwinEnv(BaseEnv):
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("empty instruction")
             return text
+        except (InterruptedError, MemoryError):
+            raise
         except (Exception, SystemExit) as exc:
             # The pinned generator calls exit() on missing object descriptions.
-            raise SandboxError(
-                ErrorCode.RESET_FAILED,
-                f"Cannot generate RoboTwin {split} instruction for {self._task_name}, seed={seed}: {exc}",
-            ) from exc
+            logging.getLogger(__name__).warning(
+                "Using RoboTwin task name for missing %s instruction, seed=%s: %s", split, seed, exc
+            )
+            return self._task_name
 
     def _initial_observation(self) -> dict[str, Any]:
         self._base_pose = self._native_base_pose()
@@ -696,8 +740,8 @@ class RoboTwinEnv(BaseEnv):
         native = self._native_env
         limit = max(self._native_num_episodes * 50, 20)
         self._next_seed = first_seed
-        capture_errors = 0
         while self._seed_attempts < limit:
+            self._check_stop()
             seed = self._next_seed
             if not 0 <= seed < 2**32:
                 raise SandboxError(ErrorCode.INVALID_FRAME, f"Invalid RoboTwin seed {seed}")
@@ -705,40 +749,64 @@ class RoboTwinEnv(BaseEnv):
             self._next_seed += 1
             try:
                 self._setup_scene(seed, expert=True)
+                self._check_stop()
                 episode_info = native.play_once()
+                self._check_stop()
                 solvable = native.plan_success and native.check_success()
                 self._close_scene()
                 if not solvable:
                     continue
+                self._check_stop()
                 self._setup_scene(seed)
-            except (SandboxError, FileNotFoundError, ImportError, MemoryError):
+            except (InterruptedError, SandboxError, FileNotFoundError, ImportError, MemoryError):
                 raise
             except Exception as exc:
-                self._close_scene(clear_cache=True)
+                self._close_failed_scene()
                 logging.getLogger(__name__).warning("Skipping RoboTwin seed %s during setup: %s", seed, exc)
                 continue
+            self._check_stop()
             self._instruction = self._scene_instruction(episode_info, seed)
             native.set_instruction(self._instruction)
             # A broken renderer before the first policy action consumes a
             # seed, never an episode. The native serial run caps these retries.
             try:
                 return seed, self._initial_observation()
-            except (SandboxError, FileNotFoundError, ImportError, MemoryError):
+            except (InterruptedError, SandboxError, FileNotFoundError, ImportError, MemoryError):
                 raise
             except Exception as exc:
-                self._close_scene(clear_cache=True)
-                capture_errors += 1
-                if capture_errors >= 5:
-                    raise SandboxError(
-                        ErrorCode.RESET_FAILED, f"5 consecutive RoboTwin initial frame errors: {exc}",
-                        details={"last_seed": seed},
-                    ) from exc
-                logging.getLogger(__name__).warning("Skipping RoboTwin seed %s before first action: %s", seed, exc)
+                self._failed_before_action(seed, exc)
         raise SandboxError(
             ErrorCode.RESET_FAILED,
             f"RoboTwin exhausted {limit} seed attempts after {self._episode_counter} episodes",
             details={"task_name": self._task_name, "last_seed": self._next_seed - 1},
         )
+
+    def _failed_before_action(self, seed: int, error: Exception) -> None:
+        """RoboTwin retries initial render and first motion faults on the same budget."""
+        self._close_failed_scene()
+        self._pre_action_errors += 1
+        if self._pre_action_errors >= 5:
+            raise SandboxError(
+                ErrorCode.RESET_FAILED, f"5 consecutive RoboTwin errors before first action: {error}",
+                details={"last_seed": seed}, retryable=False,
+            ) from error
+        logging.getLogger(__name__).warning("Skipping RoboTwin seed %s before first action: %s", seed, error)
+
+    def _close_failed_scene(self) -> None:
+        # Native safe_close_env lets the next seed start even when a broken
+        # renderer also raises during teardown.
+        try:
+            self._close_scene(clear_cache=True)
+        except (InterruptedError, MemoryError):
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Closing failed RoboTwin scene raised: %s", exc)
+
+    def consume_retry_seed(self) -> int | None:
+        """Report an unscorable first action once to the local environment owner."""
+        with self._write_lock:
+            seed, self._retry_seed = self._retry_seed, None
+            return seed
 
     def _on_reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if self._native_env is None:
@@ -756,6 +824,8 @@ class RoboTwinEnv(BaseEnv):
         self._done = False
         self._success = False
         self._actual_seed = None
+        self._retry_seed = None
+        self._rollout_failed = False
         self._base_pose = None
         with self._obs_lock:
             self._obs_snapshot = None
@@ -763,7 +833,9 @@ class RoboTwinEnv(BaseEnv):
         with _push_cwd(self._repo_root):
             if self._scene_initialized:
                 self._reset_count += 1
-                self._close_scene(clear_cache=(self._reset_count % self._clear_cache_freq == 0))
+                # RoboTwin's serial evaluator checks (accepted + 1) % clear_cache_freq.
+                batch = self._episode_counter + 1 if self._native_evaluation else self._reset_count
+                self._close_scene(clear_cache=(batch % self._clear_cache_freq == 0))
             try:
                 if self._native_evaluation:
                     seed, obs = self._prepare_evaluation(seed)
@@ -775,7 +847,7 @@ class RoboTwinEnv(BaseEnv):
                     self._instruction = str(instruction or self._task_name.replace("_", " "))
                     obs = self._initial_observation()
             except Exception as exc:
-                self._close_scene(clear_cache=True)
+                self._close_failed_scene()
                 if type(exc).__name__ == "UnStableError":
                     raise SandboxError(
                         ErrorCode.RESET_FAILED,
@@ -830,22 +902,32 @@ class RoboTwinEnv(BaseEnv):
         return self._execute_action(flat_action, native_mode)
 
     def _execute_action(self, flat_action: np.ndarray, native_mode: str) -> dict[str, Any]:
-        if not self._scene_initialized:
+        if not self._scene_initialized and not self._rollout_failed:
             raise SandboxError(ErrorCode.STALE_EPISODE, "RoboTwin must reset before acting")
+        self._check_stop()
         action_ns = time.time_ns()
         with _push_cwd(self._repo_root):
-            succeeded = self._take_native_action(flat_action, native_mode)
-            raw_obs = self._native_env.get_obs()
-            check_fn = getattr(self._native_env, "check_success", None)
-            self._success = bool(
-                self._success or succeeded or (not self._native_evaluation and callable(check_fn) and check_fn())
-            )
+            if self._native_evaluation:
+                obs = self._advance_evaluation(flat_action, native_mode, action_ns)
+            else:
+                succeeded = self._take_native_action(flat_action, native_mode)
+                raw_obs = self._native_env.get_obs()
+                check_fn = getattr(self._native_env, "check_success", None)
+                self._success = bool(self._success or succeeded or (callable(check_fn) and check_fn()))
+                obs = self._observation(raw_obs, action_ns)
 
+        self._check_stop()
+        if obs is None:
+            # A terminal step needs no renderer read. If the simulator is
+            # unavailable, finish the public grant using the last valid frame.
+            with self._obs_lock:
+                if self._obs_snapshot is None:
+                    raise SandboxError(ErrorCode.STALE_EPISODE, "RoboTwin has no observation")
+                obs = self._obs_snapshot[0]
         self._step_count += 1
         at_limit = self._step_count >= self._max_steps
-        self._done = (self._success and self._terminate_on_success) or at_limit
+        self._done = ((self._success or self._rollout_failed) and self._terminate_on_success) or at_limit
 
-        obs = self._observation(raw_obs, action_ns)
         with self._obs_lock:
             self._obs_snapshot = (obs, self._step_count, self._done)
 
@@ -854,6 +936,46 @@ class RoboTwinEnv(BaseEnv):
             "observations": [obs],
             "dones": [self._done],
         }
+
+    def _advance_evaluation(
+        self, flat_action: np.ndarray, native_mode: str, action_ns: int
+    ) -> dict[str, Any] | None:
+        """Treat native rollout faults according to the number of completed motions."""
+        if self._rollout_failed:
+            return None
+        acted = False
+        try:
+            succeeded = self._take_native_action(flat_action, native_mode)
+            acted = True
+            self._pre_action_errors = 0
+            self._success |= succeeded
+            self._check_stop()
+            if self._step_count + 1 >= self._max_steps or (self._success and self._terminate_on_success):
+                return None
+            return self._observation(self._native_env.get_obs(), action_ns)
+        except (InterruptedError, SandboxError, FileNotFoundError, ImportError, MemoryError):
+            raise
+        except Exception as exc:
+            self._check_stop()
+            if not acted and self._step_count == 0 and not self._success:
+                # Reset already reported the seed to the model. A retry must
+                # receive a fresh grant and reset its observation history.
+                assert self._actual_seed is not None
+                self._episode_counter -= 1
+                self._failed_before_action(self._actual_seed, exc)
+                self._retry_seed = self._actual_seed
+                raise SandboxError(
+                    ErrorCode.SIMULATOR_CRASHED, "RoboTwin failed before completing the first action",
+                    details={"retry_seed": True},
+                ) from exc
+            self._rollout_failed = True
+            self._pre_action_errors = 0
+            self._close_failed_scene()
+            logging.getLogger(__name__).warning(
+                "Stopping native RoboTwin rollout for seed %s after %s actions: %s",
+                self._actual_seed, self._step_count + int(acted), exc,
+            )
+            return None
 
     def _observation(self, raw_obs: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
         return robotwin_obs_to_v2(
@@ -886,7 +1008,12 @@ class RoboTwinEnv(BaseEnv):
 
         def _record_success() -> bool:
             nonlocal succeeded
-            succeeded = succeeded or bool(check_fn())
+            self._check_stop()
+            succeeded = succeeded or (self._native_evaluation and self._success) or bool(check_fn())
+            if self._native_evaluation and succeeded:
+                # The native evaluator ends here. A fault during the rest of
+                # this hidden fixed-length motion cannot undo the verdict.
+                self._success = True
             return False
 
         own = native.__dict__.get("check_success", _MISSING)

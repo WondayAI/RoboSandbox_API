@@ -10,9 +10,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+import math
+from numbers import Integral, Real
 import threading
 from typing import Any
 from uuid import uuid4
+
+import numpy as np
 
 from .session import (
     SessionState,
@@ -86,71 +90,84 @@ def serialize_max_steps(
     )
 
 
-def _normalize_score_result(raw: Mapping[str, Any]) -> ScoreResult:
-    res: dict[str, Any] = dict(raw)
+def _invalid_result(message: str) -> SandboxError:
+    return SandboxError(ErrorCode.INVALID_FRAME, message, fault_owner="sim")
 
-    scores = [float(s) for s in (res.get("scores") or ())]
-    res["scores"] = scores
+
+def _score_vector(values: Any, key: str, expected: int | None) -> list[Any]:
+    """Check the provider's vectors before converting native scalar types."""
+    vector = isinstance(values, Sequence) or (isinstance(values, np.ndarray) and values.ndim == 1)
+    if (
+        not vector
+        or isinstance(values, (str, bytes, bytearray, memoryview))
+        or (expected is not None and len(values) != expected)
+    ):
+        raise _invalid_result(f"{key} must match the requested slots")
+    return list(values)
+
+
+def _normalize_score_result(raw: Mapping[str, Any], *, expected: int | None = None) -> ScoreResult:
+    if not isinstance(raw, Mapping):
+        raise _invalid_result("score result must be a mapping")
+    values = _score_vector(raw.get("scores"), "scores", expected)
+    message = "scores must contain finite real numbers"
+    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in values):
+        raise _invalid_result(message)
+    try:
+        scores = [float(v) for v in values]
+    except (ValueError, OverflowError) as exc:
+        raise _invalid_result(message) from exc
+    if not all(math.isfinite(v) for v in scores):
+        raise _invalid_result(message)
     n = len(scores)
 
-    raw_success = res.get("goal_success")
-    if isinstance(raw_success, Sequence) and not isinstance(raw_success, (str, bytes)):
-        goal_success = [bool(g) for g in raw_success]
-    else:
-        goal_success = [s >= 1.0 for s in scores]
-    res["goal_success"] = goal_success
+    def flags(key: str, default: list[bool]) -> list[bool]:
+        items = _score_vector(raw.get(key, default), key, n)
+        if any(not isinstance(v, (bool, np.bool_)) for v in items):
+            raise _invalid_result(f"{key} must contain booleans")
+        return [bool(v) for v in items]
 
-    raw_counts = res.get("step_counts")
-    if isinstance(raw_counts, Sequence) and not isinstance(raw_counts, (str, bytes)):
-        res["step_counts"] = [int(c) for c in raw_counts]
-    else:
-        res["step_counts"] = [0] * n
+    goal_success = flags("goal_success", [s >= 1.0 for s in scores])
+    dones = flags("dones", [False] * n)
+    counts = _score_vector(raw.get("step_counts", [0] * n), "step_counts", n)
+    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Integral) or v < 0 for v in counts):
+        raise _invalid_result("step_counts must contain nonnegative integers")
 
-    raw_dones = res.get("dones")
-    if isinstance(raw_dones, Sequence) and not isinstance(raw_dones, (str, bytes)):
-        res["dones"] = [bool(done) for done in raw_dones]
-    else:
-        res["dones"] = [False] * n
-
-    raw_bd = res.get("reward_breakdown")
+    raw_bd = raw.get("reward_breakdown")
     if not isinstance(raw_bd, Sequence) or isinstance(raw_bd, (str, bytes)) or len(raw_bd) != n:
-        res["reward_breakdown"] = [
-            {
-                "total": scores[i],
-                "progress": scores[i],
-                "success": goal_success[i] if i < len(goal_success) else False,
-                "goal_success": goal_success[i] if i < len(goal_success) else False,
-            }
-            for i in range(n)
-        ]
-    else:
-        normalized_bd: list[dict[str, Any]] = []
-        for i, item in enumerate(raw_bd):
-            entry = dict(item) if isinstance(item, Mapping) else {}
-            entry.setdefault("total", scores[i])
-            entry.setdefault("progress", scores[i])
-            g = goal_success[i] if i < len(goal_success) else False
-            entry.setdefault("success", g)
-            entry.setdefault("goal_success", g)
-            normalized_bd.append(entry)
-        res["reward_breakdown"] = normalized_bd
+        raw_bd = [None] * n
+    normalized_bd = []
+    for i, item in enumerate(raw_bd):
+        entry = dict(item) if isinstance(item, Mapping) else {}
+        entry.setdefault("total", scores[i])
+        entry.setdefault("progress", scores[i])
+        entry.setdefault("success", goal_success[i])
+        entry.setdefault("goal_success", goal_success[i])
+        normalized_bd.append(entry)
 
-    return {
-        key: res[key]
-        for key in ("scores", "goal_success", "dones", "step_counts", "reward_breakdown")
-    }  # type: ignore[return-value]
+    return ScoreResult(
+        scores=scores,
+        goal_success=goal_success,
+        dones=dones,
+        step_counts=[int(c) for c in counts],
+        reward_breakdown=normalized_bd,
+    )
 
 
-def _normalize_finish_result(raw: Mapping[str, Any]) -> FinishResult:
-    res: dict[str, Any] = dict(_normalize_score_result(raw))
-    for key in ("summary", "artifacts", "video_paths"):
+def _normalize_finish_result(raw: Mapping[str, Any], *, expected: int | None = None) -> FinishResult:
+    res: dict[str, Any] = dict(_normalize_score_result(raw, expected=expected))
+    for key in ("artifacts", "video_paths"):
         if key in raw:
             res[key] = raw[key]
     scores: list[float] = res["scores"]
     goal_success: list[bool] = res["goal_success"]
     n = len(scores)
-    summary = dict(res["summary"]) if isinstance(res.get("summary"), Mapping) else {}
-    summary.setdefault("num_envs", n)
+    if not isinstance(raw.get("summary", {}), Mapping):
+        raise _invalid_result("finish summary must be a mapping")
+    summary = dict(raw.get("summary", {}))
+    count = summary.setdefault("num_envs", n)
+    if type(count) is not int or count != n:
+        raise _invalid_result("summary.num_envs must match the session slots")
     summary.setdefault("mean_score", sum(scores) / n if n else 0.0)
     summary.setdefault(
         "success_rate",
@@ -287,7 +304,7 @@ class BaseEnv(ABC):
         self, session_id: str, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         """Finalize the active batch; defaults to ``_on_score(final_check=True)``."""
-        return dict(self._on_score(session_id, batch_id=batch_id, final_check=True))
+        return self._on_score(session_id, batch_id=batch_id, final_check=True)
 
     def _on_abort(
         self,
@@ -645,11 +662,8 @@ class BaseEnv(ABC):
             ids = select_env_ids(env_ids, num_envs) if env_ids is not None else None
             options = {"env_ids": ids} if ids is not None else {}
             raw = self._on_score(sid, batch_id=bid, final_check=bool(final_check), **options)
-            res = _normalize_score_result(raw)
             expected = len(ids) if ids is not None else num_envs
-            if len(res["scores"]) != expected:
-                raise SandboxError(ErrorCode.INVALID_FRAME, "score results must match the requested slots")
-            return clone_data(res)
+            return clone_data(_normalize_score_result(raw, expected=expected))
 
     def finish(
         self,
@@ -661,8 +675,9 @@ class BaseEnv(ABC):
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
             bid = self._resolve_batch_id(batch_id)
+            num_envs = self._session.require().num_envs
             raw = self._on_finish(sid, batch_id=bid)
-            res = _normalize_finish_result(raw)
+            res = _normalize_finish_result(raw, expected=num_envs)
             self._active_batch_id = None
             self._session.end()
             return clone_data(res)

@@ -1,6 +1,8 @@
 """Exercise the native adapter logic on CPU, substituting only the simulator imports."""
 
+import signal
 import sys
+import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -9,7 +11,7 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
-from adapters.robodojo.env import RoboDojoEnv, _build_native_robodojo_runtime
+from adapters.robodojo.env import DEFAULT_ROBODOJO_ROOT, RoboDojoEnv, _build_native_robodojo_runtime
 from robosandbox_api import ErrorCode, SandboxError
 from robosandbox_api.access import link_session
 
@@ -237,7 +239,246 @@ class RoboDojoRuntimeTests(unittest.TestCase):
         self.assertEqual(report["goal_success"], [True, False])
         self.assertEqual(report["summary"]["invalid_env_ids"], [1])
         self.assertEqual(report["summary"]["success_rate"], 1.0)
-        rt.reward_manager.get_reward.assert_called_with(final_check=True, env_idx_list=[0])
+        # The only valid slot succeeded during step 1. No late terminal checks.
+        rt.reward_manager.get_reward.assert_called_once_with(final_check=False, env_idx_list=[0])
+
+    def test_native_failure_cannot_turn_into_a_late_invalid_sample(self):
+        env = self._open_adapter()
+        rt = self.runtime
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        rt.reward_manager.step.side_effect = lambda env_idx_list: rt.success.__setitem__(0, False)
+        rt.reward_manager.get_score.return_value = [0, 5]
+        with link_session(env=env) as link:
+            link.take_action([self.dual, self.dual])
+            self.assertEqual(link.active_env_ids, [0, 1])
+            self.assertEqual(rt.end_flag, [True, False])
+            rt.reward_manager.get_reward.assert_called_with(final_check=True, env_idx_list=[0])
+            rt.support_arm_action[0] = [{"support": 5}]
+            rt.check_support_arm_stable.reset_mock()
+            rt.check_support_arm_stable.side_effect = lambda env_idx: rt.mark_env_unstable(0) if env_idx == 0 else None
+            rt.reward_manager.get_score.return_value = [70, 5]
+            link.take_action([self.dual, self.dual])
+            self.assertTrue(link.is_done)
+        rt.check_support_arm_stable.assert_called_once_with(env_idx=1)
+        self.assertEqual(rt.support_arm_action[0], [{"support": 5}])
+        report = env.finish()
+        self.assertEqual(report["scores"], [0.0, 0.05])
+        self.assertEqual(report["step_counts"], [2, 2])
+        self.assertEqual(report["summary"]["invalid_env_ids"], [])
+        self.assertEqual(report["summary"]["mean_score"], 0.025)
+        self.assertEqual(report["summary"]["valid_count"], 2)
+
+    def test_success_freezes_score_and_progress_but_keeps_public_horizon(self):
+        env = self._open_adapter()
+        rt = self.runtime
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        rt.reward_manager.get_reward.return_value = [1.0, 0.0]
+        rt.reward_manager.get_score.return_value = [100.0, 40.0]
+        env.take_action([self.dual, self.dual])
+        self.assertEqual(rt.end_flag, [True, False])
+        rt.reward_manager.get_reward.return_value = [0.0, 0.0]
+        rt.reward_manager.get_score.return_value = [40.0, 40.0]
+        env.take_action([self.dual, self.dual])
+        report = env.finish()
+        self.assertEqual(report["scores"], [1.0, 0.4])
+        self.assertEqual(report["reward_breakdown"][0]["progress"], 1.0)
+        self.assertEqual(report["step_counts"], [2, 2])
+        rt.reward_manager.step.assert_called_with(env_idx_list=[1])
+        env.reset(seeds=[0, 0], layout_ids=[2, 3])
+        self.assertEqual(rt.end_flag, [False, False])
+        self.assertEqual(env.score()["scores"], [0.0, 0.0])
+
+    def test_final_checks_win_over_provisional_reward_at_step_limit(self):
+        env = self._open_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        self.runtime.reward_manager.get_reward.side_effect = [[0, 0], [1, 0], [0, 1]]
+        env.take_action_chunk([[self.dual] * 2] * 2)
+        self.assertEqual(env.finish()["scores"], [0.0, 1.0])
+        self.assertEqual(self.runtime.reward_manager.get_reward.call_count, 3)
+
+    def test_owner_final_check_mid_trial_does_not_freeze_unsuccessful_slots(self):
+        env = self._open_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        self.assertEqual(env.score(final_check=True)["scores"], [0.0, 0.0])
+        self.runtime.reward_manager.get_reward.return_value = [1.0, 1.0]
+        env.take_action([self.dual] * 2)
+        self.assertEqual(env.score()["scores"], [1.0, 1.0])
+
+    def test_bad_later_chunk_action_rejected_before_motion(self):
+        env = self._open_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        for bad in ({"bad": {}}, {**self.dual, "right_ee": {"joint_state": [np.nan]}}):
+            with self.assertRaises(SandboxError) as error:
+                env.take_action_chunk([[self.dual, self.dual], [self.dual, bad]])
+            self.assertIs(error.exception.code, ErrorCode.INVALID_ACTION)
+            self.assertEqual(env.get_obs()["step_counts"], [0, 0])
+            self.controls.push.assert_not_called()
+
+    def test_gripper_interpolates_command_or_first_measurement_and_clamps_mimic(self):
+        rt = self.runtime
+        robot = rt.robot_manager.robot_list[0]
+        robot.ee_type = "gripper"
+        robot.gripper_scale = [0.0, 1.0]
+        robot.gripper_move = {"mimic": ["finger", -2.0, 0.1]}
+        rt.obs_manager.collect_interval = 10
+        rt.robot_manager.get_end_effector_real_val.return_value = {1: [0.0]}
+        for commanded, target in [(None, 1.0), (0.5, -0.2)]:
+            self.controls.get_last_commanded_gripper.return_value = commanded
+            seq = rt._build_control_seq({"ee_joint_state": {"position": [target, 0.0]}}, 1)
+            self.controls.get_last_commanded_gripper.assert_called_with(1, "ee_joint_state")
+            expected = np.clip(np.r_[np.linspace(commanded or 0.0, target, 10)[1:], target], 0.0, 1.0)
+            positions = np.array([frame["ee_joint_state"]["position"] for frame in seq])
+            np.testing.assert_allclose(positions[:, 0], expected)
+            np.testing.assert_allclose(positions[:, 1], -2.0 * expected + 0.1)
+        rt.robot_manager.get_end_effector_real_val.assert_called_once_with(robot, env_idx_list=[1])
+
+    def test_layout_inventory_matches_native_filename_filter_and_task_budget(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo, assets = Path(root), Path(root) / "external"
+            for name in ("env_cfg", "task"):
+                (repo / name).symlink_to(DEFAULT_ROBODOJO_ROOT / name, target_is_directory=True)
+            folder = assets / "Eval_Layout/RoboDojo/arx_x5/7"
+            folder.mkdir(parents=True)
+            for name in ("stack_bowls_01", "stack_bowls_45", "stack_bowls_bad", "stack_bowls_random_0"):
+                (folder / (name + ".json")).touch()
+            with RoboDojoEnv(repo_root=repo, native_evaluation=True, assets_root=assets) as env:
+                with self.assertRaisesRegex(ValueError, "ROBODOJO_ASSETS_ROOT"):
+                    env.evaluation_limits("stack_bowls", "arx_x5", 7)
+                (repo / "Assets").symlink_to(assets, target_is_directory=True)
+                self.assertEqual(env.evaluation_limits("stack_bowls", "arx_x5", 7), (25, 2))
+                self.assertEqual(env.evaluation_limits("align_blocks", "arx_x5", 7), (50, 0))
+                with self.assertRaises(FileNotFoundError):
+                    env.evaluation_limits("stack_bowls", "arx_x5", 8)
+
+    def _monitored_adapter(self):
+        env = self._open_adapter()
+        monitor = Mock()
+        monitor.is_fatal.return_value = False
+        monitor.get_broken_envs.return_value = set()
+        env._physx_monitor = monitor
+        env._native_evaluation = True
+        rt = self.runtime
+        rt.close = Mock()
+        rt.check_physics = env._check_physics
+        rt.robot_manager.get_real_endpose.return_value = {}
+        for robot in rt.robot_manager.robot_list:
+            robot.delta_matrix = np.eye(3)
+        return env, monitor
+
+    def test_physx_flags_active_slots_and_allows_retry_without_credit(self):
+        env, monitor = self._monitored_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, None])
+        rt = self.runtime
+        rt.close.assert_not_called()
+        monitor.get_broken_envs.return_value = {1, 9}
+        env.take_action([self.dual], env_ids=[0])
+        monitor.get_broken_envs.return_value = {0, 1, 9}
+        with link_session(env=env) as link:
+            with self.assertRaises(SandboxError) as error:
+                link.take_action([self.dual], env_ids=[0])
+            self.assertIs(error.exception.code, ErrorCode.SIMULATOR_CRASHED)
+        self.assertEqual(env.consume_physx_error(), {"physx_broken_envs": [0], "unstable_envs": [1]})
+        self.assertIsNone(env.consume_physx_error())
+        env.abort()
+        monitor.get_broken_envs.return_value = set()
+        env.reset(seeds=[0, 0], layout_ids=[2, 3])
+        rt.close.assert_called_once_with()
+        self.assertEqual(monitor.reset.call_count, 2)
+        self.assertEqual(env.get_obs()["step_counts"], [0, 0])
+        self.assertEqual(env.get_obs()["dones"], [False, False])
+
+    def test_mixed_fault_preserves_previously_excluded_layout(self):
+        env, monitor = self._monitored_adapter()
+        self.layout.check_layout_stability.return_value = (True, [0])
+        env.reset(seeds=[0, 0], layout_ids=[7, 8])
+        monitor.get_broken_envs.return_value = {0, 1}
+        with self.assertRaises(SandboxError) as error:
+            env.take_action([self.dual], env_ids=[1])
+        self.assertEqual(error.exception.details, {"physx_broken_envs": [1], "unstable_envs": [0]})
+        self.assertEqual(env.consume_physx_error(), error.exception.details)
+
+    def test_physx_fatal_beats_broken_slot_on_setup_error(self):
+        env, monitor = self._monitored_adapter()
+        monitor.is_fatal.return_value = True
+        monitor.get_broken_envs.return_value = {0}
+        self.runtime.reset = Mock(side_effect=RuntimeError("GPU gone"))
+        with self.assertRaises(SandboxError) as error:
+            env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        self.assertIs(error.exception.code, ErrorCode.SIMULATOR_CRASHED)
+        self.assertEqual(error.exception.details, {"physx_fatal": True})
+        self.assertEqual(env.consume_physx_error(), {"physx_fatal": True})
+        app = env._owned_app = Mock()
+        # The supervisor replaces the process, so touching Kit is unsafe.
+        env.close_session()
+        env.close()
+        self.runtime.close.assert_not_called()
+        app.close.assert_not_called()
+        monitor.restore_stdio.assert_called_once_with()
+        monitor.shutdown.assert_called_once_with()
+
+    def test_nonfinite_endpose_stops_before_reward_and_capture(self):
+        env, monitor = self._monitored_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        rt = self.runtime
+        rt.obs_manager.get_obs.reset_mock()
+        rt.robot_manager.get_real_endpose.return_value = {
+            0: np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            1: np.full(7, np.nan),
+        }
+        with self.assertRaises(SandboxError) as error:
+            env.take_action([self.dual, self.dual])
+        self.assertIs(error.exception.code, ErrorCode.SIMULATOR_CRASHED)
+        self.assertEqual(error.exception.details, {"physx_broken_envs": [1]})
+        monitor.add_broken_envs.assert_called_once_with({1})
+        rt.obs_manager.get_obs.assert_not_called()
+        rt.reward_manager.step.assert_not_called()
+
+    def test_nonfinite_initial_pose_stops_before_native_origin_conversion(self):
+        env, monitor = self._monitored_adapter()
+        rt = self.runtime
+        rt.robot_manager.get_real_endpose.return_value = {0: np.full(7, np.nan)}
+        with self.assertRaises(SandboxError) as error:
+            env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        self.assertEqual(error.exception.details, {"physx_broken_envs": [0]})
+        rt.robot_manager.set_origin_endpose.assert_not_called()
+        monitor.add_broken_envs.assert_called_once_with({0})
+
+    def test_bad_rotation_conversion_counts_as_broken_before_capture(self):
+        env, monitor = self._monitored_adapter()
+        env.reset(seeds=[0, 0], layout_ids=[0, 1])
+        rt = self.runtime
+        rt.robot_manager.get_real_endpose.return_value = {0: np.ones(7)}
+        rt.robot_manager.robot_list[0].delta_matrix = np.eye(4)
+        with self.assertRaises(SandboxError) as error:
+            env.take_action([self.dual, self.dual])
+        self.assertEqual(error.exception.details, {"physx_broken_envs": [0]})
+        monitor.add_broken_envs.assert_called_once_with({0})
+
+    def test_native_launcher_enables_camera_synchronization_and_restores_signal(self):
+        def launch(**kwargs):
+            self.assertEqual(kwargs["kit_args"], "--zero-delay")
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            return SimpleNamespace(app=Mock())
+
+        modules = {
+            "env.camera_manager.capture.render_sync": SimpleNamespace(zero_delay_kit_args=lambda: "--zero-delay"),
+            "isaaclab.app": SimpleNamespace(AppLauncher=launch),
+        }
+        handler = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, handler)
+        with patch.dict(sys.modules, modules), RoboDojoEnv(native_evaluation=True) as env:
+            env._ensure_isaac_app()
+            self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+
+    def test_native_evaluation_unsolved_ik_does_not_suppress_gripper(self):
+        rt = self.runtime
+        rt.native_evaluation = True
+        rt.reset_batch([0, 0], layout_ids=[0, 1])
+        rt.robot_manager.solve_ik.return_value = {"status": "Fail"}
+        rt.step_batch([{**self.action, "arm": {"ee_pose": np.zeros(7)}}], [1])
+        _, sequences = self.controls.push.call_args.args
+        self.assertNotIn("arm_joint_state", sequences[0][0])
+        self.assertEqual(sequences[0][0]["ee_joint_state"]["position"], [0.5])
 
     def test_all_failed_support_motions_yield_no_valid_trials(self):
         env = self._open_adapter()
