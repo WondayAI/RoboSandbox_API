@@ -711,6 +711,20 @@ def test_robodojo_real_submodule_discovery_and_batched_lifecycle() -> None:
     assert created[0].closed is True
 
 
+def test_robodojo_uses_native_scene_concurrency_when_num_envs_is_omitted() -> None:
+    created: list[_FakeNativeRoboDojoRuntime] = []
+
+    def factory(task_name: str, bundle: dict[str, Any], params: dict[str, Any]) -> _FakeNativeRoboDojoRuntime:
+        runtime = _FakeNativeRoboDojoRuntime(task_name, int(bundle["sim"]["scene"]["num_envs"]))
+        created.append(runtime)
+        return runtime
+
+    with RoboDojoEnv(native_factory=factory) as env:
+        session = env.create_session(tasks="align_blocks")
+        assert session["num_envs"] == env.capabilities()["max_slots"]
+        assert created[0].num_envs == env.capabilities()["max_slots"]
+
+
 def test_robodojo_routes_subset_and_reordered_env_ids() -> None:
     runtime = _FakeNativeRoboDojoRuntime("align_blocks", 2)
     with RoboDojoEnv(native_factory=lambda *_: runtime) as env:
@@ -757,6 +771,54 @@ def test_robodojo_action_validation_and_session_link_isolation() -> None:
         with pytest.raises(AttributeError):
             getattr(proxy, "_native_env")
         assert not hasattr(proxy, "finish")
+
+
+def test_robodojo_retires_successful_slots_before_validating_later_actions() -> None:
+    runtime = _FakeNativeRoboDojoRuntime("align_blocks", 2)
+    with RoboDojoEnv(native_factory=lambda *_: runtime) as env:
+        env.create_session(tasks="align_blocks", num_envs=2, max_steps=3)
+        env.reset(seeds=[0, 1])
+        env.take_action([_joint_action(), _joint_action()])
+        env.take_action([_joint_action(), _joint_action()])
+        assert runtime.steps == [2, 2]
+
+        zero_pose = _joint_action()
+        zero_pose["left_arm"] = {"ee_pose": [0.0] * 7}
+        before = list(runtime.steps)
+        result = env.take_action([zero_pose, _joint_action()])
+        assert runtime.steps == before
+        assert result["step_counts"] == [3, 3]
+        assert result["dones"] == [True, True]
+
+
+def test_robodojo_matches_native_cross_arm_and_float32_action_checks() -> None:
+    runtime = _FakeNativeRoboDojoRuntime("align_blocks", 2)
+    with RoboDojoEnv(native_factory=lambda *_: runtime) as env:
+        env.create_session(tasks="align_blocks", num_envs=2)
+        env.reset(seeds=[0, 1])
+        mixed = _joint_action()
+        mixed["right_arm"] = {"ee_pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]}
+        with pytest.raises(SandboxError, match="cannot mix"):
+            env.take_action([mixed, _joint_action()])
+        assert runtime.steps == [0, 0]
+
+        oversized = _joint_action()
+        oversized["left_arm"] = {"joint_state": [1e40] * 6}
+        with pytest.raises(SandboxError, match="float32"):
+            env.take_action([oversized, _joint_action()])
+        assert runtime.steps == [0, 0]
+
+
+def test_robodojo_action_chunk_preflights_every_frame() -> None:
+    runtime = _FakeNativeRoboDojoRuntime("align_blocks", 1)
+    with RoboDojoEnv(native_factory=lambda *_: runtime) as env:
+        env.create_session(tasks="align_blocks", num_envs=1)
+        env.reset(seeds=[0])
+        invalid = _joint_action()
+        invalid["left_arm"] = {"joint_state": [1e40] * 6}
+        with pytest.raises(SandboxError, match="float32"):
+            env.take_action_chunk([[_joint_action(), invalid]])
+        assert runtime.steps == [0]
 
 
 @pytest.mark.asyncio

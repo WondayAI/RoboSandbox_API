@@ -230,7 +230,10 @@ class RoboDojoRuntimeTests(unittest.TestCase):
             rt.reward_manager.get_reward.assert_called_with(final_check=False, env_idx_list=[0])
             link.take_action([self.dual], env_ids=[0])
             self.assertTrue(link.is_done)
-        self.assertEqual(self.controls.push.call_args.args[0], [0])
+        # Slot 0 was already successful on the first action.  The adapter now
+        # follows native ``end_flag`` semantics and retires it before the next
+        # policy command, so no second control sequence is pushed.
+        self.assertEqual(self.controls.push.call_args.args[0], [0, 1])
         report = env.finish()
         self.assertEqual(report["step_counts"], [2, 1])
         self.assertEqual(report["scores"], [1.0, 0.0])

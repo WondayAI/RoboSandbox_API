@@ -64,6 +64,81 @@ _DOC_NOTES = """\
 - The `base` frame is the origin of the slot's scene with world axes, and
   `robot_spec.base_link` is `env`. Poses and camera extrinsics use it, and
   extrinsics follow the OpenCV camera axes of `intrinsics`."""
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _has_non_real_numeric(value: Any) -> bool:
+    """Match RoboDojo's native rejection of booleans, strings and object arrays."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return any(_has_non_real_numeric(item) for item in value.flat)
+        return not (np.issubdtype(value.dtype, np.integer) or np.issubdtype(value.dtype, np.floating))
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_real_numeric(item) for item in value)
+    return True
+
+
+def _check_robodojo_action(
+    action: Any, action_spec: Mapping[str, Any]
+) -> dict[str, dict[str, np.ndarray]]:
+    """Apply the native RoboDojo action rules before any simulator mutation.
+
+    The shared Robot Data Format validator checks shapes and finite values. Native
+    RoboDojo additionally requires one control representation for every target arm,
+    rejects zero-norm pose quaternions, and converts command values through float32.
+    Keeping those checks here makes malformed action chunks fail before the first
+    physics step and prevents one arm from silently using a different mode.
+    """
+    if not isinstance(action, Mapping):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "an action maps parts to fields")
+
+    for part, fields in action.items():
+        if not isinstance(fields, Mapping):
+            raise SandboxError(ErrorCode.INVALID_ACTION, f"action/{part} must map fields to values")
+        for value in fields.values():
+            if _has_non_real_numeric(value):
+                raise SandboxError(
+                    ErrorCode.INVALID_ACTION,
+                    f"action/{part} contains a non-real numeric value",
+                )
+
+    arm_modes: set[str] = set()
+    for part, fields in action.items():
+        part_name = str(part)
+        if part_name == "arm" or part_name.endswith("_arm"):
+            if "joint_state" in fields:
+                arm_modes.add("joint_state")
+            if "ee_pose" in fields:
+                arm_modes.add("ee_pose")
+    if len(arm_modes) > 1:
+        raise SandboxError(
+            ErrorCode.INVALID_ACTION,
+            "RoboDojo actions cannot mix joint-state and end-effector pose controls across arms",
+        )
+
+    checked = check_action(action, action_spec)
+    for part, fields in checked.items():
+        for name, value in fields.items():
+            array = np.asarray(value, dtype=np.float64).reshape(-1)
+            if np.any(np.abs(array) > _FLOAT32_MAX):
+                raise SandboxError(
+                    ErrorCode.INVALID_ACTION,
+                    f"action/{part}/{name} exceeds the simulator float32 range",
+                )
+            if name == "ee_pose":
+                quat_norm = float(np.linalg.norm(array[3:7]))
+                if quat_norm <= 1e-6:
+                    raise SandboxError(
+                        ErrorCode.INVALID_ACTION,
+                        f"action/{part}/{name} quaternion must have non-zero norm",
+                    )
+    return checked
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -634,6 +709,10 @@ class RoboDojoEnv(BaseEnv):
         self._step_counts: list[int] = []
         self._dones: list[bool] = []
         self._invalid_env_ids: set[int] = set()
+        # Native RoboDojo's ``end_flag`` retires a successful slot from control
+        # immediately.  Keep it separate from the public ``dones`` flags because
+        # fixed-length exam sessions may intentionally hide early termination.
+        self._terminal_ids: set[int] = set()
         self._successes: list[bool] = []
         self._prev_progress: list[float] = []
         self._obs_lock = threading.Lock()
@@ -813,11 +892,15 @@ class RoboDojoEnv(BaseEnv):
         if self._owned_app is not None:
             return self._owned_app
         from isaaclab.app import AppLauncher
+        from env.camera_manager.capture.render_sync import zero_delay_kit_args
 
+        kit_args = "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
+        kit_args = f"{kit_args} {zero_delay_kit_args()}"
         launcher = AppLauncher(
             headless=self._headless,
             enable_cameras=True,
             device=f"cuda:{self._device_id}",
+            kit_args=kit_args,
         )
         self._owned_app = launcher.app
         return self._owned_app
@@ -826,7 +909,29 @@ class RoboDojoEnv(BaseEnv):
         native = self._native_env
         self._native_env = None
         if native is not None and callable(getattr(native, "close", None)):
-            native.close()
+            try:
+                native.close()
+            except SandboxError:
+                raise
+            except Exception as exc:
+                raise SandboxError(
+                    ErrorCode.SIMULATOR_CRASHED,
+                    f"RoboDojo native environment close failed: {exc}",
+                    details={"operation": "close", "exception": type(exc).__name__},
+                ) from exc
+
+    def _native_call(self, operation: str, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Convert unexpected native runtime failures into retryable simulator errors."""
+        try:
+            return method(*args, **kwargs)
+        except SandboxError:
+            raise
+        except Exception as exc:
+            raise SandboxError(
+                ErrorCode.SIMULATOR_CRASHED,
+                f"RoboDojo native {operation} failed: {exc}",
+                details={"operation": operation, "exception": type(exc).__name__},
+            ) from exc
 
     # ------------------------------------------------------------------
     # BaseEnv hooks
@@ -932,7 +1037,10 @@ class RoboDojoEnv(BaseEnv):
                 )
             return str(tasks[0]), len(tasks)
         name = str(tasks or params["task_name"])
-        num_envs = int(params.get("num_envs") or 1)
+        # Native ``eval_policy.sh`` reads scene.num_envs when the caller does not
+        # override it.  Preserve that concurrency instead of silently collapsing
+        # a RoboDojo batch to one slot.
+        num_envs = int(params["num_envs"]) if params.get("num_envs") is not None else self._max_slots
         return name, num_envs
 
     def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -973,6 +1081,7 @@ class RoboDojoEnv(BaseEnv):
         self._step_counts = [0] * num_envs
         self._dones = [False] * num_envs
         self._invalid_env_ids.clear()
+        self._terminal_ids.clear()
         self._successes = [False] * num_envs
         self._prev_progress = [0.0] * num_envs
         with self._obs_lock:
@@ -1048,9 +1157,12 @@ class RoboDojoEnv(BaseEnv):
                 f"expected {self._num_envs} layout_ids, got {len(layout_ids)}",
             )
 
-        raw_obs_list = self._native_env.reset_batch(seeds, layout_ids=layout_ids)
+        raw_obs_list = self._native_call(
+            "reset_batch", self._native_env.reset_batch, seeds, layout_ids=layout_ids
+        )
         self._invalid_env_ids = {i for i, layout_id in enumerate(layout_ids or ()) if layout_id is None}
         self._invalid_env_ids.update(getattr(self._native_env, "unstable_envs", ()))
+        self._terminal_ids = set(self._invalid_env_ids)
         self._step_counts = [0] * self._num_envs
         self._dones = [idx in self._invalid_env_ids for idx in full_ids]
         self._successes = [False] * self._num_envs
@@ -1108,18 +1220,27 @@ class RoboDojoEnv(BaseEnv):
 
         active_ids: list[int] = []
         active_actions: list[dict[str, dict[str, np.ndarray]]] = []
+        retired_ids: list[int] = []
         for idx, raw_act in zip(ids, actions):
+            # Match native ``end_flag`` handling.  A successful slot is retired
+            # even when the public fixed-length grant keeps ``dones`` false.
+            # Skipping validation here also prevents a later malformed policy
+            # action for a finished slot from aborting the whole batch.
             if self._dones[idx] or self.is_cancel_requested(idx):
                 continue
-            active_actions.append(check_action(raw_act, self._action_spec))
+            if idx in self._terminal_ids:
+                retired_ids.append(idx)
+                continue
+            active_actions.append(_check_robodojo_action(raw_act, self._action_spec))
             active_ids.append(idx)
 
         if active_ids:
             action_ns = time.time_ns()
-            raw_obs_list, raw_rewards, raw_progress = self._native_env.step_batch(
-                active_actions, active_ids
+            raw_obs_list, raw_rewards, raw_progress = self._native_call(
+                "step_batch", self._native_env.step_batch, active_actions, active_ids
             )
             self._invalid_env_ids.update(getattr(self._native_env, "unstable_envs", ()))
+            self._terminal_ids.update(self._invalid_env_ids)
             obs_list = [
                 self._observation(raw, action_ns if i in active_ids else None)
                 for i, raw in enumerate(raw_obs_list)
@@ -1130,6 +1251,16 @@ class RoboDojoEnv(BaseEnv):
                 obs_list = list(self._obs_snapshot[0]) if self._obs_snapshot is not None else []
             raw_rewards = [1.0 if s else 0.0 for s in self._successes]
             raw_progress = list(self._prev_progress)
+
+        # Fixed-length exam grants still advance their public clock after native
+        # ``end_flag`` retirement.  No simulator command is sent, but the slot
+        # reaches its declared limit and becomes done at the same time as an
+        # ordinary slot would.  This keeps public scheduling deterministic while
+        # ensuring the retired state cannot be changed by later actions.
+        for idx in retired_ids:
+            self._step_counts[idx] += 1
+            if self._step_counts[idx] >= self._max_steps:
+                self._dones[idx] = True
 
         compact_r = len(raw_rewards) == len(active_ids) and len(raw_rewards) != self._num_envs
         compact_p = (
@@ -1142,6 +1273,7 @@ class RoboDojoEnv(BaseEnv):
             # The step ran, but its support-arm outcome invalidated this trial.
             if idx in self._invalid_env_ids:
                 self._dones[idx] = True
+                self._terminal_ids.add(idx)
                 self._successes[idx] = False
                 self._prev_progress[idx] = 0.0
                 continue
@@ -1154,6 +1286,9 @@ class RoboDojoEnv(BaseEnv):
             )
             if goal_ok:
                 self._successes[idx] = True
+                # Freeze native scoring at the first successful frame and stop
+                # sending commands to this slot on subsequent calls.
+                self._terminal_ids.add(idx)
             at_limit = self._step_counts[idx] >= self._max_steps
             # Success is latched. An eval slot keeps running until its step limit.
             self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
@@ -1188,6 +1323,15 @@ class RoboDojoEnv(BaseEnv):
         chunk_len = len(action_chunks[0])
         if chunk_len < 1 or any(len(c) != chunk_len for c in action_chunks):
             raise SandboxError(ErrorCode.INVALID_ACTION, "all per-env chunks must share chunk_len >= 1")
+        # Validate the complete block before the first physics step.  This
+        # mirrors RoboDojo's native action conversion and prevents a malformed
+        # second frame from leaving a partially executed chunk behind.  Slots
+        # already retired by ``end_flag`` are intentionally skipped.
+        for idx, chunk in zip(ids, action_chunks, strict=True):
+            if self._dones[idx] or idx in self._terminal_ids:
+                continue
+            for raw_act in chunk:
+                _check_robodojo_action(raw_act, self._action_spec)
         before = list(self._step_counts)
         last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
@@ -1200,7 +1344,7 @@ class RoboDojoEnv(BaseEnv):
                 ):
                     cancelled = True
                 if all(
-                    self._dones[i] or self.is_cancel_requested(i)
+                    self._dones[i] or i in self._terminal_ids or self.is_cancel_requested(i)
                     for i in ids
                 ):
                     break
@@ -1243,7 +1387,9 @@ class RoboDojoEnv(BaseEnv):
         ids = list(range(self._num_envs)) if env_ids is None else list(env_ids)
         eval_ids = sorted(i for i in ids if i not in self._invalid_env_ids)
         if final_check and eval_ids and callable(getattr(self._native_env, "evaluate_final", None)):
-            raw_rewards, raw_scores = self._native_env.evaluate_final(eval_ids)
+            raw_rewards, raw_scores = self._native_call(
+                "evaluate_final", self._native_env.evaluate_final, eval_ids
+            )
             compact_r = len(raw_rewards) == len(eval_ids) and len(raw_rewards) != self._num_envs
             compact_s = (
                 raw_scores is not None
@@ -1252,9 +1398,12 @@ class RoboDojoEnv(BaseEnv):
             )
             for pos, i in enumerate(eval_ids):
                 reward_val = raw_rewards[pos] if compact_r else raw_rewards[i]
-                if reward_val > 1.0 - 1e-3:
+                # A retired slot has a latched native end_flag.  Keep its score
+                # unchanged even if a later final-check frame reports something
+                # different, while still allowing native finalization to run.
+                if i not in self._terminal_ids and reward_val > 1.0 - 1e-3:
                     self._successes[i] = True
-                if raw_scores is not None:
+                if raw_scores is not None and i not in self._terminal_ids:
                     self._prev_progress[i] = float(raw_scores[pos] if compact_s else raw_scores[i])
         scores = [1.0 if self._successes[i] else float(self._prev_progress[i]) for i in ids]
         return {
