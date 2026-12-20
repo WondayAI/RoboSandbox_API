@@ -12,10 +12,14 @@ Design rules:
 - Declares capabilities honestly: single-task homogeneous batches (up to
   ``max_slots``), full-batch reset (no partial single-slot reset or heterogeneous
   multi-task Stage).
+- Speaks Robot Data Format v2.0: native ``ObsManager`` frames are converted by
+  :func:`robodojo_obs_to_v2`, and actions are nested ``{part: {field: value}}``
+  mappings checked against the session's ``action_spec``.
 """
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import os
@@ -30,20 +34,36 @@ from typing import Any
 import numpy as np
 import yaml
 
-from adapters._observations import robot_observation_schema
+from adapters._arm_specs import ACTION_TYPES, Arm, action_spec, arm_parts, robot_spec, state_spec
+from adapters._poses import pose_matrix
 from robosandbox_api import (
-    ActionFieldSpec,
-    ActionSchema,
+    DATA_FORMAT_VERSION,
     ActionType,
     BaseEnv,
     PROTOCOL_VERSION,
     ErrorCode,
+    RobotDescription,
     SandboxError,
-    build_action_schema,
+    TaskSpec,
+    check_action,
     encode_rgb_jpeg,
+    parse_urdf,
+    render_doc,
 )
 
 DEFAULT_ROBODOJO_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "RoboDojo"
+# Parts of the native ``{part}_joint_state`` keys of the one or two target arms.
+_NATIVE_JOINT_PARTS = frozenset({"arm", "ee", "left_arm", "left_ee", "right_arm", "right_ee"})
+_NATIVE_POSE_PARTS = {"ee_pose": "arm", "left_ee_pose": "left_arm", "right_ee_pose": "right_arm"}
+_DOC_NOTES = """\
+- Every reset restarts all slots together.
+- In `ee` mode each target pose is solved with inverse kinematics. When no
+  solution exists, the arm keeps its previous joint target and the end effector
+  still moves.
+- `state/{ee}/joint_state` reports the last commanded end-effector target.
+- The `base` frame is the origin of the slot's scene with world axes, and
+  `robot_spec.base_link` is `env`. Poses and camera extrinsics use it, and
+  extrinsics follow the OpenCV camera axes of `intrinsics`."""
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -76,204 +96,122 @@ def _push_cwd(directory: Path):
         os.chdir(prev)
 
 
-def _expected_action_schema(
-    action_type: str, robot_dims: Mapping[str, Any]
-) -> dict[str, int]:
-    arm_dims = [int(d) for d in robot_dims["arm_dim"]]
-    ee_dims = [int(d) for d in robot_dims["ee_dim"]]
-    if len(arm_dims) != len(ee_dims) or len(arm_dims) not in (1, 2):
-        raise ValueError(f"Unsupported robot_dims: {robot_dims!r}")
-    eff_arm_dims = [7] * len(arm_dims) if action_type == "ee" else arm_dims
-
-    if len(arm_dims) == 1:
-        arm_keys = ["arm_joint_state"] if action_type == "joint" else ["ee_pose"]
-        ee_keys = ["ee_joint_state"]
-    else:
-        arm_keys = (
-            ["left_arm_joint_state", "right_arm_joint_state"]
-            if action_type == "joint"
-            else ["left_ee_pose", "right_ee_pose"]
-        )
-        ee_keys = ["left_ee_joint_state", "right_ee_joint_state"]
-
-    schema: dict[str, int] = {}
-    for ak, ek, ad, ed in zip(arm_keys, ee_keys, eff_arm_dims, ee_dims):
-        schema[ak] = ad
-        schema[ek] = ed
-    return schema
+def _to_numpy(value: Any) -> np.ndarray:
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().numpy()
+    return np.asarray(value, dtype=np.float64)
 
 
-def _build_robodojo_action_schema(
-    action_type: ActionType, robot_dims: Mapping[str, Any]
-) -> ActionSchema:
-    keys = _expected_action_schema(action_type, robot_dims)
-    fields: dict[str, ActionFieldSpec] = {}
-    for key, dim in keys.items():
-        if key.endswith("ee_pose"):
-            fields[key] = {
-                "dim": dim,
-                "dtype": "float64",
-                "semantic": "ee_pose",
-                "representation": "xyz_wxyz",
-                "unit": "m+quat_wxyz",
-                # World axes, with each parallel environment's origin subtracted.
-                "frame": "env_origin",
-            }
-        elif key.endswith("ee_joint_state"):
-            fields[key] = {
-                "dim": dim,
-                "dtype": "float64",
-                "semantic": "gripper",
-                "representation": "scalar" if dim == 1 else "joint_angles",
-                "unit": "normalized",
-                "bounds": [0.0, 1.0],
-            }
-        else:
-            fields[key] = {
-                "dim": dim,
-                "dtype": "float64",
-                "semantic": "joint_position",
-                "representation": "joint_angles",
-                "unit": "rad",
-            }
-    return build_action_schema(
-        action_type, keys, fields=fields, accepts_flat_vector=True
-    )
-
-
-def normalize_robodojo_action(
-    action: Any,
-    *,
-    action_type: str,
-    robot_dims: Mapping[str, Any],
-) -> dict[str, np.ndarray]:
-    """Validate and normalize a dict or flat 1D vector into a RoboDojo action dict."""
-    if action is None:
-        raise SandboxError(ErrorCode.INVALID_ACTION, "active slot received None action")
-
-    schema = _expected_action_schema(action_type, robot_dims)
-    if isinstance(action, Mapping):
-        missing = [k for k in schema if k not in action]
-        extra = [k for k in action if k not in schema]
-        if missing:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION,
-                f"RoboDojo {action_type!r} action dict missing keys: {missing}",
-            )
-        if extra:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION,
-                f"RoboDojo {action_type!r} action dict has unexpected keys: {extra}",
-            )
-        normalized: dict[str, np.ndarray] = {}
-        for key, dim in schema.items():
-            raw = action[key]
-            arr = np.asarray(raw, dtype=np.float64).reshape(-1)
-            if arr.shape != (dim,):
-                raise SandboxError(
-                    ErrorCode.INVALID_ACTION,
-                    f"action[{key!r}] expected dim {dim}, got shape {arr.shape}",
-                )
-            if not np.isfinite(arr).all():
-                raise SandboxError(
-                    ErrorCode.INVALID_ACTION, f"action[{key!r}] contains NaN/Inf"
-                )
-            normalized[key] = arr
-        return normalized
-
-    flat = np.asarray(action, dtype=np.float64).reshape(-1)
-    total_dim = sum(schema.values())
-    if flat.shape != (total_dim,):
-        raise SandboxError(
-            ErrorCode.INVALID_ACTION,
-            f"flat {action_type!r} action expected dim {total_dim}, got shape {flat.shape}",
-        )
-    if not np.isfinite(flat).all():
-        raise SandboxError(ErrorCode.INVALID_ACTION, "flat action contains NaN/Inf")
-
-    unpacked: dict[str, np.ndarray] = {}
-    offset = 0
-    for key, dim in schema.items():
-        unpacked[key] = flat[offset : offset + dim].copy()
-        offset += dim
-    return unpacked
-
-
-def _pick_first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            return mapping[key]
+def _native_state_path(key: str) -> tuple[str, str] | None:
+    """Map a native ``ObsManager`` state key to ``(part, field)``; ``None`` for other robots."""
+    if key in _NATIVE_POSE_PARTS:
+        return _NATIVE_POSE_PARTS[key], "ee_pose"
+    part = key.removesuffix("_joint_state")
+    if part != key and part in _NATIVE_JOINT_PARTS:
+        return part, "joint_state"
     return None
 
 
-def robodojo_obs_to_v1(
+def _names(value: Any) -> tuple[str, ...]:
+    """A flat list of names from a robot config, or ``()`` for any other layout."""
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        return tuple(value)
+    return ()
+
+
+def _color(value: Any, image_encoding: str, jpeg_quality: int) -> np.ndarray | bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    rgb = np.ascontiguousarray(np.asarray(value, dtype=np.uint8))
+    return encode_rgb_jpeg(rgb, quality=jpeg_quality) if image_encoding == "jpeg" else rgb
+
+
+def robodojo_obs_to_v2(
     raw_obs: Mapping[str, Any],
     *,
-    env_idx: int,
     task_name: str,
-    step: int,
     image_encoding: str = "raw",
     jpeg_quality: int = 95,
     include_depth: bool = False,
     include_calibration: bool = False,
+    physics_dt_s: float | None = None,
+    action_timestamp_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Normalize a native RoboDojo ``ObsManager`` frame into Observation v1.0."""
-    ts_ns = time.time_ns()
-    raw_vision = raw_obs.get("vision") or {}
-    vision: dict[str, dict[str, Any]] = {}
-    for cam_name, cam_data in raw_vision.items():
-        if not isinstance(cam_data, Mapping) or "color" not in cam_data:
-            continue
-        color_val = cam_data["color"]
-        if isinstance(color_val, (bytes, bytearray, memoryview)):
-            color: Any = bytes(color_val)
-        else:
-            rgb = np.ascontiguousarray(np.asarray(color_val, dtype=np.uint8))
-            color = encode_rgb_jpeg(rgb, quality=jpeg_quality) if image_encoding == "jpeg" else rgb
-        cam_entry: dict[str, Any] = {
-            "color": color,
-            "depth": (
-                np.asarray(cam_data["depth"])
-                if include_depth and cam_data.get("depth") is not None
-                else None
-            ),
-        }
-        if include_calibration:
-            intr = _pick_first_present(cam_data, ("intrinsics", "intrinsic_matrix", "intrinsic_cv"))
-            if intr is not None:
-                cam_entry["intrinsics"] = np.asarray(intr, dtype=np.float32)
-            extr = _pick_first_present(
-                cam_data,
-                ("extrinsics", "extrinsic_matrix", "extrinsics_matrix", "extrinsic_cv"),
-            )
-            if extr is not None:
-                cam_entry["extrinsics"] = np.asarray(extr, dtype=np.float32)
-            if cam_data.get("distortion") is not None:
-                cam_entry["distortion"] = np.asarray(cam_data["distortion"], dtype=np.float32)
-            cam_entry["timestamp_ns"] = ts_ns
-        vision[str(cam_name)] = cam_entry
+    """Convert one native ``ObsManager`` frame into Robot Data Format v2.0.
 
-    raw_state = raw_obs.get("state") or {}
-    state = {
-        str(k): np.asarray(v, dtype=np.float32)
-        if isinstance(v, (np.ndarray, list, tuple))
-        else v
-        for k, v in raw_state.items()
-    }
+    Native ``{arm}_joint_state``, ``{side}_ee_pose`` and ``{ee}_joint_state`` become
+    ``state/{arm}/joint_state``, ``state/{arm}/ee_pose`` and ``state/{ee}/joint_state``.
+    Camera ``intrinsic_matrix`` and ``extrinsic_matrix`` become ``intrinsics`` and
+    ``extrinsics``. The native runtime has already expressed extrinsics from the
+    slot's scene origin, which the adapter declares as the ``base`` frame.
+    ``sim_step`` counts physics steps since the last reset.
+    """
+    now = time.time_ns()
+    vision: dict[str, dict[str, Any]] = {}
+    for name, cam in (raw_obs.get("vision") or {}).items():
+        if not isinstance(cam, Mapping) or cam.get("color") is None:
+            continue
+        frame: dict[str, Any] = {
+            "timestamp_ns": now,
+            "color": _color(cam["color"], image_encoding, jpeg_quality),
+        }
+        if include_depth:
+            for key in ("depth", "approximate_depth"):
+                if cam.get(key) is not None:
+                    frame[key] = np.asarray(cam[key])
+        if include_calibration:
+            for native, key in (("intrinsic_matrix", "intrinsics"), ("extrinsic_matrix", "extrinsics")):
+                if cam.get(native) is not None:
+                    frame[key] = np.asarray(cam[native], dtype=np.float64)
+        vision[str(name)] = frame
+
+    state: dict[str, dict[str, Any]] = {}
+    for key, value in (raw_obs.get("state") or {}).items():
+        path = _native_state_path(str(key))
+        if path is not None and value is not None:
+            state.setdefault(path[0], {})[path[1]] = np.asarray(value, dtype=np.float64).reshape(-1)
+
+    time_info: dict[str, Any] = {"timestamp_ns": now}
+    if action_timestamp_ns is not None:
+        time_info["action_timestamp_ns"] = int(action_timestamp_ns)
+    if raw_obs.get("sim_step") is not None:
+        time_info["sim_step"] = int(raw_obs["sim_step"])
+        if physics_dt_s:
+            time_info["sim_time_s"] = time_info["sim_step"] * float(physics_dt_s)
 
     obs: dict[str, Any] = {
-        "data_format_version": "v1.0",
-        "env_idx": int(env_idx),
-        "task_name": task_name,
-        "step": int(step),
-        "timestamp_ns": ts_ns,
+        "data_format_version": DATA_FORMAT_VERSION,
         "instruction": str(raw_obs.get("instruction") or task_name.replace("_", " ")),
+        "time": time_info,
         "vision": vision,
         "state": state,
     }
-    if isinstance(raw_obs.get("extra_info"), Mapping):
-        obs["extra_info"] = dict(raw_obs["extra_info"])
+    if isinstance(raw_obs.get("extra_info"), Mapping) and raw_obs["extra_info"]:
+        obs["extensions"] = dict(raw_obs["extra_info"])
     return obs
+
+
+def _camera_resolutions(template: Path) -> dict[str, list[int]]:
+    """Read ``[H, W, 3]`` per camera template from RoboDojo's camera template file.
+
+    The file holds dict literals such as ``GEMINI_345LG = {"resolution": (640, 480)}``.
+    RoboDojo names each template after its camera type in upper case.
+    """
+    shapes: dict[str, list[int]] = {}
+    if not template.is_file():
+        return shapes
+    for node in ast.parse(template.read_text(encoding="utf-8")).body:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        try:
+            value = ast.literal_eval(node.value)
+        except ValueError:
+            continue
+        if isinstance(target, ast.Name) and isinstance(value, dict) and "resolution" in value:
+            width, height = (int(v) for v in value["resolution"])
+            shapes[target.id] = [height, width, 3]
+    return shapes
 
 
 def _native_env_cfg(bundle: dict[str, Any], task_name: str) -> Any:
@@ -281,7 +219,9 @@ def _native_env_cfg(bundle: dict[str, Any], task_name: str) -> Any:
 
     Per-task scene, camera and robot overrides, randomization switches and the
     camera capture frequency are resolved by RoboDojo itself, so the runtime
-    sees the same configuration as a native evaluation.
+    sees the same configuration as a native evaluation. The bundled camera
+    configs capture color only, so a depth request also attaches the
+    ``distance_to_image_plane`` annotator that ``ObsManager`` reads depth from.
     """
     from omegaconf import OmegaConf
     from utils.pipeline_utils import process_config, process_randomization
@@ -294,6 +234,14 @@ def _native_env_cfg(bundle: dict[str, Any], task_name: str) -> Any:
         env_cfg.eval_cfg.observation.get("collect_freq", 0),
         force_add=True,
     )
+    if env_cfg.eval_cfg.observation.vision.get("depth", False):
+        for camera in env_cfg.camera.get("annotator") or {}:
+            OmegaConf.update(
+                env_cfg,
+                f"camera.annotator.{camera}.distance_to_image_plane_capture",
+                {"type": "distance_to_image_plane", "device": "cpu"},
+                force_add=True,
+            )
     return env_cfg
 
 
@@ -316,6 +264,8 @@ def _build_native_robodojo_runtime(
             self.task_name = resolved_name
             self._config_name = str(config.eval_cfg.get("config_name", "arx_x5"))
             self._seed_managers: dict[int, Any] = {}
+            # Physics steps since the last reset. Every slot shares the scene clock.
+            self._sandbox_physics_steps = 0
             obs_cfg = copy.deepcopy(dict(config.eval_cfg.get("observation", {})))
             self.obs_manager = ObsManager(
                 obs_config=obs_cfg,
@@ -434,9 +384,38 @@ def _build_native_robodojo_runtime(
                 self.contact_monitor.clear_buffers()
             for _ in range(10):
                 self.render()
+            self._sandbox_physics_steps = 0
+            return self._frames()
+
+        def _frames(self) -> list[dict[str, Any]]:
+            """Capture every slot with scene-origin camera poses and the physics step count."""
             self.obs_manager.render_for_capture()
             raw = self.obs_manager.get_obs(env_idx_list=list(range(self.num_envs)))
-            return [copy.deepcopy(raw[i]) for i in range(self.num_envs)]
+            frames = []
+            for env_idx in range(self.num_envs):
+                frame = copy.deepcopy(raw[env_idx])
+                frame["sim_step"] = self._sandbox_physics_steps
+                if self.obs_manager.collect_extrinsic_matrix:
+                    self._env_frame_extrinsics(env_idx, frame.get("vision") or {})
+                frames.append(frame)
+            return frames
+
+        def _env_frame_extrinsics(self, env_idx: int, vision: dict[str, Any]) -> None:
+            # ObsManager reports each camera's parent xform in world coordinates.
+            # Report the camera itself from the slot's scene origin, the declared base
+            # frame, with the OpenCV axes that the intrinsics assume (Isaac Sim calls
+            # them "ros" axes).
+            origin = _to_numpy(self.scene_manager.env_origins[env_idx]).reshape(-1)[:3]
+            cameras = self.camera_manager.cameras[env_idx]
+            for cam_id, name in enumerate(self.camera_manager.camera_names[env_idx]):
+                frame = vision.get(name)
+                if isinstance(frame, dict) and "extrinsic_matrix" in frame:
+                    position, quat = cameras[cam_id].get_world_pose(camera_axes="ros")
+                    frame["extrinsic_matrix"] = pose_matrix(
+                        np.concatenate(
+                            [_to_numpy(position).reshape(3) - origin, _to_numpy(quat).reshape(4)]
+                        )
+                    )
 
         def _build_control_seq(self, control_info: dict[str, Any], env_idx: int) -> list[dict[str, Any]]:
             steps = int(self.obs_manager.collect_interval)
@@ -461,33 +440,34 @@ def _build_native_robodojo_runtime(
             return seq
 
         def step_batch(
-            self, action_dicts: list[dict[str, np.ndarray]], active_ids: list[int], action_type: str
+            self, actions: list[dict[str, dict[str, np.ndarray]]], active_ids: list[int], action_type: str
         ) -> tuple[list[dict[str, Any]], list[float], list[float] | None]:
+            """Apply checked v2.0 actions. Target arms are named like their v2.0 parts."""
             control_seqs = []
-            for act, env_idx in zip(action_dicts, active_ids):
+            for act, env_idx in zip(actions, active_ids):
                 ctrl: dict[str, Any] = {}
                 for robot in self.robot_manager.robot_list:
                     if robot.type != "target":
                         continue
                     arm_key = self.robot_manager.process_name(robot.arm_name)
                     ee_key = self.robot_manager.process_name(robot.gripper_name)
+                    arm, ee = act[robot.arm_name], act[robot.gripper_name]
                     if action_type == "joint":
-                        ctrl[arm_key] = {"position": act[arm_key]}
+                        ctrl[arm_key] = {"position": arm["joint_state"]}
                     else:
-                        pose_key = f"{robot.arm_name.split('_')[0]}_ee_pose"
                         ik = self.robot_manager.solve_ik(
-                            target_pose=act[pose_key], env_idx=env_idx, robot=robot
+                            target_pose=arm["ee_pose"], env_idx=env_idx, robot=robot
                         )
                         if ik["status"] == "Success":
                             ctrl[arm_key] = {"position": ik["joint_value"]}
                     if robot.ee_type == "gripper":
-                        val = float(np.clip(act[ee_key][0], 0.0, 1.0))
+                        val = float(np.clip(ee["joint_state"][0], 0.0, 1.0))
                         lo, hi = robot.gripper_scale[0], robot.gripper_scale[1]
                         scaled = val * (hi - lo) + lo if robot.gripper_move["sign"] == 1 else (1.0 - val) * (hi - lo) + lo
                         mimic = scaled * robot.gripper_move["mimic"][1] + robot.gripper_move["mimic"][2]
                         ctrl[ee_key] = {"position": [scaled, mimic]}
                     elif robot.ee_type == "hand":
-                        ctrl[ee_key] = {"position": act[ee_key]}
+                        ctrl[ee_key] = {"position": ee["joint_state"]}
                 control_seqs.append(self._build_control_seq(ctrl, env_idx))
 
             with self.reward_action_context(active_ids):
@@ -499,6 +479,7 @@ def _build_native_robodojo_runtime(
                         for _ in range(decimation):
                             super().step(meta_control_list=meta_control_list)
                             self.sim_step(render=False)
+                            self._sandbox_physics_steps += 1
                 if active_ids:
                     self.reward_manager.step(env_idx_list=active_ids)
 
@@ -508,9 +489,7 @@ def _build_native_robodojo_runtime(
                 if hasattr(self.reward_manager, "get_score")
                 else None
             )
-            self.obs_manager.render_for_capture()
-            raw = self.obs_manager.get_obs(env_idx_list=list(range(self.num_envs)))
-            obs_list = [copy.deepcopy(raw[i]) for i in range(self.num_envs)]
+            obs_list = self._frames()
             return obs_list, [float(r) for r in rewards], ([float(s) / 100.0 for s in scores] if scores is not None else None)
 
         def evaluate_final(self, env_ids: list[int]) -> tuple[list[float], list[float] | None]:
@@ -564,15 +543,17 @@ class RoboDojoEnv(BaseEnv):
         self._robot_info = _load_json(self._repo_root / "env_cfg" / "robot" / "_robot_info.json")
         sim_cfg = _load_yaml(self._repo_root / "env_cfg" / "sim" / "sim_config.yml")
         self._max_slots = int(sim_cfg.get("scene", {}).get("num_envs", 10))
-        self._sim_dt = float(sim_cfg.get("dt", 0.004))
+        self._camera_shapes = _camera_resolutions(self._repo_root / "env_cfg" / "camera" / "template.py")
+        self._embodiments: dict[str, dict[str, Any] | None] = {}
 
         # Privileged native Isaac/PhysX runtime & episode state (never exposed publicly).
         self._native_env: Any = None
         self._task_name: str = ""
         self._env_cfg_type: str = self._default_env_cfg_type
-        self._robot_dims: dict[str, Any] = {}
         self._num_envs: int = 1
-        self._action_type: str = "joint"
+        self._action_type: ActionType = "joint"
+        self._action_spec: dict[str, Any] = {}
+        self._physics_dt: float | None = None
         self._reward_mode: str = "progress_delta"
         self._image_encoding: str = "raw"
         self._jpeg_quality: int = 95
@@ -633,6 +614,111 @@ class RoboDojoEnv(BaseEnv):
         }
         return bundle, robot_dims
 
+    def _embodiment(self, robot_name: str) -> dict[str, Any] | None:
+        """The robot's ``robot_config.yml`` from the assets, or ``None`` when absent."""
+        if robot_name not in self._embodiments:
+            path = self._assets_root / "Robots" / robot_name / "robot_config.yml"
+            self._embodiments[robot_name] = _load_yaml(path) if path.is_file() else None
+        return self._embodiments[robot_name]
+
+    def _targets(self, robots_cfg: Mapping[str, Any]) -> list[tuple[str, dict[str, Any] | None]]:
+        """``(robot_name, embodiment config)`` of each controlled arm in RoboDojo's order.
+
+        A coupled entry drives two arms from one config, so its arms stay unnamed.
+        """
+        targets: list[tuple[str, dict[str, Any] | None]] = []
+        for cfg in robots_cfg.get("robots") or []:
+            if cfg.get("type", "target") != "target":
+                continue
+            name = str(cfg["robot_name"])
+            if cfg.get("coupled", False):
+                targets += [(name, None), (name, None)]
+            else:
+                targets.append((name, self._embodiment(name)))
+        return targets
+
+    @staticmethod
+    def _arms(targets: list[tuple[str, dict[str, Any] | None]], robot_dims: Mapping[str, Any]) -> list[Arm]:
+        arm_dims = [int(d) for d in robot_dims["arm_dim"]]
+        ee_dims = [int(d) for d in robot_dims["ee_dim"]]
+        if len(arm_dims) != len(ee_dims) or len(targets) != len(arm_dims):
+            raise SandboxError(
+                ErrorCode.UNSUPPORTED_OPERATION,
+                f"robot dims {robot_dims!r} do not match {len(targets)} target arms",
+            )
+        if len(arm_dims) not in (1, 2):
+            raise SandboxError(
+                ErrorCode.UNSUPPORTED_OPERATION,
+                f"Robot Data Format v2.0 names one or two arms; this robot has {len(arm_dims)}",
+            )
+        arms = []
+        for (arm, ee), (_, embodiment), dof, ee_dof in zip(
+            arm_parts(len(arm_dims)), targets, arm_dims, ee_dims
+        ):
+            cfg = embodiment or {}
+            arms.append(
+                Arm(
+                    arm=arm,
+                    ee=ee,
+                    dof=dof,
+                    ee_dof=ee_dof,
+                    joint_names=_names(cfg.get("arm_joints_name")),
+                    ee_joint_names=_names(cfg.get("gripper_joints_name")),
+                    # RoboDojo's robot classes default the base link to ``base_link``.
+                    base_link=str(cfg.get("base_link", "base_link")) if cfg else "",
+                    ee_link=str(cfg.get("ee_link") or ""),
+                )
+            )
+        return arms
+
+    @staticmethod
+    def _timing(bundle: Mapping[str, Any]) -> dict[str, Any]:
+        """Control rate and physics steps per action, as ``step_batch`` runs them."""
+        dt = float(bundle["sim"].get("dt", 0.004))
+        collect_freq = float(bundle["eval_cfg"].get("observation", {}).get("collect_freq", 0) or 0)
+        controls = max(1, round(1.0 / (dt * collect_freq))) if collect_freq > 0 else 1
+        decimation = controls * int(bundle["sim"].get("decimation", 1))
+        return {"frequency_hz": 1.0 / (dt * decimation), "physics_dt_s": dt, "decimation": decimation}
+
+    def _camera_spec(
+        self, bundle: Mapping[str, Any], targets: list[tuple[str, dict[str, Any] | None]]
+    ) -> dict[str, Any]:
+        """Scene cameras from the camera config and wrist cameras from the robot assets."""
+        cameras = bundle["camera"]
+        static = {k: v for k, v in cameras.items() if k != "annotator" and isinstance(v, Mapping)}
+        mounted: dict[str, Mapping[str, Any]] = {}
+        prefixes = ["cam_left_", "cam_right_"] if len(targets) == 2 else ["cam_"]
+        for (_, embodiment), prefix in zip(targets, prefixes):
+            for camera in (embodiment or {}).get("camera") or []:
+                name = str(camera.get("name", ""))
+                if name.endswith("_wrist"):
+                    mounted[name.replace("cam_", prefix, 1)] = camera
+        names = [*static, *mounted, *(cameras.get("annotator") or {})]
+        spec: dict[str, Any] = {}
+        for name in dict.fromkeys(names):
+            if name == "common":
+                continue
+            camera = (static.get(name) or {}).get("camera") or mounted.get(name) or {}
+            entry: dict[str, Any] = {"sensor_type": "camera"}
+            shape = self._camera_shapes.get(str(camera.get("type", "")).upper())
+            if shape:
+                entry["shape"] = list(shape)
+            if name in mounted and mounted[name].get("link"):
+                entry["mount_link"] = str(mounted[name]["link"])
+            spec[name] = entry
+        return spec
+
+    def _urdf_file(self, robot: str) -> Path | None:
+        """The URDF shared by every target arm, when the robot assets are installed."""
+        targets = self._targets(_load_yaml(self._repo_root / "env_cfg" / "robot" / f"{robot}.yml"))
+        if len({name for name, _ in targets}) != 1 or not targets[0][1]:
+            return None
+        name, embodiment = targets[0]
+        if not embodiment.get("urdf_path"):
+            return None
+        path = self._assets_root / "Robots" / name / str(embodiment["urdf_path"])
+        return path if path.is_file() else None
+
     def _ensure_sys_path(self) -> None:
         p = str(self._repo_root)
         if p not in sys.path:
@@ -674,7 +760,7 @@ class RoboDojoEnv(BaseEnv):
             "supports_auto_reset": False,
             "supports_partial_score": True,
             "supports_action_chunk": True,
-            "supports_observe": True,
+            "supports_get_obs": True,
             "supports_cancel_chunk": True,
             "supports_depth": True,
             "supports_camera_meta": True,
@@ -697,39 +783,55 @@ class RoboDojoEnv(BaseEnv):
             )
         cfg_type = env_cfg_type or self._default_env_cfg_type
         bundle, robot_dims = self._load_env_bundle(task_name, cfg_type, num_envs=1)
-        observation = bundle["eval_cfg"].get("observation", {})
-        collect_freq = float(observation.get("collect_freq", 25))
-        robot_obs = observation.get("robot", {})
-        resolved_type: ActionType = action_type if action_type in ("joint", "ee") else "joint"
-        schemas = {
-            "joint": _build_robodojo_action_schema("joint", robot_dims),
-            "ee": _build_robodojo_action_schema("ee", robot_dims),
-        }
-        active_schema = schemas[resolved_type]
+        robot_obs = bundle["eval_cfg"].get("observation", {}).get("robot", {})
+        resolved_type: ActionType = action_type if action_type in ACTION_TYPES else "joint"
+        targets = self._targets(bundle["robot"])
+        arms = self._arms(targets, robot_dims)
         return {
+            "data_format_version": DATA_FORMAT_VERSION,
             "task_id": task_name,
             "task_name": task_name,
             "instruction": task_name.replace("_", " "),
             "max_steps": 700,
-            "robot": bundle["eval_cfg"]["config"]["robot"],
-            "is_mobile": False,
-            "control_hz": collect_freq,
-            "cameras": ["cam_head", "cam_left_wrist", "cam_right_wrist"],
-            "action_keys": dict(active_schema["keys"]),
-            "action_schema": active_schema,
-            "action_schemas": schemas,
-            "observation_schema": robot_observation_schema(
-                schemas["joint"], schemas["ee"],
-                joint_states=robot_obs.get("joint_states", False),
-                ee_poses=robot_obs.get("world_ee_state", False),
-            ),
-            "action_space": {
-                "arm_dim": list(robot_dims["arm_dim"]),
-                "ee_dim": list(robot_dims["ee_dim"]),
+            "action_type": resolved_type,
+            "action_types": list(ACTION_TYPES),
+            "metadata": {
+                **self._timing(bundle),
+                # RoboDojo measures poses from the slot's scene origin.
+                "robot_spec": robot_spec(
+                    bundle["eval_cfg"]["config"]["robot"],
+                    "dual_arm" if len(arms) == 2 else "single_arm",
+                    arms,
+                    base_link="env",
+                ),
+                # End-effector joint readings repeat the last command (ObsManager.prev_control).
+                "state_spec": state_spec(
+                    arms,
+                    joints=bool(robot_obs.get("joint_states", False)),
+                    poses=bool(robot_obs.get("world_ee_state", False)),
+                    ee_source="commanded",
+                ),
+                "action_spec": action_spec(arms, resolved_type),
+                "camera_spec": self._camera_spec(bundle, targets),
             },
-            "has_articulation": bool(bundle["task_env"].get("Articulation")),
-            "metadata": {"env_cfg_type": cfg_type, "sim_dt": self._sim_dt},
+            "extensions": {
+                "env_cfg_type": cfg_type,
+                "has_articulation": bool(bundle["task_env"].get("Articulation")),
+            },
         }
+
+    def _on_get_robot_description(self, spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]:
+        description = super()._on_get_robot_description(spec, env_cfg_type)
+        robot = ((spec.get("metadata") or {}).get("robot_spec") or {}).get("name")
+        urdf = self._urdf_file(str(robot)) if robot else None
+        if urdf is not None:
+            description["urdf"] = parse_urdf(urdf)
+        return description
+
+    def _on_get_doc(self, task_specs: list[TaskSpec], robot: RobotDescription | None) -> str:
+        return render_doc(
+            capabilities=self.capabilities(), task_specs=task_specs, robot=robot, notes=_DOC_NOTES
+        )
 
     def _resolve_homogeneous_tasks(self, params: Mapping[str, Any]) -> tuple[str, int]:
         tasks = params.get("tasks")
@@ -757,6 +859,11 @@ class RoboDojoEnv(BaseEnv):
             raise SandboxError(
                 ErrorCode.UNSUPPORTED_OPERATION, "RoboDojo does not support auto_reset=True"
             )
+        action_type = params.get("action_type", "joint")
+        if action_type not in ACTION_TYPES:
+            raise SandboxError(
+                ErrorCode.INVALID_FRAME, f"action_type must be one of {list(ACTION_TYPES)}"
+            )
         task_name, num_envs = self._resolve_homogeneous_tasks(params)
         if task_name not in self._tasks:
             raise SandboxError(
@@ -770,13 +877,12 @@ class RoboDojoEnv(BaseEnv):
 
         self._close_native()
         cfg_type = str(params.get("env_cfg_type") or self._default_env_cfg_type)
-        bundle, robot_dims = self._load_env_bundle(task_name, cfg_type, num_envs=num_envs)
+        bundle, _ = self._load_env_bundle(task_name, cfg_type, num_envs=num_envs)
 
         self._task_name = task_name
         self._env_cfg_type = cfg_type
-        self._robot_dims = robot_dims
         self._num_envs = num_envs
-        self._action_type = str(params.get("action_type", "joint"))
+        self._action_type = action_type
         self._reward_mode = str(params.get("reward_mode", "progress_delta"))
         self._image_encoding = str(params.get("image_encoding", "raw"))
         self._jpeg_quality = int(params.get("jpeg_quality", 95))
@@ -818,19 +924,15 @@ class RoboDojoEnv(BaseEnv):
         else:
             self._max_steps = 700
 
-        active_action_type: ActionType = "ee" if self._action_type == "ee" else "joint"
-        spec = self.describe_task(task_name, cfg_type, action_type=active_action_type)
+        spec = self.describe_task(task_name, cfg_type, action_type=action_type)
+        spec["max_steps"] = self._max_steps
+        self._action_spec = spec["metadata"]["action_spec"]
+        self._physics_dt = spec["metadata"]["physics_dt_s"]
         return {
-            "task_names": [task_name] * num_envs,
-            "is_heterogeneous": False,
             "num_envs": num_envs,
-            "is_mobile": False,
-            "action_type": active_action_type,
-            "action_schema": spec["action_schema"],
             "max_steps_per_env": [self._max_steps] * num_envs,
             "auto_reset": False,
-            "supports_independent_reset": False,
-            "task_spec": spec,
+            "task_specs": [dict(spec) for _ in range(num_envs)],
         }
 
     def _on_close_session(self, session_id: str) -> dict[str, Any]:
@@ -872,38 +974,27 @@ class RoboDojoEnv(BaseEnv):
         self._prev_progress = [0.0] * self._num_envs
 
         raw_obs_list = self._native_env.reset_batch(seeds, layout_ids=layout_ids)
-        obs_list = [
-            robodojo_obs_to_v1(
-                raw_obs_list[i],
-                env_idx=i,
-                task_name=self._task_name,
-                step=0,
-                image_encoding=self._image_encoding,
-                jpeg_quality=self._jpeg_quality,
-                include_depth=self._sensors["depth"],
-                include_calibration=self._sensors["calibration"],
-            )
-            for i in range(self._num_envs)
-        ]
+        obs_list = [self._observation(raw) for raw in raw_obs_list]
         with self._obs_lock:
             self._obs_snapshot = (obs_list, list(self._step_counts), list(self._dones))
 
-        result: dict[str, Any] = {
-            "is_partial": False,
-            "env_ids": full_ids,
-            "task_names": [self._task_name] * self._num_envs,
-            "max_steps_per_env": [self._max_steps] * self._num_envs,
+        return {
             "seeds": seeds,
-            "instructions": [o["instruction"] for o in obs_list],
+            "max_steps_per_env": [self._max_steps] * self._num_envs,
             "observations": obs_list,
-            "infos": [
-                ({"layout_id": layout_ids[i]} if layout_ids is not None else {})
-                for i in range(self._num_envs)
-            ],
         }
-        if layout_ids is not None:
-            result["layout_ids"] = layout_ids
-        return result
+
+    def _observation(self, raw: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
+        return robodojo_obs_to_v2(
+            raw,
+            task_name=self._task_name,
+            image_encoding=self._image_encoding,
+            jpeg_quality=self._jpeg_quality,
+            include_depth=self._sensors["depth"],
+            include_calibration=self._sensors["calibration"],
+            physics_dt_s=self._physics_dt,
+            action_timestamp_ns=action_ns,
+        )
 
     def _compute_step_reward(self, idx: int, goal_success: bool, progress: float) -> float:
         if self._reward_mode == "sparse":
@@ -914,200 +1005,109 @@ class RoboDojoEnv(BaseEnv):
         self._prev_progress[idx] = progress
         return delta
 
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         if self._native_env is None:
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "native RoboDojo env is not initialized")
 
-        if isinstance(actions, np.ndarray) and actions.ndim == 2:
-            action_list: list[Any] = [actions[i] for i in range(actions.shape[0])]
-        elif isinstance(actions, list):
-            action_list = actions
-        else:
+        if not isinstance(actions, (list, tuple)) or len(actions) != self._num_envs:
             raise SandboxError(
                 ErrorCode.INVALID_ACTION,
-                f"expected list or 2D ndarray of {self._num_envs} actions, got {type(actions).__name__}",
-            )
-        if len(action_list) != self._num_envs:
-            raise SandboxError(
-                ErrorCode.INVALID_ACTION,
-                f"expected {self._num_envs} actions, got {len(action_list)}",
+                f"expected a list of {self._num_envs} actions, got {type(actions).__name__}",
             )
 
         active_ids: list[int] = []
-        active_actions: list[dict[str, np.ndarray]] = []
-        for idx, raw_act in enumerate(action_list):
-            if self._dones[idx]:
+        active_actions: list[dict[str, dict[str, np.ndarray]]] = []
+        for idx, raw_act in enumerate(actions):
+            if self._dones[idx] or self.is_cancel_requested(idx):
                 continue
-            active_actions.append(
-                normalize_robodojo_action(
-                    raw_act, action_type=self._action_type, robot_dims=self._robot_dims
-                )
-            )
+            active_actions.append(check_action(raw_act, self._action_spec))
             active_ids.append(idx)
 
         if active_ids:
+            action_ns = time.time_ns()
             raw_obs_list, raw_rewards, raw_progress = self._native_env.step_batch(
                 active_actions, active_ids, self._action_type
             )
+            obs_list = [
+                self._observation(raw, action_ns if i in active_ids else None)
+                for i, raw in enumerate(raw_obs_list)
+            ]
         else:
+            # Every slot is done: nothing moves, so the latest frames still hold.
             with self._obs_lock:
-                raw_obs_list = list(self._obs_snapshot[0]) if self._obs_snapshot is not None else []
+                obs_list = list(self._obs_snapshot[0]) if self._obs_snapshot is not None else []
             raw_rewards = [1.0 if s else 0.0 for s in self._successes]
             raw_progress = list(self._prev_progress)
 
-        rewards: list[float] = []
-        terminated: list[bool] = []
-        truncated: list[bool] = []
-        reasons: list[str | None] = []
-        breakdowns: list[dict[str, Any]] = []
-
         for idx in range(self._num_envs):
             was_done = self._dones[idx]
-            if not was_done:
-                self._step_counts[idx] += 1
-                goal_ok = bool(raw_rewards[idx] > 1.0 - 1e-3)
-                prog = float(raw_progress[idx]) if raw_progress is not None else float(goal_ok)
-                if goal_ok:
-                    self._successes[idx] = True
-                at_limit = self._step_counts[idx] >= self._max_steps
-                trunc = (not self._successes[idx]) and at_limit
-                # Success is latched; an eval slot keeps running until its step limit.
-                self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
-                r = self._compute_step_reward(idx, goal_ok, prog)
-            else:
-                goal_ok = self._successes[idx]
-                prog = self._prev_progress[idx]
-                trunc = not goal_ok
-                r = 0.0
+            if self.is_cancel_requested(idx):
+                continue
+            if was_done:
+                continue
+            self._step_counts[idx] += 1
+            goal_ok = bool(raw_rewards[idx] > 1.0 - 1e-3)
+            prog = float(raw_progress[idx]) if raw_progress is not None else float(goal_ok)
+            if goal_ok:
+                self._successes[idx] = True
+            at_limit = self._step_counts[idx] >= self._max_steps
+            # Success is latched. An eval slot keeps running until its step limit.
+            self._dones[idx] = (self._successes[idx] and self._terminate_on_success) or at_limit
+            self._compute_step_reward(idx, goal_ok, prog)
 
-            reason = (
-                ("success" if self._successes[idx] else "timeout") if self._dones[idx] else None
-            )
-            rewards.append(r)
-            terminated.append(self._successes[idx] and self._dones[idx])
-            truncated.append(trunc)
-            reasons.append(reason)
-            breakdowns.append(
-                {
-                    "total": 1.0 if self._successes[idx] else 0.0,
-                    "success": self._successes[idx],
-                    "goal_success": self._successes[idx],
-                    "progress": prog,
-                    "task_name": self._task_name,
-                    "mode": self._reward_mode,
-                    "terminal_reason": reason,
-                }
-            )
-
-        obs_list = [
-            robodojo_obs_to_v1(
-                raw_obs_list[i],
-                env_idx=i,
-                task_name=self._task_name,
-                step=self._step_counts[i],
-                image_encoding=self._image_encoding,
-                jpeg_quality=self._jpeg_quality,
-                include_depth=self._sensors["depth"],
-                include_calibration=self._sensors["calibration"],
-            )
-            for i in range(self._num_envs)
-        ]
         with self._obs_lock:
             self._obs_snapshot = (obs_list, list(self._step_counts), list(self._dones))
 
         return {
-            "task_names": [self._task_name] * self._num_envs,
             "step_counts": list(self._step_counts),
             "observations": obs_list,
-            "rewards": rewards,
-            "terminated": terminated,
-            "truncated": truncated,
             "dones": list(self._dones),
-            "terminal_reasons": reasons,
-            "reward_breakdown": breakdowns,
-            "infos": [{} for _ in range(self._num_envs)],
         }
 
-    def _on_step_chunk(
+    def _on_take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
         *,
         batch_id: str | None = None,
-        return_intermediate_obs: bool = False,
     ) -> dict[str, Any]:
-        if isinstance(action_chunks, np.ndarray) and action_chunks.ndim == 3:
-            if action_chunks.shape[0] != self._num_envs or action_chunks.shape[1] < 1:
-                raise SandboxError(
-                    ErrorCode.INVALID_ACTION,
-                    f"3D action_chunks expected ({self._num_envs}, chunk_len>=1, D), got {action_chunks.shape}",
-                )
-            chunk_len = action_chunks.shape[1]
-            per_step = [[action_chunks[i, k] for i in range(self._num_envs)] for k in range(chunk_len)]
-        elif isinstance(action_chunks, list) and len(action_chunks) == self._num_envs:
-            chunk_len = len(action_chunks[0])
-            if chunk_len < 1 or any(len(c) != chunk_len for c in action_chunks):
-                raise SandboxError(ErrorCode.INVALID_ACTION, "all per-env chunks must share chunk_len >= 1")
-            per_step = [[action_chunks[i][k] for i in range(self._num_envs)] for k in range(chunk_len)]
-        else:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "invalid action_chunks format")
-
-        chunk_rewards = [0.0] * self._num_envs
-        executed = [0] * self._num_envs
+        if (
+            not isinstance(action_chunks, (list, tuple))
+            or len(action_chunks) != self._num_envs
+            or not all(isinstance(c, (list, tuple)) for c in action_chunks)
+        ):
+            raise SandboxError(
+                ErrorCode.INVALID_ACTION, f"expected {self._num_envs} lists of actions, one per slot"
+            )
+        chunk_len = len(action_chunks[0])
+        if chunk_len < 1 or any(len(c) != chunk_len for c in action_chunks):
+            raise SandboxError(ErrorCode.INVALID_ACTION, "all per-env chunks must share chunk_len >= 1")
+        before = list(self._step_counts)
+        last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
-        inter_obs: list[list[dict[str, Any]]] = []
-        last_res: dict[str, Any] = {}
-        for step_actions in per_step:
-            if all(self._dones):
-                break
-            if self.is_cancel_requested():
-                cancelled = True
-                break
-            pre_dones = list(self._dones)
-            last_res = self._on_step(session_id, step_actions, batch_id=batch_id)
-            for i in range(self._num_envs):
-                if not pre_dones[i]:
-                    executed[i] += 1
-                    chunk_rewards[i] += float(last_res["rewards"][i])
-            if return_intermediate_obs:
-                inter_obs.append(last_res["observations"])
-
-        if not last_res:
-            if cancelled:
-                with self._obs_lock:
-                    obs = (
-                        list(self._obs_snapshot[0])
-                        if self._obs_snapshot is not None
-                        else [None] * self._num_envs
-                    )
-                last_res = {
-                    "task_names": [self._task_name] * self._num_envs,
-                    "step_counts": list(self._step_counts),
-                    "observations": obs,
-                    "rewards": [0.0] * self._num_envs,
-                    "terminated": list(self._successes),
-                    "truncated": [False] * self._num_envs,
-                    "dones": list(self._dones),
-                    "terminal_reasons": [None] * self._num_envs,
-                    "reward_breakdown": [
-                        {"total": 0.0, "success": self._successes[i]}
-                        for i in range(self._num_envs)
-                    ],
-                    "infos": [{} for _ in range(self._num_envs)],
-                }
-            else:
-                last_res = self._on_step(session_id, [None] * self._num_envs, batch_id=batch_id)
-        last_res["executed_steps"] = executed
-        last_res["chunk_rewards"] = chunk_rewards
-        if cancelled:
-            last_res["cancelled"] = True
-        if return_intermediate_obs:
-            last_res["intermediate_observations"] = inter_obs
+        for actions in zip(*action_chunks):
+            self._capture_cancel_boundary(self._num_envs)
+            try:
+                if any(
+                    not self._dones[i] and self.is_cancel_requested(i)
+                    for i in range(self._num_envs)
+                ):
+                    cancelled = True
+                if all(
+                    self._dones[i] or self.is_cancel_requested(i)
+                    for i in range(self._num_envs)
+                ):
+                    break
+                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id)
+            finally:
+                self._clear_cancel_boundary()
+        last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
+        last_res["cancelled"] = cancelled
         return last_res
 
-    def _on_observe(
+    def _on_get_obs(
         self,
         session_id: str,
         *,
@@ -1116,21 +1116,16 @@ class RoboDojoEnv(BaseEnv):
     ) -> dict[str, Any]:
         with self._obs_lock:
             if self._obs_snapshot is None:
-                raise SandboxError(ErrorCode.STALE_EPISODE, "reset() must be called before observe()")
+                raise SandboxError(ErrorCode.STALE_EPISODE, "reset() must be called before get_obs()")
             snap_obs, snap_counts, snap_dones = self._obs_snapshot
             ids = list(range(len(snap_obs))) if env_ids is None else [int(i) for i in env_ids]
             obs = [snap_obs[i] for i in ids]
             counts = [snap_counts[i] for i in ids]
             dones = [snap_dones[i] for i in ids]
         return {
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "env_ids": ids,
-            "task_names": [self._task_name] * len(ids),
             "step_counts": counts,
             "dones": dones,
             "observations": obs,
-            "timestamp_ns": time.time_ns(),
         }
 
     def _on_score(
@@ -1149,16 +1144,20 @@ class RoboDojoEnv(BaseEnv):
                 scores[i] = 1.0 if self._successes[i] else (
                     float(raw_scores[i]) if raw_scores is not None else 0.0
                 )
-        reasons = [
-            "success" if self._successes[i] else ("timeout" if self._dones[i] else None)
-            for i in range(self._num_envs)
-        ]
         return {
             "scores": scores,
             "goal_success": list(self._successes),
             "dones": list(self._dones),
-            "terminal_reasons": reasons,
             "step_counts": list(self._step_counts),
+            "reward_breakdown": [
+                {
+                    "total": score,
+                    "progress": self._prev_progress[i],
+                    "success": self._successes[i],
+                    "goal_success": self._successes[i],
+                }
+                for i, score in enumerate(scores)
+            ],
         }
 
     def _on_finish(

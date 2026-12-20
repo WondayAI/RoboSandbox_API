@@ -47,6 +47,8 @@ class Local:
 
     def _prepare(self, method, payload):
         env, gate = self._binding()
+        if isinstance(payload.get("env_ids"), list):
+            payload["env_ids"] = tuple(payload["env_ids"])
         gate.authorize(method, env_ids=payload.get("env_ids"))
         return (
             gate,
@@ -58,7 +60,7 @@ class Local:
         gate, fn, params = self._prepare(method, payload)
         token = expected_episode.set(gate.generation)
         try:
-            return gate.project(fn(**params))
+            return gate.project(fn(**params), env_ids=params.get("env_ids"))
         except SandboxError as exc:
             raise SandboxError(exc.code, "operation failed") from None
         finally:
@@ -70,7 +72,7 @@ class Local:
             return await asyncio.to_thread(self.call, method, payload)
         token = expected_episode.set(gate.generation)
         try:
-            return gate.project(await fn(**params))
+            return gate.project(await fn(**params), env_ids=params.get("env_ids"))
         except SandboxError as exc:
             raise SandboxError(exc.code, "operation failed") from None
         finally:

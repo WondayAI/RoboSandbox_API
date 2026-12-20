@@ -22,8 +22,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import numpy as np
-
 from robosandbox_api.base_env.errors import (
     ErrorClassification,
     ErrorCode,
@@ -31,6 +29,7 @@ from robosandbox_api.base_env.errors import (
     classify_exception,
 )
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
+from robosandbox_api.data_format import hold_action
 
 
 def statefulset_pod_urls(
@@ -329,20 +328,19 @@ class AsyncPodPool:
                     image_encoding=image_encoding,
                     max_steps=max_steps,
                 )
-                rst = await env.reset(seeds=[seed])
-                obs = rst["observations"][0]
-                schema = env.action_schema
+                await env.reset(seeds=[seed])
+                spec = env.action_spec
                 steps_run = 0
 
                 for _ in range(max_steps):
+                    obs = (await env.get_obs())["observations"][0]
                     action = (
-                        await _maybe_await(policy_fn(obs, schema))
+                        await _maybe_await(policy_fn(obs, spec))
                         if policy_fn is not None
-                        else _zero_action_from_schema(schema, obs)
+                        else _default_action(spec, obs)
                     )
-                    step_res = await env.step([action])
-                    steps_run += 1
-                    obs = step_res["observations"][0]
+                    step_res = await env.take_action([action])
+                    steps_run += int(step_res["executed"][0])
                     if step_res["dones"][0]:
                         break
 
@@ -452,59 +450,13 @@ async def _maybe_await(val: Any) -> Any:
     return val
 
 
-def _zero_action_from_schema(
-    schema: dict[str, Any] | None, obs: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Build a valid hold/zero action from either Schema v2.0 ``fields`` or legacy ``keys``."""
-    state = (obs.get("state") if isinstance(obs, dict) else None) or {}
-    if not isinstance(schema, dict):
-        return {"noop": 0.0}
-
-    fields = schema.get("fields")
-    if isinstance(fields, dict) and fields:
-        action: dict[str, Any] = {}
-        for key, fspec in fields.items():
-            if not isinstance(fspec, dict):
-                continue
-            shape = fspec.get("shape")
-            if isinstance(shape, (list, tuple)) and shape:
-                dim = int(np.prod([int(s) for s in shape]))
-            elif "dim" in fspec:
-                dim = int(fspec["dim"])
-            else:
-                continue
-            if key == "base_twist_b":
-                action[key] = np.zeros(dim, dtype=np.float32)
-                continue
-            cur = state.get(key) if isinstance(state, dict) else None
-            if cur is not None:
-                arr = np.asarray(cur, dtype=np.float32).reshape(-1)
-                if arr.size == dim:
-                    action[key] = arr.copy()
-                    continue
-            vec = np.zeros(dim, dtype=np.float32)
-            rep = fspec.get("representation")
-            if rep in ("xyz_wxyz", "pos_quat_wxyz") and dim >= 7:
-                vec[3] = 1.0
-            elif rep == "xyz_xyzw" and dim >= 7:
-                vec[6] = 1.0
-            action[key] = vec
-        if action:
-            return action
-
-    keys = schema.get("keys")
-    if isinstance(keys, dict) and keys:
-        action = {}
-        fmap = fields if isinstance(fields, dict) else {}
-        for key, dim in keys.items():
-            vec = np.zeros(int(dim), dtype=np.float32)
-            fspec = fmap.get(key)
-            if isinstance(fspec, dict) and fspec.get("representation") in ("xyz_wxyz", "pos_quat_wxyz") and int(dim) >= 7:
-                vec[3] = 1.0
-            action[key] = vec
-        return action
-
-    return {"noop": 0.0}
+def _default_action(spec: dict[str, Any] | None, obs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Hold each absolute field at its reading, with zero targets where a reading is missing."""
+    if not spec:
+        raise SandboxError(
+            ErrorCode.INVALID_ACTION, "the session declares no action_spec; pass policy_fn"
+        )
+    return hold_action(obs or {}, spec, fill_missing=True)
 
 
 __all__ = [

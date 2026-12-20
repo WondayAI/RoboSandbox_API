@@ -292,13 +292,12 @@ async def generate_rollout(
                 args._session_ready = True
 
         # 2) Reset episode with deterministic seed
-        rst = await asyncio.to_thread(active_env.reset, seeds=[seed])
+        await asyncio.to_thread(active_env.reset, seeds=[seed])
         harness = Harness(active_model, max_turns=max_turns, sampling_params=sampling_params)
-        ctx = build_context(
+        ctx = await asyncio.to_thread(
+            build_context,
             active_env,
-            reset_result=rst,
             episode_id=rollout_id,
-            record_train_rewards=True,
         )
         ep_result = await harness.run_turn(ctx)
 

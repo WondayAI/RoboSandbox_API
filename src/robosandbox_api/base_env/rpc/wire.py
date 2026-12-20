@@ -49,6 +49,10 @@ class MessageType(str, Enum):
     CAPABILITIES_RESULT = "capabilities_result"
     DESCRIBE_TASK = "describe_task"
     DESCRIBE_TASK_RESULT = "describe_task_result"
+    GET_DOC = "get_doc"
+    GET_DOC_RESULT = "get_doc_result"
+    GET_ROBOT_DESCRIPTION = "get_robot_description"
+    GET_ROBOT_DESCRIPTION_RESULT = "get_robot_description_result"
     HEALTH = "health"
     HEALTH_RESULT = "health_result"
     CREATE_SESSION = "create_session"
@@ -57,16 +61,16 @@ class MessageType(str, Enum):
     CLOSE_SESSION_RESULT = "close_session_result"
     RESET = "reset"
     RESET_RESULT = "reset_result"
-    STEP = "step"
-    STEP_RESULT = "step_result"
-    STEP_CHUNK = "step_chunk"
-    STEP_CHUNK_RESULT = "step_chunk_result"
+    TAKE_ACTION = "take_action"
+    TAKE_ACTION_RESULT = "take_action_result"
+    TAKE_ACTION_CHUNK = "take_action_chunk"
+    TAKE_ACTION_CHUNK_RESULT = "take_action_chunk_result"
     CANCEL_CHUNK = "cancel_chunk"
     CANCEL_CHUNK_RESULT = "cancel_chunk_result"
     SESSION_SNAPSHOT = "session_snapshot"
     SESSION_SNAPSHOT_RESULT = "session_snapshot_result"
-    OBSERVE = "observe"
-    OBSERVE_RESULT = "observe_result"
+    GET_OBS = "get_obs"
+    GET_OBS_RESULT = "get_obs_result"
     SCORE = "score"
     SCORE_RESULT = "score_result"
     FINISH = "finish"
@@ -85,15 +89,17 @@ REQUEST_RESPONSE_PAIRS: dict[str, str] = {
     MessageType.HELLO.value: MessageType.HELLO_ACK.value,
     MessageType.CAPABILITIES.value: MessageType.CAPABILITIES_RESULT.value,
     MessageType.DESCRIBE_TASK.value: MessageType.DESCRIBE_TASK_RESULT.value,
+    MessageType.GET_DOC.value: MessageType.GET_DOC_RESULT.value,
+    MessageType.GET_ROBOT_DESCRIPTION.value: MessageType.GET_ROBOT_DESCRIPTION_RESULT.value,
     MessageType.HEALTH.value: MessageType.HEALTH_RESULT.value,
     MessageType.CREATE_SESSION.value: MessageType.CREATE_SESSION_RESULT.value,
     MessageType.CLOSE_SESSION.value: MessageType.CLOSE_SESSION_RESULT.value,
     MessageType.RESET.value: MessageType.RESET_RESULT.value,
-    MessageType.STEP.value: MessageType.STEP_RESULT.value,
-    MessageType.STEP_CHUNK.value: MessageType.STEP_CHUNK_RESULT.value,
+    MessageType.TAKE_ACTION.value: MessageType.TAKE_ACTION_RESULT.value,
+    MessageType.TAKE_ACTION_CHUNK.value: MessageType.TAKE_ACTION_CHUNK_RESULT.value,
     MessageType.CANCEL_CHUNK.value: MessageType.CANCEL_CHUNK_RESULT.value,
     MessageType.SESSION_SNAPSHOT.value: MessageType.SESSION_SNAPSHOT_RESULT.value,
-    MessageType.OBSERVE.value: MessageType.OBSERVE_RESULT.value,
+    MessageType.GET_OBS.value: MessageType.GET_OBS_RESULT.value,
     MessageType.SCORE.value: MessageType.SCORE_RESULT.value,
     MessageType.FINISH.value: MessageType.FINISH_RESULT.value,
     MessageType.ABORT.value: MessageType.ABORT_RESULT.value,
@@ -188,7 +194,7 @@ class RpcFrame:
         try:
             step = int(data.get("step", 0))
         except (TypeError, ValueError) as exc:
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid step: {exc}") from exc
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid frame sequence: {exc}") from exc
 
         sid = data.get("session_id")
         bid = data.get("batch_id")

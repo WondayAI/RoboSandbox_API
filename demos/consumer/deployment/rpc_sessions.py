@@ -22,7 +22,7 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
         sys.path.insert(0, _p)
 
 from demos.common.episode_loops import (  # noqa: E402
-    _dummy_action_from_obs,
+    hold_all,
     run_closed_book_eval,
     run_rl_rollout,
 )
@@ -48,14 +48,14 @@ async def run_async_rl_sample(
             max_steps=3,
             force=True,
         )
-        rst = await env.reset(seeds=[201, 202])
-        actions = [_dummy_action_from_obs(o) for o in rst["observations"]]
-        res = await env.step(actions)
-        cam_name, cam = next(iter((res["observations"][0].get("vision") or {}).items()))
+        await env.reset(seeds=[201, 202])
+        initial = await env.get_obs()
+        res = await env.take_action(hold_all(env, initial["observations"]))
+        cam_name, cam = next(iter((initial["observations"][0].get("vision") or {}).items()))
         img = cam["color"]
         print(
             f"[AsyncRL] session={sess['session_id']} cam={cam_name} decoded_rgb_shape={img.shape} "
-            f"rewards={res.get('rewards')}"
+            f"executed={res['executed']}"
         )
         await env.finish()
         await env.close_session()

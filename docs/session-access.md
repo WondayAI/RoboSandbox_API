@@ -14,7 +14,7 @@ Use a fixed step limit and leave `terminate_on_success=False` and `auto_reset=Fa
 ## Run a trusted policy in the same process
 
 ```python
-from robosandbox_api import open_source
+from robosandbox_api import hold_action, open_source
 from robosandbox_api.access import exam_view
 from demos.provider.mock_robot import DemoSourceRobotEnv
 
@@ -22,10 +22,8 @@ with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks", num_envs=1, max_steps=3)
     env.reset()
     with exam_view(env=env) as view:
-        keys = view.task_specs[0]["action_schema"]["keys"]
         while not view.is_done:
-            obs = view.get_obs()[0]
-            view.step([{key: obs["state"][key] for key in keys}])
+            view.take_action([hold_action(view.get_obs()["observations"][0], view.action_spec)])
     print(env.finish()["scores"])
 ```
 
@@ -67,14 +65,16 @@ from robosandbox_api.access import link_session
 def candidate(auth, policy):
     with link_session(auth=auth) as view:
         while not view.is_done:
-            view.step(policy(view.get_obs()))
+            view.take_action(policy(view.get_obs()["observations"]))
 ```
 
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. The synchronous `get_obs()` copies observations that have already arrived. Use `await` for `observe`, `step`, `step_chunk` and `cancel_chunk`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. `get_obs()` reads the current visible frames. After `take_action()` or `take_action_chunk()`, call `get_obs()` again for fresh frames. Use `await` for `get_obs`, `take_action`, `take_action_chunk` and `cancel_chunk(env_ids=None)`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
 
 ## What the candidate can see
 
-By default, the candidate can read RGB images, robot state, task instructions and the action schema. For each slot, `view.task_specs` describes only the observation fields visible when the candidate joined. The server withholds rewards, scores, success flags, termination reasons, instance segmentation, ground-truth object data and internal state.
+By default, the candidate can read RGB images, declared robot state, task instructions and the action spec. For each slot, `view.task_specs` describes only the fields the candidate can see, and `view.get_doc()` and `view.get_robot_description(slot)` are built from those specs. The server withholds rewards, scores, success flags, termination reasons, `privileged_info`, `extensions` and any state that the task does not declare.
+
+A state field reaches the candidate only when the slot's `state_spec` declares it with a standard [part and field name](base-env-api.md#parts-and-fields), it is not marked `privileged` and its `source` is not `ground_truth`. On a mobile robot, a reading measured from the scene-fixed `env` frame reveals where the robot is, so it is withheld. So is camera `extrinsics`, because a scene camera's pose relative to the moving base reveals the base's motion. Readings in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass unless they are measured from `env`. See [candidate access](base-env-api.md#candidate-access) for the full rules.
 
 The examiner controls sensor collection and visibility separately. For example, create the session with `SensorConfig(depth=True, calibration=True)` to collect both types of data. Use `issue_token(env, sensors=SensorConfig(calibration=True))` to share only calibration data from those two sensors. For a local view, set the same permissions with `exam_view(env=env, sensors=...)`.
 

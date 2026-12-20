@@ -2,30 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
-import numpy as np
-
-from robosandbox_api import SandboxEnv
+from robosandbox_api import Action, SandboxEnv, hold_action
 from robosandbox_api.access import SessionLink, exam_view
 
 
-def _dummy_action_from_obs(obs: dict[str, Any]) -> dict[str, np.ndarray]:
-    """Build a valid dict action matching whatever joint/ee keys the env reports."""
-    state = obs.get("state") or {}
-    if "joint_pos" in state:
-        action: dict[str, np.ndarray] = {
-            "joint_pos": np.asarray(state["joint_pos"], dtype=np.float32)
-        }
-        if "base_twist_b" in state:
-            action["base_twist_b"] = np.zeros(3, dtype=np.float32)
-        return action
-    action = {
-        k: np.asarray(v, dtype=np.float32)
-        for k, v in state.items()
-        if k.endswith("_joint_state")
-    }
-    return action if action else {"arm_joint_state": np.zeros(6, dtype=np.float32)}
+def hold_all(env: SandboxEnv | SessionLink, observations: Sequence[dict[str, Any]]) -> list[Action]:
+    """Keep every slot where it is, using each slot's own action spec."""
+    specs = env.task_specs
+    return [
+        hold_action(
+            obs,
+            ((specs[i].get("metadata") or {}).get("action_spec") if i < len(specs) else None)
+            or env.action_spec
+            or {},
+        )
+        for i, obs in enumerate(observations)
+    ]
 
 
 def run_rl_rollout(
@@ -37,9 +32,9 @@ def run_rl_rollout(
     image_encoding: str = "raw",
     max_steps: int = 4,
 ) -> dict[str, Any]:
-    """RL training consumer (control connection): receives rewards, supports chunk & partial reset."""
+    """RL training consumer (control connection): step, action chunk and partial reset."""
     caps = env.capabilities()
-    print(f"[RL] capabilities: tasks={caps.get('task_ids')}, observe={caps.get('supports_observe')}")
+    print(f"[RL] capabilities: tasks={caps.get('task_ids')}, get_obs={caps.get('supports_get_obs')}")
 
     sess = env.create_session(
         tasks=tasks,
@@ -52,29 +47,30 @@ def run_rl_rollout(
         force=True,
     )
     n = int(sess["num_envs"])
-    print(f"[RL] session={sess['session_id']} num_envs={n} tasks={sess['task_names']}")
+    names = [spec["task_name"] for spec in sess["task_specs"]]
+    print(f"[RL] session={sess['session_id']} num_envs={n} tasks={names}")
 
-    rst = env.reset(seeds=[100 + i for i in range(n)])
-    obs_list = rst["observations"]
+    env.reset(seeds=[100 + i for i in range(n)])
+    obs_list = env.get_obs()["observations"]
 
     # 1) Single-step rollout
-    actions = [_dummy_action_from_obs(o) for o in obs_list]
-    step_res = env.step(actions)
-    print(f"[RL] step 1: step_counts={step_res['step_counts']} rewards={step_res.get('rewards')}")
+    actions = hold_all(env, obs_list)
+    step_res = env.take_action(actions)
+    print(f"[RL] step 1: step_counts={step_res['step_counts']} executed={step_res['executed']}")
 
     # 2) Action-chunk rollout (when supported by backend)
     if caps.get("supports_action_chunk"):
-        chunks = [[_dummy_action_from_obs(o), _dummy_action_from_obs(o)] for o in step_res["observations"]]
-        chunk_res = env.step_chunk(chunks, return_intermediate_obs=False)
+        chunks = [[action, action] for action in actions]
+        chunk_res = env.take_action_chunk(chunks)
         print(
-            f"[RL] step_chunk(2): step_counts={chunk_res['step_counts']} "
-            f"chunk_rewards={chunk_res.get('chunk_rewards')}"
+            f"[RL] take_action_chunk(2): step_counts={chunk_res['step_counts']} "
+            f"executed_steps={chunk_res['executed_steps']} cancelled={chunk_res['cancelled']}"
         )
 
     # 3) Partial slot reset on slot 0 (when supported by backend)
     if caps.get("supports_independent_reset") and n > 1:
         pr = env.reset(env_ids=[0], seeds=[500])
-        print(f"[RL] partial reset env_ids={pr['env_ids']} returned_obs={len(pr['observations'])}")
+        print(f"[RL] partial reset of slot 0: seeds={pr['seeds']}")
 
     fin = env.finish()
     print(f"[RL] finish: scores={fin.get('scores')} summary={fin.get('summary')}")
@@ -84,17 +80,17 @@ def run_rl_rollout(
 
 def run_policy_with_isolated_view(policy_env: SessionLink) -> None:
     """Run a policy with the observation and action methods of a SessionLink."""
-    obs_list = policy_env.get_obs()
+    obs_list = policy_env.get_obs()["observations"]
     print(
         f"[Policy] SessionLink num_envs={policy_env.num_envs} "
         f"tasks={policy_env.task_names} initial_obs={len(obs_list)}"
     )
 
     while not policy_env.is_done:
-        actions = [_dummy_action_from_obs(o) for o in policy_env.get_obs()]
-        res = policy_env.step(actions)
+        res = policy_env.take_action(hold_all(policy_env, obs_list))
         assert "rewards" not in res, "exam links must never leak rewards"
         assert "reward_breakdown" not in res, "exam links must never leak reward_breakdown"
+        obs_list = policy_env.get_obs()["observations"]
 
     print(f"[Policy] finished episode loop, final step_counts={policy_env.step_counts}")
 

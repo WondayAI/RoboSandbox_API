@@ -1,5 +1,7 @@
 # Use an environment
 
+Start with the [Consumer guide](../../docs/consumer-guide.md) to write a policy and compare its score with a baseline. The examples below cover specific tasks and deployments.
+
 **WonderSim** · With `SANDBOX_URL` and `TOKEN_FILE` set, run `python demos/consumer/wondersim.py --run`. See [the script](wondersim.py) for the control loop and [the walkthrough](../../docs/wondersim.md#run-the-bundled-episode) for setup, Docker and using your own policy.
 
 **Local CPU** · Run `python demos/consumer/first_episode.py` from the repository root to move a slider to its target. The [first run guide](../README.md#start-on-a-cpu-without-a-sandbox) shows how to install the package and compare two policies.
@@ -12,15 +14,15 @@ For the remaining examples, install `python -m pip install -e '.[rpc]'` once. Th
 | --- | --- | --- |
 | [Inspect a task](basic/inspect_task.py) | `python demos/consumer/basic/inspect_task.py` | Action names, dimensions, units and observation fields |
 | [Hold the current joint positions](basic/hold_joints.py) | `python demos/consumer/basic/hold_joints.py` | Four steps, `Scores [1.0]` |
-| [Send three actions at once](basic/step_chunk.py) | `python demos/consumer/basic/step_chunk.py` | `Executed steps [3]` and `Scores [0.75]` |
+| [Send three actions at once](basic/take_action_chunk.py) | `python demos/consumer/basic/take_action_chunk.py` | `Executed steps [3]` and `Scores [0.75]` |
 
-For one robot, `step([action])` executes one action. In `step_chunk([[a, b, c]])`, the inner list is the sequence for that robot. The outer list has one entry per parallel environment.
+For one robot, `take_action([action])` executes one action. In `take_action_chunk([[a, b, c]])`, the inner list is the sequence for that robot. The outer list has one entry per parallel environment.
 
 ## Connect to an environment
 
 | I have… | Run this first | When I need more |
 | --- | --- | --- |
-| A running RPC service | [connect_rpc.py](basic/connect_rpc.py) runs one step of `align_blocks`. Try the [two-terminal walkthrough](../README.md#local-rpc-walkthrough). | [rpc_sessions.py](deployment/rpc_sessions.py) starts its own server by default and demonstrates batched tasks, async clients and candidate credentials. |
+| A running RPC service | [connect_rpc.py](basic/connect_rpc.py) runs one action on `align_blocks`. Try the [two-terminal walkthrough](../README.md#local-rpc-walkthrough). | [rpc_sessions.py](deployment/rpc_sessions.py) starts its own server by default and demonstrates batched tasks, async clients and candidate credentials. |
 | A Docker image | [inspect_docker.py](basic/inspect_docker.py) starts the image, prints a task description and removes the container. | [docker_rollouts.py](deployment/docker_rollouts.py) supports mounted packages, multi-slot rollouts and container reuse. |
 
 Try the advanced RPC example and preview the Docker command on a CPU.

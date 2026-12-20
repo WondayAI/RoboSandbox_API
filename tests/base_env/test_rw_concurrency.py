@@ -1,7 +1,7 @@
 """Tests for read+write concurrency across Source, Async RPC, Sync RPC, and SessionLink.
 
-Verifies that external Harnesses calling read-only tools (observe/health/capabilities/
-describe_task) concurrently with slow write tools (step/step_chunk) on a SINGLE handle
+Verifies that external Harnesses calling read-only tools (get_obs/health/capabilities/
+describe_task) concurrently with slow write tools (step/take_action_chunk) on a SINGLE handle
 or WebSocket connection experience zero head-of-line blocking, while concurrent writes
 still serialize safely without corrupting simulator state.
 """
@@ -33,7 +33,7 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
         self._active_writers = 0
         self.max_concurrent_writers = 0
 
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         with self._writer_guard:
@@ -42,7 +42,7 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
                 self.max_concurrent_writers, self._active_writers
             )
         try:
-            return super()._on_step(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id)
         finally:
             with self._writer_guard:
                 self._active_writers -= 1
@@ -50,7 +50,7 @@ class _ConcurrencyTrackedEnv(FakeRobotEnv):
 
 @pytest.mark.asyncio
 async def test_single_connection_async_rpc_read_write_concurrency() -> None:
-    """One AsyncRpcEnv connection runs step_chunk + observe/health/describe_task in parallel."""
+    """One AsyncRpcEnv connection runs take_action_chunk + get_obs/health/describe_task in parallel."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.15)
     server = RpcEnvServer(
         backend,
@@ -67,7 +67,7 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
             read_elapsed: list[float] = []
 
             async def _slow_write() -> dict[str, Any]:
-                res = await env.step_chunk([[{"a": 1}, {"a": 1}, {"a": 1}]])
+                res = await env.take_action_chunk([[{"a": 1}, {"a": 1}, {"a": 1}]])
                 chunk_done_at.append(time.perf_counter())
                 return res
 
@@ -75,7 +75,7 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
                 await asyncio.sleep(0.05)
                 t0 = time.perf_counter()
                 obs, health, caps, spec = await asyncio.gather(
-                    env.observe(),
+                    env.get_obs(),
                     env.health(),
                     env.capabilities(),
                     env.describe_task("align_blocks"),
@@ -91,18 +91,18 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
 
             assert chunk_res["step_counts"] == [3]
             assert health["ok"] is True
-            assert caps["supports_observe"] is True
+            assert caps["supports_get_obs"] is True
             assert spec["task_name"] == "align_blocks"
             assert len(obs["observations"]) == 1
-            # All 4 read tools MUST complete strictly before step_chunk finishes!
+            # All 4 read tools MUST complete strictly before take_action_chunk finishes!
             assert read_done_at[0] < chunk_done_at[0]
             assert read_elapsed[0] < 0.25
             assert obs["step_counts"][0] < 3
 
             # Concurrent writes on the SAME connection serialize cleanly without overlap.
             w1, w2 = await asyncio.gather(
-                env.step([{"a": 1}]),
-                env.step([{"a": 1}]),
+                env.take_action([{"a": 1}]),
+                env.take_action([{"a": 1}]),
             )
             assert sorted([w1["step_counts"][0], w2["step_counts"][0]]) == [4, 5]
             assert backend.max_concurrent_writers == 1
@@ -112,7 +112,7 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
 
 
 def test_single_sync_rpc_and_exam_view_threaded_read_write_concurrency() -> None:
-    """One SessionLink over one RpcEnv supports concurrent step_chunk + observe across threads."""
+    """One SessionLink over one RpcEnv supports concurrent take_action_chunk + get_obs across threads."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.15)
     server = RpcEnvServer(
         backend,
@@ -137,10 +137,10 @@ def test_single_sync_rpc_and_exam_view_threaded_read_write_concurrency() -> None
             view = exam_view(env=env)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fut_write = pool.submit(view.step_chunk, [[{"a": 1}, {"a": 1}, {"a": 1}]])
+                fut_write = pool.submit(view.take_action_chunk, [[{"a": 1}, {"a": 1}, {"a": 1}]])
                 time.sleep(0.05)
                 t0 = time.perf_counter()
-                snap = pool.submit(view.observe).result(timeout=2.0)
+                snap = pool.submit(view.get_obs).result(timeout=2.0)
                 obs_elapsed = time.perf_counter() - t0
                 chunk_res = fut_write.result(timeout=5.0)
 
@@ -155,23 +155,23 @@ def test_single_sync_rpc_and_exam_view_threaded_read_write_concurrency() -> None
 
 
 def test_source_base_env_lock_free_reads_and_serialized_writes() -> None:
-    """Bare BaseEnv (Source mode) supports lock-free observe during step_chunk & serializes writes."""
+    """Bare BaseEnv (Source mode) supports lock-free get_obs during take_action_chunk & serializes writes."""
     with _ConcurrencyTrackedEnv(step_delay_s=0.15) as env:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, max_steps=10)
         env.reset(seeds=[9])
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            fut_chunk = pool.submit(env.step_chunk, [[{"a": 1}, {"a": 1}, {"a": 1}]])
+            fut_chunk = pool.submit(env.take_action_chunk, [[{"a": 1}, {"a": 1}, {"a": 1}]])
             time.sleep(0.05)
 
             # Concurrent read tools must NOT block on _write_lock.
             t0 = time.perf_counter()
-            snap = pool.submit(env.observe).result(timeout=2.0)
+            snap = pool.submit(env.get_obs).result(timeout=2.0)
             health = pool.submit(env.health).result(timeout=2.0)
             read_elapsed = time.perf_counter() - t0
 
-            # Concurrent write tool serializes safely behind step_chunk.
-            fut_step = pool.submit(env.step, [{"a": 1}])
+            # Concurrent write tool serializes safely behind take_action_chunk.
+            fut_step = pool.submit(env.take_action, [{"a": 1}])
 
             chunk_res = fut_chunk.result(timeout=5.0)
             step_res = fut_step.result(timeout=5.0)
@@ -186,7 +186,7 @@ def test_source_base_env_lock_free_reads_and_serialized_writes() -> None:
 
 @pytest.mark.asyncio
 async def test_single_connection_async_rpc_lock_free_cancel_chunk() -> None:
-    """cancel_chunk() bypasses _sim_lock and stops an in-flight step_chunk at the next step."""
+    """cancel_chunk() bypasses _sim_lock and stops an in-flight take_action_chunk at the next step."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.12)
     server = RpcEnvServer(
         backend,
@@ -211,7 +211,7 @@ async def test_single_connection_async_rpc_lock_free_cancel_chunk() -> None:
 
             t_start = time.perf_counter()
             chunk_res, cancel_res = await asyncio.gather(
-                env.step_chunk([[{"a": 1}] * 8]),
+                env.take_action_chunk([[{"a": 1}] * 8]),
                 _cancel_soon(),
             )
             total_elapsed = time.perf_counter() - t_start
@@ -223,7 +223,7 @@ async def test_single_connection_async_rpc_lock_free_cancel_chunk() -> None:
             assert total_elapsed < 0.60
 
             # Episode stays live after cancel_chunk() so subsequent steps still work.
-            next_res = await env.step([{"a": 1}])
+            next_res = await env.take_action([{"a": 1}])
             assert next_res["step_counts"][0] == chunk_res["executed_steps"][0] + 1
     finally:
         await server.stop()
@@ -231,8 +231,29 @@ async def test_single_connection_async_rpc_lock_free_cancel_chunk() -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_rpc_cancel_chunk_can_target_one_slot() -> None:
+    backend = FakeRobotEnv(step_delay_s=0.03)
+    server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
+    await server.start()
+    try:
+        async with connect_rpc_async(server.url) as env:
+            await env.create_session(tasks="align_blocks", num_envs=2, max_steps=10)
+            await env.reset()
+            chunk = asyncio.create_task(env.take_action_chunk([[{}] * 4, [{}] * 4]))
+            await asyncio.sleep(0.01)
+            assert await env.cancel_chunk(env_ids=[0]) == {"ok": True}
+            result = await asyncio.wait_for(chunk, 2.0)
+            assert result["cancelled"] is True
+            assert 0 <= result["executed_steps"][0] < 4
+            assert result["executed_steps"][1] == 4
+    finally:
+        await server.stop()
+        backend.close()
+
+
+@pytest.mark.asyncio
 async def test_single_connection_async_rpc_abort_interrupts_inflight_chunk() -> None:
-    """abort() signals cancel lock-free first so it does not stall behind a long step_chunk."""
+    """abort() signals cancel lock-free first so it does not stall behind a long take_action_chunk."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.12)
     server = RpcEnvServer(
         backend,
@@ -250,7 +271,7 @@ async def test_single_connection_async_rpc_abort_interrupts_inflight_chunk() -> 
 
             t_start = time.perf_counter()
             chunk_res, abort_res = await asyncio.gather(
-                env.step_chunk([[{"a": 1}] * 8]),
+                env.take_action_chunk([[{"a": 1}] * 8]),
                 _abort_soon(),
             )
             total_elapsed = time.perf_counter() - t_start
@@ -266,7 +287,7 @@ async def test_single_connection_async_rpc_abort_interrupts_inflight_chunk() -> 
 
 
 def test_exam_view_over_sync_rpc_cancel_chunk_mid_flight() -> None:
-    """SessionLink (exam-safe) can cancel an in-flight step_chunk over sync RpcEnv."""
+    """SessionLink (exam-safe) can cancel an in-flight take_action_chunk over sync RpcEnv."""
     backend = _ConcurrencyTrackedEnv(step_delay_s=0.12)
     server = RpcEnvServer(
         backend,
@@ -293,7 +314,7 @@ def test_exam_view_over_sync_rpc_cancel_chunk_mid_flight() -> None:
             view = exam_view(auth=issue_token(examiner))
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fut_chunk = pool.submit(view.step_chunk, [[{"a": 1}] * 8])
+                fut_chunk = pool.submit(view.take_action_chunk, [[{"a": 1}] * 8])
                 time.sleep(0.08)
                 cancel_res = pool.submit(view.cancel_chunk).result(timeout=2.0)
                 chunk_res = fut_chunk.result(timeout=5.0)

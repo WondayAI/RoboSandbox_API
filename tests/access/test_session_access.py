@@ -22,7 +22,11 @@ from robosandbox_api import (
     SensorConfig,
     ServerConfig,
     connect_rpc_async,
+    field_spec,
+    gripper_spec,
+    joint_spec,
     open_source,
+    pose_spec,
 )
 from robosandbox_api.access import (
     SessionAuth,
@@ -35,8 +39,12 @@ from robosandbox_api.access import (
     revoke_token,
     revoke_token_async,
 )
+from robosandbox_api.access.policy import ObservationPolicy, public_result
 from robosandbox_api.base_env.rpc import RpcFrame, decode_frame, encode_frame
+from robosandbox_api.data_format import TIME_FIELDS
 from tests.fake_env import FakeRobotEnv
+
+JOINTS = [f"joint{i}" for i in range(1, 7)]
 
 
 class RichEnv(FakeRobotEnv):
@@ -44,52 +52,38 @@ class RichEnv(FakeRobotEnv):
 
     def _build_obs(self, idx):
         obs = super()._build_obs(idx)
-        obs["extra_info"] = {"object_pose": [1]}
-        obs["state"]["object_pose"] = [2]
-        obs["state"]["q"] = {"hidden": 3}
+        obs["time"]["wall_clock"] = 1
+        obs["state"]["object"] = {"pose": [2] * 7}
+        obs["state"]["left_arm"]["ee_wrench"] = np.zeros(6)
+        obs["state"]["left_arm"]["tcp_pose"] = {"hidden": 3}
         obs["vision"]["cam_head"]["distortion"] = np.array([0.1])
-        obs["metadata"] = {
-            "secret": True,
-            "camera_spec": {
-                "cam_head": {
-                    "intrinsic_matrix": np.eye(3),
-                    "actor_segmentation": np.ones(1),
-                }
-            },
-        }
+        obs["metadata"] = {"secret": True}
         return obs
 
     def describe_task(self, *args, **kwargs):
         spec = super().describe_task(*args, **kwargs)
-        spec["observation_schema"] = {
-            "state": {
-                "left_arm_joint_state": {
-                    "shape": [6],
-                    "dtype": "float32",
-                    "unit": "rad",
-                    "private": "secret",
-                    "frame": {"score": 1},
-                },
-                "object_pose": {"shape": [7]},
-                "q": {"shape": [3]},
-            },
-            "vision": {
-                "cam_head": {
-                    "color": {"shape": [16, 16, 3], "dtype": "uint8"},
-                    "depth": {"shape": [16, 16]},
-                    "intrinsics": {"shape": [3, 3]},
-                    "extrinsics": {"shape": [4, 4]},
-                    "distortion": {"shape": [1]},
-                    "segmentation": {"shape": [16, 16]},
-                },
-                "private_camera": {"color": {"shape": [20, 20, 3]}},
-            },
-            "extra_info": {"goal": "secret"},
+        metadata = spec["metadata"]
+        state = metadata["state_spec"]
+        state["left_arm"]["joint_state"].update(private="secret", frame={"score": 1})
+        # Declared, but the frames carry no array for it.
+        state["left_arm"]["tcp_pose"] = pose_spec("base", source="estimated")
+        state["object"] = {"pose": pose_spec("env", source="measured")}
+        state["right_arm"] = {
+            "ee_pose": pose_spec("base", source="ground_truth"),
+            "joint_state": {**joint_spec(JOINTS, source="measured"), "privileged": True},
         }
-        return {**spec, "private": 3, "metadata": {"score": 1}}
+        metadata["camera_spec"]["cam_head"].update(
+            mount_link="head_camera_link",
+            distortion_model="plumb_bob",
+            distortion_coefficients=[0.1, 0.0, 0.0, 0.0, 0.0],
+            actor_segmentation=[1],
+        )
+        metadata["camera_spec"]["private_camera"] = {"sensor_type": "camera", "shape": [20, 20, 3]}
+        metadata["score"] = 1
+        return {**spec, "private": 3, "extensions": {"goal": "secret"}}
 
-    def _on_step(self, *args, **kwargs):
-        result = super()._on_step(*args, **kwargs)
+    def _on_take_action(self, *args, **kwargs):
+        result = super()._on_take_action(*args, **kwargs)
         result["private"] = "hidden"
         result["infos"] = [
             {"final_observation": obs, "success": True, "score": 100}
@@ -111,39 +105,59 @@ async def serving(backend=None, *, secret="service"):
         backend.close()
 
 
+def paths(tree):
+    return {part: set(fields) for part, fields in tree.items()}
+
+
 def assert_public(obs, *, depth=False, calibration=False):
-    assert "extra_info" not in obs
-    assert set(obs["state"]) == {"left_arm_joint_state"}
-    assert "secret" not in obs["metadata"]
-    spec = obs["metadata"]["camera_spec"]["cam_head"]
-    assert "actor_segmentation" not in spec
-    assert ("intrinsic_matrix" in spec) == calibration
+    assert set(obs) <= {"data_format_version", "instruction", "time", "state", "vision"}
+    assert set(obs["time"]) <= TIME_FIELDS
+    assert paths(obs["state"]) == {"left_arm": {"joint_state"}}
     cam = obs["vision"]["cam_head"]
-    assert ("depth" in cam) == depth
-    assert ("intrinsics" in cam) == ("extrinsics" in cam) == ("distortion" in cam) == calibration
-    assert {"actor_segmentation", "pointcloud", "segmentation", "approximate_depth"}.isdisjoint(cam)
+    assert ("depth" in cam) == ("approximate_depth" in cam) == depth
+    assert ("intrinsics" in cam) == ("extrinsics" in cam) == calibration
+    assert {"pointcloud", "segmentation", "distortion"}.isdisjoint(cam)
+
+
+def assert_public_spec(spec, *, calibration=False):
+    assert not {"private", "extensions"} & set(spec)
+    metadata = spec["metadata"]
+    assert "score" not in metadata
+    # Declared fields stay in the spec even when a frame carries no array for them.
+    assert paths(metadata["state_spec"]) == {"left_arm": {"joint_state", "tcp_pose"}}
+    assert metadata["state_spec"]["left_arm"]["joint_state"] == {
+        "shape": [6], "dtype": "float64", "unit": "rad", "source": "measured", "names": JOINTS,
+    }
+    camera = metadata["camera_spec"]
+    assert set(camera) == {"cam_head"}
+    expected = {"sensor_type", "shape", "mount_link"}
+    if calibration:
+        expected |= {"distortion_model", "distortion_coefficients"}
+    assert set(camera["cam_head"]) == expected
 
 
 def assert_step(result):
-    assert {
-        "rewards",
-        "chunk_rewards",
-        "reward_breakdown",
-        "private",
-        "terminated",
-        "truncated",
-        "terminal_reasons",
-    }.isdisjoint(result)
-    assert_public(result["observations"][0])
-    assert set(result["infos"][0]) == {"final_observation"}
-    assert_public(result["infos"][0]["final_observation"])
+    assert set(result) == {"step_counts", "dones", "executed"}
+    assert result["executed"] == [True]
+
+
+def assert_chunk(result):
+    assert set(result) == {"step_counts", "dones", "executed_steps", "cancelled"}
+    assert result["cancelled"] is False
 
 
 def test_full_and_exam_share_one_episode_without_changing_owner_data():
     with open_source(RichEnv) as owner:
         owner.create_session(tasks="align_blocks", sensors=SensorConfig(True, True))
-        initial = owner.reset()
-        assert "object_pose" in initial["observations"][0]["state"]
+        owner.reset()
+        initial = owner.get_obs()
+        assert {"object", "left_arm"} <= set(initial["observations"][0]["state"])
+        assert "extensions" in initial["observations"][0]
+        policy = ObservationPolicy({"task_specs": list(owner.task_specs)})
+        infos = [{"final_observation": initial["observations"][0], "success": True, "score": 100}]
+        public = public_result({"infos": infos}, {"depth": False, "calibration": False}, policy)
+        assert set(public["infos"][0]) == {"final_observation"}
+        assert_public(public["infos"][0]["final_observation"])
         with link_session(env=owner) as link:
             for name in (
                 "create_session",
@@ -159,154 +173,289 @@ def test_full_and_exam_share_one_episode_without_changing_owner_data():
             ):
                 assert not hasattr(link, name)
             assert owner.step_call_count == 0
-            assert not {"private", "metadata"}.intersection(link.task_specs[0])
-            schema = link.task_specs[0]["observation_schema"]
-            assert set(schema) == {"state", "vision"}
-            assert schema["state"] == {
-                "left_arm_joint_state": {"shape": [6], "dtype": "float32", "unit": "rad"}
-            }
-            schema["state"]["left_arm_joint_state"]["shape"][0] = 99
-            assert link.task_specs[0]["observation_schema"]["state"]["left_arm_joint_state"]["shape"] == [6]
-            assert "object_pose" in owner.task_specs[0]["observation_schema"]["state"]
-            assert_public(link.get_obs()[0])
-            assert_public(link.observe()["observations"][0])
-            frame = link.get_obs()[0]["vision"]["cam_head"]["color"]
+            spec = link.task_specs[0]
+            assert_public_spec(spec)
+            spec["metadata"]["state_spec"]["left_arm"]["joint_state"]["shape"][0] = 99
+            assert link.task_specs[0]["metadata"]["state_spec"]["left_arm"]["joint_state"]["shape"] == [6]
+            assert "object" in owner.task_specs[0]["metadata"]["state_spec"]
+            assert_public(link.get_obs()["observations"][0])
+            assert_public(link.get_obs()["observations"][0])
+            frame = link.get_obs()["observations"][0]["vision"]["cam_head"]["color"]
             frame[:] = 0
-            assert np.any(link.get_obs()[0]["vision"]["cam_head"]["color"])
-            assert_step(link.step([{}]))
-            chunk = link.step_chunk([[{}, {}]], return_intermediate_obs=True)
-            assert_step(chunk)
-            for batch in chunk["intermediate_observations"]:
-                assert_public(batch[0])
+            assert np.any(link.get_obs()["observations"][0]["vision"]["cam_head"]["color"])
+            assert_step(link.take_action([{}]))
+            assert link.get_obs()["observations"][0]["time"]["sim_step"] == 1
+            current = link.get_obs()["observations"][0]
+            assert_public(current)
+            assert current["time"]["sim_step"] == 1
+            chunk = link.take_action_chunk([[{}, {}]])
+            assert_chunk(chunk)
+            assert chunk["executed_steps"] == [2] and chunk["step_counts"] == [3]
+            assert link.get_obs()["observations"][0]["time"]["sim_step"] == 3
+            current = link.get_obs()["observations"][0]
+            assert_public(current)
+            assert current["time"]["sim_step"] == 3
         assert owner.step_call_count == 3
-        full = owner.step([{}])
-        assert "rewards" in full and full["infos"][0]["success"]
-        assert "object_pose" in full["observations"][0]["state"]
+        full = owner.take_action([{}])
+        assert_step(full)
+        assert "object" in owner.get_obs()["observations"][0]["state"]
         assert owner.finish()["step_counts"] == [4]
 
 
-async def test_mobile_proprioception_and_ground_truth_across_the_episode():
-    readings = {
-        "joint_pos": 12, "joint_vel": 12, "base_twist_b": 3,
-        "base_lin_vel_b": 3, "base_ang_vel_b": 3,
-        "wheel_pos": 2, "wheel_vel": 2, "odom_pose": 7, "odom_fused_pose": 7,
-        "left_ee_aperture": 1, "right_ee_aperture": 1,
-        "left_base_ee_pose": 7, "right_base_ee_pose": 7,
+async def test_mobile_robot_links_keep_robot_frame_readings_only():
+    state_spec = {
+        "left_arm": {
+            "joint_state": joint_spec(JOINTS, source="measured"),
+            "joint_vel": field_spec(6, unit="rad/s", source="measured"),
+            # Measured from the arm's own base, which moves with the robot.
+            "ee_pose": pose_spec("base", reference_link="left_base", source="estimated"),
+            # A pose fixed to the scene reveals where the robot is.
+            "tcp_pose": pose_spec("env", source="estimated"),
+        },
+        "right_arm": {
+            "joint_state": joint_spec(JOINTS, source="measured"),
+            "ee_pose": pose_spec("base", source="estimated"),
+            # So does a base-frame pose measured from the scene origin.
+            "tcp_pose": pose_spec("base", reference_link="env", source="estimated"),
+            "ee_wrench": field_spec(6, frame="ee", source="ground_truth"),
+        },
+        "left_ee": {"joint_state": gripper_spec(source="commanded")},
+        "right_ee": {"joint_state": gripper_spec(source="commanded")},
+        "base": {
+            "pose": pose_spec("odom", source="estimated"),
+            "twist": field_spec(6, frame="base", source="measured"),
+        },
+        "torso": {"pose": {**pose_spec("base"), "privileged": True}},
+        # A declaration cannot admit a name outside the data format.
+        "wheel": {"slip_ratio": field_spec(2, privileged=False)},
+        "object": {"pose": pose_spec("env", source="measured")},
     }
-    hidden = {
-        "base_pose_env": 7, "wheel_slip_ratio": 2, "base_pose": 7,
-        "left_ee_pose": 7, "right_ee_pose": 7, "object_pose": 7,
+    visible = {
+        "left_arm": {"joint_state", "joint_vel", "ee_pose"},
+        "right_arm": {"joint_state", "ee_pose"},
+        "left_ee": {"joint_state"},
+        "right_ee": {"joint_state"},
+        "base": {"pose", "twist"},
     }
-    dims = readings | hidden
+    wrist_camera = {
+        "sensor_type": "camera", "shape": [16, 16, 3], "mount_link": "left_camera_link",
+        "reference_link": "left_base",
+    }
 
     class MobileEnv(RichEnv):
         def describe_task(self, *args, **kwargs):
             spec = super().describe_task(*args, **kwargs)
-            state = {key: {"shape": [dim]} for key, dim in dims.items()}
-            # A declaration cannot admit a simulator-only key.
-            state["wheel_slip_ratio"]["privileged"] = False
-            state["base_pose_env"]["privileged"] = False
-            state["left_ee_pose"]["frame"] = "world"
-            spec["observation_schema"]["state"] = state
-            return spec
-
-        def _build_obs(self, idx):
-            obs = super()._build_obs(idx)
-            obs["state"] = {k: np.arange(n, dtype=np.float32) for k, n in dims.items()}
-            obs["metadata"].update({
-                "frequency_hz": 25,
-                "action_spec": {"joint_names": ["j0", "j1"], "goal": [1]},
-                "robot_spec": {"joint_names": ["j0", "j1"], "base_pose_env": [2]},
-            })
-            obs["metadata"]["camera_spec"]["cam_head"]["extrinsic_matrix"] = np.eye(4)
-            obs["vision"]["cam_head"]["extrinsic_base_matrix"] = np.eye(4)
-            return obs
-
-    def check(obs):
-        assert set(obs["state"]) == set(readings)
-        np.testing.assert_array_equal(obs["state"]["odom_fused_pose"], np.arange(7))
-        assert obs["metadata"]["frequency_hz"] == 25
-        for name in ("robot_spec", "action_spec"):
-            assert obs["metadata"][name] == {"joint_names": ["j0", "j1"]}
-        assert "extrinsic_matrix" not in obs["metadata"]["camera_spec"]["cam_head"]
-        camera = obs["vision"]["cam_head"]
-        assert "extrinsics" not in camera
-        assert {"depth", "intrinsics", "extrinsic_base_matrix"} <= camera.keys()
-
-    sensors = SensorConfig(depth=True, calibration=True)
-    async with serving(MobileEnv()) as (_, env):
-        await env.create_session(tasks="align_blocks", sensors=sensors, max_steps=8)
-        full = await env.reset()
-        assert set(full["observations"][0]["state"]) == set(dims)
-        auth = await issue_token_async(env, sensors=sensors)
-        for kwargs in ({"env": env, "sensors": sensors}, {"auth": auth}):
-            async with await exam_view_async(**kwargs) as view:
-                schema = view.task_specs[0]["observation_schema"]
-                assert set(schema["state"]) == set(readings)
-                assert "extrinsics" not in schema["vision"]["cam_head"]
-                check(view.get_obs()[0])
-                check((await view.observe())["observations"][0])
-                check((await view.step([{}]))["observations"][0])
-                chunk = await view.step_chunk([[{}, {}]], return_intermediate_obs=True)
-                check(chunk["observations"][0])
-                for batch in chunk["intermediate_observations"]:
-                    check(batch[0])
-                check(chunk["infos"][0]["final_observation"])
-        owner = (await env.observe())["observations"][0]
-        assert set(owner["state"]) == set(dims)
-        assert "extrinsics" in owner["vision"]["cam_head"]
-        assert set(env.task_specs[0]["observation_schema"]["state"]) == set(dims)
-
-
-def test_slot_specific_sensor_sources_and_frames_follow_subset_order():
-    class MixedEnv(FakeRobotEnv):
-        def describe_task(self, task_name, *args, **kwargs):
-            spec = super().describe_task(task_name, *args, **kwargs)
-            mobile = task_name == "cover_blocks"
-            spec["is_mobile"] = mobile
-            spec["observation_schema"] = {"state": {
-                "left_ee_pose": {"frame": "world"},
-                "right_ee_pose": {"frame": "robot_base"},
-                "base_pose": {"shape": [7], "privileged": not mobile},
-                "joint_vel": {"shape": [2], "privileged": mobile},
-            }}
+            metadata = spec["metadata"]
+            metadata["frequency_hz"] = 25.0
+            metadata["robot_spec"]["is_mobile"] = True
+            metadata["robot_spec"]["parts"]["base"] = {"kind": "base", "pose_in_env": [2]}
+            metadata["action_spec"]["base"] = {
+                "twist": {**field_spec(3, frame="base", mode="velocity"), "goal": [1]}
+            }
+            metadata["state_spec"] = state_spec
+            metadata["camera_spec"]["cam_left_wrist"] = wrist_camera
             return spec
 
         def _build_obs(self, idx):
             obs = super()._build_obs(idx)
             obs["state"] = {
-                "left_ee_hand_joints": np.arange(20), "right_ee_hand_joints": np.arange(20),
-                "left_ee_pose": [0] * 7, "right_ee_pose": [0] * 7,
-                "base_pose": [0] * 7, "joint_vel": [0, 0],
-                "arm_joint_state": [0], "ee_joint_state": [0],
-                "left_ee_aperture": {"secret": 1}, "unreviewed": [1],
+                part: {name: np.arange(int(np.prod(f["shape"])), dtype=np.float64) for name, f in fields.items()}
+                for part, fields in state_spec.items()
+            }
+            obs["state"]["head"] = {"pose": np.zeros(7)}
+            obs["vision"]["cam_left_wrist"] = dict(obs["vision"]["cam_head"])
+            return obs
+
+    def check(obs):
+        assert paths(obs["state"]) == visible
+        np.testing.assert_array_equal(obs["state"]["base"]["pose"], np.arange(7))
+        # A scene camera's pose from the moving base would reveal its motion, so links of a
+        # mobile robot receive no extrinsics at all.
+        for camera in ("cam_head", "cam_left_wrist"):
+            assert {"depth", "intrinsics"} <= obs["vision"][camera].keys()
+            assert "extrinsics" not in obs["vision"][camera]
+
+    sensors = SensorConfig(depth=True, calibration=True)
+    async with serving(MobileEnv()) as (_, env):
+        await env.create_session(tasks="align_blocks", sensors=sensors, max_steps=8)
+        await env.reset()
+        full = await env.get_obs()
+        assert set(full["observations"][0]["state"]) == set(state_spec) | {"head"}
+        auth = await issue_token_async(env, sensors=sensors)
+        for kwargs in ({"env": env, "sensors": sensors}, {"auth": auth}):
+            async with await exam_view_async(**kwargs) as view:
+                metadata = view.task_specs[0]["metadata"]
+                assert paths(metadata["state_spec"]) == visible
+                ee_pose = metadata["state_spec"]["left_arm"]["ee_pose"]
+                assert ee_pose["reference_link"] == "left_base"
+                assert metadata["frequency_hz"] == 25.0
+                assert metadata["robot_spec"]["parts"]["base"] == {"kind": "base"}
+                assert metadata["action_spec"]["base"]["twist"] == field_spec(3, frame="base", mode="velocity")
+                assert metadata["camera_spec"]["cam_left_wrist"] == wrist_camera
+                check((await view.get_obs())["observations"][0])
+                check((await view.get_obs())["observations"][0])
+                assert_step(await view.take_action([{}]))
+                check((await view.get_obs())["observations"][0])
+                assert_chunk(await view.take_action_chunk([[{}, {}]]))
+                check((await view.get_obs())["observations"][0])
+        owner = (await env.get_obs())["observations"][0]
+        assert set(owner["state"]) == set(state_spec) | {"head"}
+        assert "extrinsics" in owner["vision"]["cam_head"]
+        assert set(env.task_specs[0]["metadata"]["state_spec"]) == set(state_spec)
+
+
+def test_mobile_robot_measured_from_the_scene_origin_keeps_only_its_own_frames():
+    # A robot of separately mounted parts measures its base frame from the scene origin.
+    unframed = {"shape": [7], "unit": "m", "source": "estimated"}
+    state_spec = {
+        "left_arm": {
+            "joint_state": joint_spec(JOINTS, source="measured"),
+            "ee_pose": pose_spec("base", source="estimated"),
+            "tcp_pose": pose_spec("base", reference_link="left_base", source="estimated"),
+        },
+        # Poses default to the base frame, and only a link name can replace its anchor.
+        "right_arm": {
+            "ee_pose": unframed,
+            "tcp_pose": {**pose_spec("base", source="estimated"), "reference_link": ""},
+        },
+        "head": {"pose": {**pose_spec("base", source="estimated"), "reference_link": 5}},
+        "torso": {"pose": {**pose_spec("base", source="estimated"), "reference_link": False}},
+        "left_foot": {"ee_pose": {**unframed, "frame": 0}},
+        "right_foot": {"ee_pose": {**pose_spec("base", source="estimated"), "reference_link": []}},
+        "base": {"pose": {**unframed, "frame": None}},
+    }
+    obs = {"state": {
+        "left_arm": {"joint_state": np.zeros(6), "ee_pose": np.zeros(7), "tcp_pose": np.zeros(7)},
+        "right_arm": {"ee_pose": np.zeros(7), "tcp_pose": np.zeros(7)},
+        "head": {"pose": np.zeros(7)},
+        "torso": {"pose": np.zeros(7)},
+        "left_foot": {"ee_pose": np.zeros(7)},
+        "right_foot": {"ee_pose": np.zeros(7)},
+        "base": {"pose": np.zeros(7)},
+    }}
+    sensors = {"depth": False, "calibration": False}
+
+    def visible(base_link):
+        spec = {"metadata": {
+            "robot_spec": {"name": "pair", "is_mobile": True, "base_link": base_link},
+            "state_spec": state_spec,
+        }}
+        policy = ObservationPolicy({"task_specs": [spec]})
+        public = public_result({"observations": [obs]}, sensors, policy)
+        return paths(public["observations"][0]["state"])
+
+    # base/pose defaults to odom, which starts at the robot.
+    assert visible("env") == {"left_arm": {"joint_state", "tcp_pose"}, "base": {"pose"}}
+    assert visible("chassis") == {
+        "left_arm": {"joint_state", "ee_pose", "tcp_pose"},
+        "right_arm": {"ee_pose", "tcp_pose"},
+        "base": {"pose"},
+    }
+
+
+def test_slot_that_drives_a_base_counts_as_mobile_without_a_declaration():
+    # A first frame may not carry the chassis reading yet.
+    obs = {"state": {}, "vision": {"cam_head": {
+        "color": np.zeros((2, 2, 3), np.uint8), "intrinsics": np.eye(3), "extrinsics": np.eye(4),
+    }}}
+    sensors = {"depth": False, "calibration": True}
+
+    def camera(action_spec):
+        policy = ObservationPolicy({"task_specs": [{"metadata": {"action_spec": action_spec}}]})
+        return set(public_result({"observations": [obs]}, sensors, policy)["observations"][0][
+            "vision"]["cam_head"])
+
+    assert camera({"base": {"twist": field_spec(3, mode="velocity")}}) == {"color", "intrinsics"}
+    assert camera({"arm": {"joint_state": joint_spec(JOINTS)}}) == {
+        "color", "intrinsics", "extrinsics",
+    }
+
+
+async def test_slot_specific_declarations_and_frames_follow_subset_order():
+    class MixedEnv(FakeRobotEnv):
+        def describe_task(self, task_name, *args, **kwargs):
+            spec = super().describe_task(task_name, *args, **kwargs)
+            mobile = task_name == "cover_blocks"
+            spec["metadata"]["robot_spec"]["is_mobile"] = mobile
+            spec["metadata"]["state_spec"] = {
+                "left_arm": {
+                    "joint_state": joint_spec(JOINTS, source="measured"),
+                    "ee_pose": pose_spec("env", source="estimated"),
+                    "joint_vel": field_spec(6, unit="rad/s", privileged=mobile),
+                },
+                "right_arm": {"ee_pose": pose_spec("base", source="estimated")},
+                "base": {"pose": {**pose_spec("odom"), "privileged": not mobile}},
+                "left_ee": {"joint_state": field_spec(20, unit="rad")},
+                "right_ee": {"joint_state": field_spec(20, unit="rad")},
+            }
+            return spec
+
+        def _build_obs(self, idx):
+            obs = super()._build_obs(idx)
+            obs["state"] = {
+                "left_arm": {"joint_state": np.zeros(6), "ee_pose": [0] * 7, "joint_vel": [0] * 6},
+                "right_arm": {"ee_pose": [0] * 7},
+                "base": {"pose": [0] * 7},
+                "left_ee": {"joint_state": np.arange(20)},
+                "right_ee": {"joint_state": np.arange(20)},
+                "torso": {"lift": [1]},
             }
             return obs
 
     common = {
-        "left_ee_hand_joints", "right_ee_hand_joints", "right_ee_pose",
-        "arm_joint_state", "ee_joint_state",
+        "left_arm": {"joint_state"},
+        "right_arm": {"ee_pose"},
+        "left_ee": {"joint_state"},
+        "right_ee": {"joint_state"},
     }
-    fixed = common | {"left_ee_pose", "joint_vel"}
-    mobile = common | {"base_pose"}
+    fixed = {**common, "left_arm": {"joint_state", "ee_pose", "joint_vel"}}
+    mobile = {**common, "base": {"pose"}}
     with MixedEnv() as env:
         env.create_session(tasks=["align_blocks", "cover_blocks"])
         env.reset()
         with link_session(env=env) as view:
-            assert [set(o["state"]) for o in view.get_obs()] == [fixed, mobile]
-            subset = view.observe(env_ids=[1, 0])["observations"]
-            assert [set(o["state"]) for o in subset] == [mobile, fixed]
-            schema = view.task_specs[1]["observation_schema"]["state"]
-            assert schema == {"base_pose": {"shape": [7]}, "right_ee_pose": {"frame": "robot_base"}}
+            assert [paths(o["state"]) for o in view.get_obs()["observations"]] == [fixed, mobile]
+            subset = view.get_obs(env_ids=[1, 0])
+            assert set(subset) == {"observations", "step_counts", "dones"}
+            assert [paths(o["state"]) for o in subset["observations"]] == [mobile, fixed]
+            state_spec = view.task_specs[1]["metadata"]["state_spec"]
+            assert paths(state_spec) == mobile
+            assert state_spec["base"]["pose"]["frame"] == "odom"
+
+    async with serving(MixedEnv()) as (_, env):
+        await env.create_session(tasks=["align_blocks", "cover_blocks"])
+        await env.reset()
+        auth = await issue_token_async(env)
+        for kwargs in ({"env": env}, {"auth": auth}):
+            async with await link_session_async(**kwargs) as view:
+                subset = await view.get_obs(env_ids=[1, 0])
+                assert set(subset) == {"observations", "step_counts", "dones"}
+                assert [paths(o["state"]) for o in subset["observations"]] == [mobile, fixed]
+                single = await view.get_obs(env_ids=[1])
+                assert paths(single["observations"][0]["state"]) == mobile
+        full = await env.get_obs(env_ids=[1])
+        assert "joint_vel" in full["observations"][0]["state"]["left_arm"]
 
 
 def test_sparse_final_frame_cannot_restore_mobile_world_transforms():
     class SparseEnv(RichEnv):
+        def describe_task(self, *args, **kwargs):
+            spec = super().describe_task(*args, **kwargs)
+            # Without a declaration, a chassis reading marks the slot as mobile.
+            del spec["metadata"]["robot_spec"]["is_mobile"]
+            spec["metadata"]["state_spec"]["left_arm"] = {
+                "joint_state": joint_spec(JOINTS, source="measured"),
+                "ee_pose": pose_spec("env", source="estimated"),
+                # On a mobile robot, a frame that is not a known robot frame is withheld.
+                "tcp_pose": {**pose_spec("base"), "frame": {"score": 1}},
+            }
+            return spec
+
         def _build_obs(self, idx):
             obs = super()._build_obs(idx)
-            obs["state"]["left_ee_pose"] = [0] * 7
+            obs["state"]["left_arm"].update(ee_pose=[0] * 7, tcp_pose=[0] * 7)
             if not self._step_counts[idx]:
-                obs["state"]["base_twist_b"] = [0] * 3
+                obs["state"]["base"] = {"twist": [0] * 6}
             return obs
 
     sensors = SensorConfig(calibration=True)
@@ -314,12 +463,47 @@ def test_sparse_final_frame_cannot_restore_mobile_world_transforms():
         env.create_session(tasks="align_blocks", max_steps=1, sensors=sensors)
         env.reset()
         with exam_view(env=env, sensors=sensors) as view:
-            assert "base_twist_b" in view.get_obs()[0]["state"]
-            step = view.step([{}])
-            final = step["infos"][0]["final_observation"]
-            assert "left_ee_pose" not in final["state"]
+            first = view.get_obs()["observations"][0]
+            assert paths(first["state"]) == {"left_arm": {"joint_state"}}
+            assert "extrinsics" not in first["vision"]["cam_head"]
+            assert_chunk(view.take_action_chunk([[{}]]))
+            final = view.get_obs()["observations"][0]
+            assert "base" not in env.get_obs()["observations"][0]["state"]
+            assert paths(final["state"]) == {"left_arm": {"joint_state"}}
             assert "extrinsics" not in final["vision"]["cam_head"]
             assert "intrinsics" in final["vision"]["cam_head"]
+
+
+def test_visuotactile_frames_and_reference_image_reach_links():
+    class TactileEnv(FakeRobotEnv):
+        def describe_task(self, *args, **kwargs):
+            spec = super().describe_task(*args, **kwargs)
+            spec["metadata"]["camera_spec"]["cam_left_tactile_pad_0"] = {
+                "sensor_type": "visuotactile",
+                "shape": [16, 16, 3],
+                "mount_link": "left_pad",
+                "reference_color": np.zeros((16, 16, 3), dtype=np.uint8),
+            }
+            return spec
+
+        def _build_obs(self, idx):
+            obs = super()._build_obs(idx)
+            obs["vision"]["cam_left_tactile_pad_0"] = {
+                "color": np.zeros((16, 16, 3), dtype=np.uint8),
+                "displacement_px": np.zeros((16, 16, 2), dtype=np.float32),
+                "indentation": np.zeros((16, 16), dtype=np.float32),
+                "depth": np.zeros((16, 16), dtype=np.float32),
+            }
+            return obs
+
+    with TactileEnv() as env:
+        env.create_session(tasks="align_blocks", sensors=SensorConfig(depth=True))
+        env.reset()
+        with exam_view(env=env) as view:
+            pad = view.get_obs()["observations"][0]["vision"]["cam_left_tactile_pad_0"]
+            assert set(pad) == {"color", "displacement_px", "indentation"}
+            camera = view.task_specs[0]["metadata"]["camera_spec"]["cam_left_tactile_pad_0"]
+            assert set(camera) == {"sensor_type", "shape", "mount_link", "reference_color"}
 
 
 def test_local_link_does_not_retain_environment():
@@ -332,7 +516,7 @@ def test_local_link_does_not_retain_environment():
     gc.collect()
     assert ref() is None
     with pytest.raises(SandboxError) as err:
-        view.observe()
+        view.get_obs()
     assert err.value.code == ErrorCode.STALE_EPISODE
     view.close()
 
@@ -357,7 +541,7 @@ def test_only_an_initialized_fixed_length_episode_can_be_shared():
     env.reset()
     with pytest.raises(SandboxError):
         exam_view(env=env)
-    assert "rewards" in env.step([{}])
+    assert_step(env.take_action([{}]))
 
 
 async def test_backend_requiring_early_termination_cannot_issue_exam_access():
@@ -392,12 +576,14 @@ def test_unsupported_sensor_is_rejected_before_allocation():
 def test_generation_guards_actions_reads_and_cancellation(change):
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2)
-        batch = env.reset()["batch_id"]
+        env.reset()
+        batch = env._session.require().batch_id
         old = exam_view(env=env)
-        old.step([{}, {}])
+        old.take_action([{}, {}])
         if change == "partial":
-            assert env.reset(env_ids=[0])["batch_id"] == batch
-            assert env.observe()["step_counts"] == [0, 1]
+            env.reset(env_ids=[0])
+            assert env._session.require().batch_id == batch
+            assert env.get_obs()["step_counts"] == [0, 1]
         else:
             if change == "replace":
                 env.create_session(tasks="align_blocks", num_envs=2, force=True)
@@ -407,7 +593,7 @@ def test_generation_guards_actions_reads_and_cancellation(change):
             elif change != "reset":
                 getattr(env, change)()
             env.reset()
-        for op in (old.observe, old.cancel_chunk, lambda: old.step([{}, {}])):
+        for op in (old.get_obs, old.cancel_chunk, lambda: old.take_action([{}, {}])):
             with pytest.raises(SandboxError) as err:
                 op()
             assert err.value.code == ErrorCode.STALE_EPISODE
@@ -429,24 +615,46 @@ async def test_sensor_protocol_identical_for_env_and_auth(calibration, depth):
         )
         await env.reset()
         auth = await issue_token_async(env, sensors=sensors)
-        expected = {"color"}
-        if depth:
-            expected.add("depth")
-        if calibration:
-            expected.update({"intrinsics", "extrinsics", "distortion"})
         for kwargs in ({"env": env, "sensors": sensors}, {"auth": auth}):
             async with await exam_view_async(**kwargs) as view:
-                schema = view.task_specs[0]["observation_schema"]
-                assert set(schema["vision"]) == {"cam_head"}
-                assert set(schema["vision"]["cam_head"]) == expected
-                assert set(schema["state"]) == {"left_arm_joint_state"}
-                for obs in (view.get_obs()[0], (await view.observe())["observations"][0]):
+                assert_public_spec(view.task_specs[0], calibration=calibration)
+                for obs in ((await view.get_obs())["observations"][0], (await view.get_obs())["observations"][0]):
                     assert_public(obs, calibration=calibration, depth=depth)
                     assert isinstance(obs["vision"]["cam_head"]["color"], np.ndarray)
+                assert_step(await view.take_action([{}]))
                 assert_public(
-                    (await view.step([{}]))["observations"][0], calibration=calibration, depth=depth
+                    (await view.get_obs())["observations"][0], calibration=calibration, depth=depth
                 )
         assert (await env.finish())["step_counts"] == [2]
+
+
+def test_late_get_obs_does_not_rewind_link_status(monkeypatch):
+    with FakeRobotEnv() as env:
+        env.create_session(tasks="align_blocks", max_steps=1)
+        env.reset()
+        earlier = env.get_obs()
+        with exam_view(env=env) as view:
+            view.take_action([{}])
+            monkeypatch.setattr(env, "_on_get_obs", lambda *args, **kwargs: earlier)
+            assert view.get_obs()["step_counts"] == [0]
+            assert view.step_counts == [1] and view.is_done
+
+
+async def test_rpc_link_step_reports_skips_without_refreshing_cached_frames():
+    async with serving() as (_, env):
+        await env.create_session(tasks="align_blocks", num_envs=2, max_steps=1)
+        await env.reset()
+        await env.take_action([{}, {}])
+        await env.reset(env_ids=[1])
+        async with await link_session_async(auth=await issue_token_async(env)) as view:
+            result = await view.take_action([None, {}])
+            assert result == {"step_counts": [1, 1], "dones": [True, True], "executed": [False, True]}
+            assert view.is_done and view.step_counts == [1, 1]
+            assert [obs["time"]["sim_step"] for obs in (await view.get_obs())["observations"]] == [1, 1]
+            frame = (await view.get_obs(env_ids=[1]))["observations"][0]
+            assert_public(frame)
+            assert frame["time"]["sim_step"] == 1
+            assert [obs["time"]["sim_step"] for obs in (await view.get_obs())["observations"]] == [1, 1]
 
 
 async def test_new_local_rpc_link_starts_from_last_step_on_another_connection():
@@ -455,11 +663,11 @@ async def test_new_local_rpc_link_starts_from_last_step_on_another_connection():
         await env.create_session(tasks="align_blocks")
         await env.reset()
         async with await exam_view_async(auth=await issue_token_async(env)) as remote:
-            await remote.step([{}])
+            await remote.take_action([{}])
         async with await exam_view_async(env=env) as local:
             assert local.step_counts == [1]
-            assert local.get_obs()[0]["step"] == 1
-            assert_public(local.get_obs()[0])
+            assert (await local.get_obs())["observations"][0]["time"]["sim_step"] == 1
+            assert_public((await local.get_obs())["observations"][0])
         assert backend.step_call_count == 1
 
 
@@ -477,16 +685,16 @@ async def test_independent_grants_reconnect_revocation_and_expiry():
         with pytest.raises(SandboxError):
             await link_session_async(auth=replace(one, token="service"))
         async with await link_session_async(auth=one) as view:
-            await view.step([{}])
+            await view.take_action([{}])
         async with await link_session_async(auth=one) as view:
             assert view.step_counts == [1]
             await revoke_token_async(env, one.grant_id)
             with pytest.raises(SandboxError):
-                await view.observe()
+                await view.get_obs()
         with pytest.raises(SandboxError):
             await link_session_async(auth=one)
         async with await link_session_async(auth=two) as viewer:
-            assert_step(await viewer.step([{}]))
+            assert_step(await viewer.take_action([{}]))
         short = await issue_token_async(env, ttl_s=0.01)
         await asyncio.sleep(0.03)
         with pytest.raises(SandboxError):
@@ -515,7 +723,7 @@ from robosandbox_api.access import exam_view, SessionAuth
 with exam_view(auth=SessionAuth(**json.load(sys.stdin))) as candidate:
     assert candidate.step_counts == [0]
     assert not hasattr(candidate, 'finish')
-    result = candidate.step([{}])
+    result = candidate.take_action([{}])
     assert 'rewards' not in result
     print(result['step_counts'])
 """
@@ -539,7 +747,7 @@ async def test_direct_requests_are_bound_checked_before_replay_and_projected():
     backend = RichEnv()
     async with serving(backend) as (server, env):
         session = await env.create_session(tasks="align_blocks")
-        reset = await env.reset()
+        await env.reset()
         auth = await issue_token_async(env)
         async with websockets.connect(server.url) as ws:
 
@@ -561,9 +769,11 @@ async def test_direct_requests_are_bound_checked_before_replay_and_projected():
                 "session_snapshot",
                 "describe_task",
                 "capabilities",
+                "get_doc",
+                "get_robot_description",
             ):
                 assert (await send(method, method)).payload["code"] == ErrorCode.UNAUTHORIZED.value
-            for method in ("step", "observe", "cancel_chunk", "heartbeat"):
+            for method in ("take_action", "get_obs", "cancel_chunk", "heartbeat"):
                 denied = await send(
                     method,
                     "wrong-" + method,
@@ -572,18 +782,18 @@ async def test_direct_requests_are_bound_checked_before_replay_and_projected():
                 )
                 assert denied.payload["code"] == ErrorCode.UNAUTHORIZED.value
             denied = await send(
-                "cancel_chunk", "wrong-batch", {"batch_id": "other"}, batch_id=reset["batch_id"]
+                "cancel_chunk", "wrong-batch", {"batch_id": "other"}, batch_id=env.batch_id
             )
             assert denied.payload["code"] == ErrorCode.UNAUTHORIZED.value
             assert not backend.is_cancel_requested() and backend.step_call_count == 0
-            bad = await send("observe", "negative", {"env_ids": [-1]})
+            bad = await send("get_obs", "negative", {"env_ids": [-1]})
             assert bad.payload["code"] == ErrorCode.UNAUTHORIZED.value
             action = {"actions": [{}]}
             for _ in range(2):
-                assert_step((await send("step", "retry", action)).payload)
+                assert_step((await send("take_action", "retry", action)).payload)
             assert backend.step_call_count == 1
             await revoke_token_async(env, auth.grant_id)
-            denied = await send("step", "retry", action)
+            denied = await send("take_action", "retry", action)
             assert denied.payload["code"] == ErrorCode.UNAUTHORIZED.value
             assert backend.step_call_count == 1
 
@@ -600,7 +810,7 @@ async def test_same_request_id_cannot_replay_another_grants_sensors():
                     encode_frame(RpcFrame("hello", "bind", payload={"session_token": auth.token}))
                 )
                 assert "linked" in decode_frame(await ws.recv()).payload
-                await ws.send(encode_frame(RpcFrame("observe", "same-request-id")))
+                await ws.send(encode_frame(RpcFrame("get_obs", "same-request-id")))
                 reply = decode_frame(await ws.recv())
                 assert_public(reply.payload["observations"][0], depth=allowed, calibration=allowed)
 
@@ -630,7 +840,7 @@ async def test_link_reauthenticates_during_inflight_retry_without_double_step():
         await env.reset()
         auth = await issue_token_async(env)
         async with await exam_view_async(auth=auth) as candidate:
-            action = asyncio.create_task(candidate.step([{}]))
+            action = asyncio.create_task(candidate.take_action([{}]))
             for _ in range(100):
                 if backend.step_call_count:
                     break
@@ -667,7 +877,7 @@ async def test_episode_grant_expires_when_idle_session_is_reclaimed():
                 await env.create_session(tasks="align_blocks")
                 await env.reset()
                 with pytest.raises(SandboxError):
-                    await candidate.step([{}])
+                    await candidate.take_action([{}])
                 with pytest.raises(SandboxError):
                     await exam_view_async(auth=auth)
                 assert backend.step_call_count == 0
@@ -676,19 +886,19 @@ async def test_episode_grant_expires_when_idle_session_is_reclaimed():
         backend.close()
 
 
-async def test_async_exam_cancel_and_observe_do_not_wait_for_chunk():
+async def test_async_exam_cancel_and_get_obs_do_not_wait_for_chunk():
     backend = RichEnv(step_delay_s=0.09)
     async with serving(backend) as (_, env):
         await env.create_session(tasks="align_blocks", max_steps=20)
         await env.reset()
         async with await link_session_async(auth=await issue_token_async(env)) as view:
-            chunk = asyncio.create_task(view.step_chunk([[{}] * 12]))
+            chunk = asyncio.create_task(view.take_action_chunk([[{}] * 12]))
             for _ in range(100):
                 if backend.step_call_count:
                     break
                 await asyncio.sleep(0.01)
             assert backend.step_call_count
-            assert "rewards" not in await view.observe()
+            assert "rewards" not in await view.get_obs()
             assert not chunk.done()
             assert (await view.cancel_chunk())["ok"]
             result = await asyncio.wait_for(chunk, 3)
@@ -703,7 +913,7 @@ async def test_revoked_queued_request_cannot_reach_simulator():
         auth = await issue_token_async(env)
         async with await exam_view_async(auth=auth) as view:
             async with server._get_sim_lock():
-                step = asyncio.create_task(view.step([{}]))
+                step = asyncio.create_task(view.take_action([{}]))
                 for _ in range(100):
                     if server._sim_inflight_count:
                         break
@@ -721,21 +931,22 @@ async def test_partial_reset_invalidates_local_and_remote_rpc_links_even_on_same
     async with serving(backend) as (_, env):
         await env.create_session(tasks="align_blocks", num_envs=2)
         initial = await env.reset()
+        batch = env.batch_id
         auth = await issue_token_async(env)
         async with (
             await link_session_async(env=env) as local,
             await link_session_async(auth=auth) as remote,
         ):
-            await remote.step([{}, {}])
+            await remote.take_action([{}, {}])
             new = await env.reset(env_ids=[1])
-            assert new["batch_id"] == initial["batch_id"]
+            assert env.batch_id == batch
             assert new["episode_id"] != initial["episode_id"]
             for view in (local, remote):
-                for method in (view.observe, view.cancel_chunk):
+                for method in (view.get_obs, view.cancel_chunk):
                     with pytest.raises(SandboxError):
                         await method()
             assert not backend.is_cancel_requested()
-            assert (await env.observe())["step_counts"] == [1, 0]
+            assert (await env.get_obs())["step_counts"] == [1, 0]
         with pytest.raises(SandboxError):
             await link_session_async(auth=auth)
         for kwargs in ({"env": env}, {"auth": await issue_token_async(env)}):
@@ -751,4 +962,4 @@ async def test_authorization_does_not_migrate_to_other_instances():
         auth = await issue_token_async(owner)
         with pytest.raises(SandboxError):
             await link_session_async(auth=replace(auth, endpoint=other.url))
-        assert (await other_owner.observe())["step_counts"] == [0]
+        assert (await other_owner.get_obs())["step_counts"] == [0]

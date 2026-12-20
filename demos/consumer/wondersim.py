@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from robosandbox_api import SandboxError, connect_rpc, open_docker
+from robosandbox_api import SandboxError, connect_rpc, iter_fields, open_docker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from demos.common.docker_launch import (
@@ -14,13 +14,17 @@ from demos.common.docker_launch import (
     build_wondersim_config,
     preview_command,
 )
+from demos.common.robot_harness.actions import make_action
 
 TRACE = Path(__file__).parent / "expert_replay" / "assets" / "sample_211_pi_x5_ee_trace.json"
 REQUEST_TIMEOUT_S = 1200  # The first simulation call may need to load a large scene.
 
 
 def run_episode(env, trace, policy=None):
-    """Use the recording by default, or supply a function that maps one observation to an action."""
+    """Use the recording by default, or supply a function that maps one observation to an action.
+
+    A recorded step moves one arm. The other fields hold their current readings.
+    """
     print("Creating a session and loading the scene...", flush=True)
     env.create_session(
         tasks=trace["task_name"],
@@ -34,12 +38,12 @@ def run_episode(env, trace, policy=None):
         force=False,
     )
     try:
-        obs = env.reset(seeds=[trace["seed"]])["observations"][0]
-        print("First observation received. Running up to", len(trace["actions"]), "steps.", flush=True)
+        env.reset(seeds=[trace["seed"]])
+        print("Running up to", len(trace["actions"]), "steps.", flush=True)
         for step, recorded_action in enumerate(trace["actions"], start=1):
-            action = recorded_action if policy is None else policy(obs)
-            result = env.step([action])
-            obs = result["observations"][0]
+            obs = env.get_obs()["observations"][0]
+            action = make_action(obs, env.action_spec, action=recorded_action) if policy is None else policy(obs)
+            result = env.take_action([action])
             if result["dones"][0]:
                 break
             if step % 50 == 0:
@@ -70,12 +74,12 @@ def check_sandbox(env, trace):
     if caps.get("supported_image_encodings") and "jpeg" not in caps["supported_image_encodings"]:
         raise RuntimeError("This sample needs JPEG camera support.")
     spec = env.describe_task(task, env_cfg_type=robot, action_type=trace["action_type"])
+    metadata = spec.get("metadata") or {}
     print("Instruction", spec.get("instruction") or task)
-    print("Cameras", spec.get("cameras", []))
-    schema = spec.get("action_schema") or {}
-    if schema.get("action_type", trace["action_type"]) != trace["action_type"]:
+    print("Cameras", list(metadata.get("camera_spec") or {}))
+    if spec.get("action_type", trace["action_type"]) != trace["action_type"]:
         raise RuntimeError("This task must support end-effector control.")
-    print("Action fields", list(schema.get("keys") or spec.get("action_keys") or {}))
+    print("Action fields", [f"{p}/{f}" for p, f, _ in iter_fields(metadata.get("action_spec"))])
 
 
 def connect_to_service(args):

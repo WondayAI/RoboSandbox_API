@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import threading
 
+from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.types import clone_data
+from ..base_env.types import (
+    GetObsResult,
+    TakeActionChunkResult,
+    TakeActionResult,
+    clone_data,
+)
+from ..data_format import robot_description
 from .grants import SessionAuth
 from .local import Local
 
@@ -23,7 +30,7 @@ class _Snapshot:
 
     def _update(self, result):
         with self._lock:
-            for key in ("observations", "dones", "step_counts"):
+            for key in ("dones", "step_counts"):
                 if key in result:
                     self._data[key] = clone_data(result[key])
         return result
@@ -49,8 +56,8 @@ class _Snapshot:
         return self._data["action_type"]
 
     @property
-    def action_schema(self):
-        return clone_data(self._data["action_schema"])
+    def action_spec(self):
+        return clone_data(self._data["action_spec"])
 
     @property
     def step_counts(self):
@@ -67,8 +74,8 @@ class _Snapshot:
         with self._lock:
             return [i for i, done in enumerate(self._data["dones"]) if not done]
 
-    def get_obs(self, env_ids=None):
-        """Copy the last delivered public observations without an RPC."""
+    def initial_obs(self, env_ids=None):
+        """Copy the initial frames without an RPC."""
         self._check_open()
         with self._lock:
             observations = self._data["observations"]
@@ -76,29 +83,51 @@ class _Snapshot:
                 observations if env_ids is None else [observations[i] for i in env_ids]
             )
 
+    def get_robot_description(self, slot=0):
+        """Describe the robot of one slot from the specs this link may see."""
+        self._check_open()
+        specs = self._data["task_specs"]
+        return robot_description(specs[slot] if specs else {})
+
+    def get_doc(self):
+        """Explain the formats and the calls available on this link."""
+        self._check_open()
+        specs = self._data["task_specs"]
+        with self._lock:
+            cameras = [
+                camera
+                for obs in self._data["observations"]
+                for camera in (obs.get("vision") or {}).values()
+            ]
+        # Document the camera fields this link's frames carry.
+        sensors = {
+            "supports_depth": any("depth" in camera for camera in cameras),
+            "supports_camera_meta": any("intrinsics" in camera for camera in cameras),
+        }
+        return render_doc(
+            capabilities=sensors,
+            task_specs=distinct_specs(specs),
+            robot=robot_description(specs[0]) if specs else None,
+            operations=LINK_OPERATIONS,
+        )
+
 
 class SessionLink(_Snapshot):
     def _call(self, method, **payload):
         self._check_open()
         return self._transport.call(method, payload)
 
-    def observe(self, env_ids=None):
-        return self._call("observe", env_ids=env_ids)
+    def get_obs(self, env_ids=None) -> GetObsResult:
+        return self._call("get_obs", env_ids=env_ids)
 
-    def step(self, actions):
-        return self._update(self._call("step", actions=actions))
+    def take_action(self, actions) -> TakeActionResult:
+        return self._update(self._call("take_action", actions=actions))
 
-    def step_chunk(self, action_chunks, *, return_intermediate_obs=False):
-        return self._update(
-            self._call(
-                "step_chunk",
-                action_chunks=action_chunks,
-                return_intermediate_obs=return_intermediate_obs,
-            )
-        )
+    def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
+        return self._update(self._call("take_action_chunk", action_chunks=action_chunks))
 
-    def cancel_chunk(self):
-        return self._call("cancel_chunk")
+    def cancel_chunk(self, env_ids=None):
+        return self._call("cancel_chunk", env_ids=env_ids)
 
     def close(self):
         if not self._closed:
@@ -118,23 +147,17 @@ class AsyncSessionLink(_Snapshot):
         self._check_open()
         return await self._transport.call_async(method, payload)
 
-    async def observe(self, env_ids=None):
-        return await self._call("observe", env_ids=env_ids)
+    async def get_obs(self, env_ids=None) -> GetObsResult:
+        return await self._call("get_obs", env_ids=env_ids)
 
-    async def step(self, actions):
-        return self._update(await self._call("step", actions=actions))
+    async def take_action(self, actions) -> TakeActionResult:
+        return self._update(await self._call("take_action", actions=actions))
 
-    async def step_chunk(self, action_chunks, *, return_intermediate_obs=False):
-        return self._update(
-            await self._call(
-                "step_chunk",
-                action_chunks=action_chunks,
-                return_intermediate_obs=return_intermediate_obs,
-            )
-        )
+    async def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
+        return self._update(await self._call("take_action_chunk", action_chunks=action_chunks))
 
-    async def cancel_chunk(self):
-        return await self._call("cancel_chunk")
+    async def cancel_chunk(self, env_ids=None):
+        return await self._call("cancel_chunk", env_ids=env_ids)
 
     async def close(self):
         if not self._closed:

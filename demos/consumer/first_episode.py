@@ -10,25 +10,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from demos.provider.reach_target import ReachTargetEnv
 
 
-def policy(state):
+def policy(position_m, target_m):
     """Move at most one centimeter toward the target."""
-    distance = state["target_cm"] - state["position_cm"]
-    return max(-1, min(1, distance))
+    distance_cm = round((target_m - position_m) * 100)
+    return max(-1, min(1, distance_cm))
 
 
 def main(*, hold=False):
     with open_source(ReachTargetEnv) as env:
         env.create_session(tasks="reach_target", terminate_on_success=True)
         try:
-            state = env.reset()["observations"][0]["state"]
-            print(f"Start {state['position_cm']} cm, target {state['target_cm']} cm")
+            target_m = env.task_specs[0]["extensions"]["target_m"]
+            env.reset()
+            position_m = env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0]
+            print(f"Start {position_m * 100:.0f} cm, target {target_m * 100:.0f} cm")
 
             while True:
-                move = 0 if hold else policy(state)
-                # The outer list contains one action per robot. Here we have one.
-                result = env.step([{"delta_cm": [move]}])
-                state = result["observations"][0]["state"]
-                print(f"Move {move:+d} cm -> position {state['position_cm']} cm")
+                move = 0 if hold else policy(position_m, target_m)
+                # The outer list holds one action per robot. Each action maps parts to fields.
+                result = env.take_action([{"arm": {"joint_state": [move / 100]}}])
+                position_m = env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0]
+                print(f"Move {move:+d} cm -> position {position_m * 100:.0f} cm")
                 if result["dones"][0]:
                     break
 

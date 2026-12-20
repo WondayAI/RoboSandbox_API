@@ -1,15 +1,15 @@
 # Running WonderSim with RoboSandbox_API
 
-Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `2.0`.
+Start with [wondersim.py](../demos/consumer/wondersim.py). It replays a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `3.0` and Robot Data Format `v2.0`.
 
 ## Run the bundled episode
 
-Ask the service operator for the WebSocket address and a **control credential file**. Replace the two example paths below. Use an idle sandbox and keep the credential itself out of the command line.
+Ask the service operator for the WebSocket address and a **control credential file**. Set `SANDBOX_URL` and `TOKEN_FILE` for an idle sandbox. The example uses a local address and a placeholder file path. Keep the credential itself out of the command line.
 
 ```bash
 python -m pip install -e '.[rpc]'
 export SANDBOX_URL='ws://127.0.0.1:19100'
-export TOKEN_FILE='/run/secrets/sim_auth_token'
+export TOKEN_FILE='/path/to/control-token'
 python demos/consumer/wondersim.py --run
 ```
 
@@ -17,9 +17,9 @@ Omit `--run` to check service readiness, task availability and the robot configu
 
 | The [recording](../demos/consumer/expert_replay/assets/sample_211_pi_x5_ee_trace.json) specifies | Value |
 | --- | --- |
-| Task package | `manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170` |
+| Task package | The recording's `task_name` must appear in `env.capabilities()["task_ids"]`. |
 | Robot | `pi_x5_mobile` |
-| Control mode | `ee` (end-effector poses and gripper apertures) |
+| Control mode | `ee`: `{side}_arm/ee_pose` and `{side}_ee/joint_state` (gripper opening) |
 | Reset seed | `42` |
 | Action budget | 267 recorded actions, stopping earlier if the episode ends |
 
@@ -27,13 +27,26 @@ The script never requests a forced session replacement. If another session is ac
 
 ### Read the result
 
-The script prints the instruction, camera names and action fields before running. After `finish()`, it prints `Steps`, `Score` and `Goal reached`. The score comes from the simulator. A completed replay with `Goal reached False` exits with status 2. If a sandbox call fails, investigate the error before using the result for training. A failed request has no episode score.
+The script prints the instruction, camera names and action paths before running. Each recorded step moves one arm. The script fills the other fields from the latest observation, so the service must report `state` readings at the same paths as its absolute action fields. After `finish()`, it prints `Steps`, `Score` and `Goal reached`. The score comes from the simulator. A completed replay with `Goal reached False` exits with status 2. If a sandbox call fails, investigate the error before using the result for training. A failed request has no episode score.
 
 ### Use your own policy
 
-In [`run_episode`](../demos/consumer/wondersim.py), the consumer gets the first observation from `reset()` and the next one from each `step()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
+In [`run_episode`](../demos/consumer/wondersim.py), the consumer calls `reset()`, then calls `get_obs()` before each action and checks the done flag returned by `take_action()`. To run a policy on this task, change the call in `main()` to `run_episode(env, trace, policy=my_policy)`. Your function receives one observation and returns one action dictionary. The loop wraps it in a list for the single slot and releases the session in `finally`.
 
-For a different task, inspect its action schema first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
+For a different task, read its `action_spec` or `env.get_doc(task_name)` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
+
+### How WonderSim data is converted
+
+WonderSim runs as a low-level handler behind `RpcEnvServer`, which [converts](../src/robosandbox_api/data_format/normalize.py) its task descriptions and frames before any client, session link or generated document reads them:
+
+- WonderSim declares the action fields of every control mode, either per part or under `parts` beside its controller settings. Each slot's `action_spec` keeps only the fields that `action_schema["keys"]` lists for the session's `action_type`, in the same order as WonderSim's flat vector. The schema sets each field's size, and it describes the fields of a slot that WonderSim could not describe.
+- The units `m+wxyz` and `normalized_0_1` become `m` and `normalized`, and seven-value poses gain the component names `x, y, z, qw, qx, qy, qz`. The sources `simulation`, `simulation_estimated` and `simulation_gt` become `measured`, `estimated` and `ground_truth`.
+- WonderSim's top-level `is_mobile` becomes `robot_spec.is_mobile` unless `robot_spec` declares it, so session links apply the mobile-robot rules.
+- WonderSim's `control_mapping` is removed. `get_robot_description()` builds the mapping from the converted specs.
+- Each frame repeats the task's `metadata` with the same names, but without its `action_spec` and `control_mapping`, which cover every control mode. The session's action fields are in `task_specs`.
+- Each frame's `metadata` also says how its camera `extrinsics` were measured. A camera keeps them only when the frame declares them measured from its `camera_spec` `reference_link`, or from `robot_spec.base_link` when it names none. OpenGL axes become OpenCV axes.
+
+`create_session` closes the new session when its slot list has a gap, a slot's specs cannot be read or its action fields fall outside the format. If WonderSim supplies a schema for a slot, clients can read it at `session["task_specs"][i]["action_schema"]`.
 
 ## Choose a deployment
 
@@ -126,15 +139,14 @@ The [inference and replay scripts](../demos/consumer/README.md) use `--provider 
 
 ## Run parallel episodes
 
-Use a StatefulSet and a headless Service to give each simulator a stable address. Replace the names, replica count and namespace below with your deployment settings. The pool assigns each rollout one Pod at a time.
+Use a StatefulSet and a headless Service to give each simulator a stable address. Pass your deployment's StatefulSet name, Service name, replica count and namespace to `run_episode`. The pool assigns each rollout one Pod at a time.
 
 ```python
 from robosandbox_api import AsyncPodPool
 
-async def run_episode(task_id, policy, token):
+async def run_episode(task_id, policy, token, *, statefulset, service, replicas, namespace):
     async with AsyncPodPool.from_statefulset(
-        "wondersim-server", "wondersim-headless",
-        replicas=4, namespace="default", auth_token=token,
+        statefulset, service, replicas=replicas, namespace=namespace, auth_token=token,
     ) as pool:
         return await pool.run_rollout(
             episode_idx=0, task_name=task_id, env_cfg_type="dual_yam",
@@ -142,7 +154,7 @@ async def run_episode(task_id, policy, token):
         )
 ```
 
-The policy receives one observation and its action schema. Check `outcome.has_valid_reward` before using a rollout for training. If it is false, discard the sample and inspect `outcome.fault_owner` and `outcome.error_code`. For direct RPC calls, `SandboxError.retryable` indicates whether to retry.
+The policy receives one observation and the session's `action_spec`. Check `outcome.has_valid_reward` before using a rollout for training. If it is false, discard the sample and inspect `outcome.fault_owner` and `outcome.error_code`. For direct RPC calls, `SandboxError.retryable` indicates whether to retry.
 
 - `infra` covers connection failures and busy instances.
 - `sim` covers simulator crashes and timeouts.

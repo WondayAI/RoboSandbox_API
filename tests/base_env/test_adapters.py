@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
-from adapters.robodojo import RoboDojoEnv, normalize_robodojo_action
+from adapters.robodojo import RoboDojoEnv, robodojo_obs_to_v2
 from adapters.robotwin import RoboTwinEnv, action_to_robotwin_flat
 from robosandbox_api import (
     SensorConfig,
     ErrorCode,
     SandboxEnv,
     SandboxError,
+    action_dim,
     connect_rpc_async,
+    hold_action,
+    iter_fields,
 )
 from robosandbox_api.access import exam_view, issue_token_async, exam_view_async
 from robosandbox_api.base_env.rpc import RpcEnvServer, ServerConfig
@@ -26,6 +33,22 @@ from robosandbox_api.base_env.rpc import RpcEnvServer, ServerConfig
 # ---------------------------------------------------------------------------
 # Realistic native simulator test doubles (mirroring exact upstream methods)
 # ---------------------------------------------------------------------------
+
+
+def _joint_action(left_gripper: float = 1.0, right_gripper: float = 0.0) -> dict[str, Any]:
+    """A two-arm ``joint`` action in Robot Data Format v2.0."""
+    return {
+        "left_arm": {"joint_state": np.zeros(6)},
+        "left_ee": {"joint_state": [left_gripper]},
+        "right_arm": {"joint_state": np.zeros(6)},
+        "right_ee": {"joint_state": [right_gripper]},
+    }
+
+# RoboTwin reports world-to-camera OpenCV extrinsics: a quarter turn about z, then [1, 2, 3].
+_WORLD_TO_CAM = np.array([[0.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 2.0], [0.0, 0.0, 1.0, 3.0]])
+# RoboTwin's default root pose of a one-body robot: 0.65 m toward -y, a quarter turn about z,
+# with the quaternion left unnormalized as in its embodiment configs.
+_ROOT_POSE = [0.0, -0.65, 0.0, 1.0, 0.0, 0.0, 1.0]
 
 
 class UnStableError(RuntimeError):
@@ -73,6 +96,9 @@ class _FakeNativeRoboTwinTask:
         self.eval_success = False
         self.take_action_cnt = 0
         self.substeps_per_action = []
+        # Native setup loads the robot, whose root stays where its config places it.
+        origin = SimpleNamespace(p=np.array(_ROOT_POSE[:3]), q=np.array(_ROOT_POSE[3:]))
+        self.robot = SimpleNamespace(left_entity_origion_pose=origin)
 
     def set_instruction(self, text: str) -> None:
         self.custom_instruction = text
@@ -87,9 +113,9 @@ class _FakeNativeRoboTwinTask:
         rgb = np.zeros((16, 16, 3), dtype=np.uint8)
         rgb[:, :8, 0] = 220  # Distinct red band for RGB preservation check
         rgb[:, 8:, 2] = 180
-        depth = np.full((16, 16), 1.25, dtype=np.float32)
-        intr = np.eye(3, dtype=np.float32)
-        extr = np.eye(4, dtype=np.float32)
+        depth = np.full((16, 16), 1250.0)  # millimeters, as native get_depth()
+        intr = np.eye(3)
+        extr = _WORLD_TO_CAM.copy()
         cam_payload = {
             "rgb": rgb,
             "depth": depth,
@@ -164,20 +190,27 @@ class _FakeNativeRoboDojoRuntime:
         rgb[:, :8, 0] = 210
         rgb[:, 8:, 2] = 190
         return {
+            "data_format_version": "v1.0",
             "instruction": f"Complete {self.task_name}",
+            "extra_info": {"detailed_instruction": "Line the blocks up along the table edge."},
+            "sim_step": 10 * self.steps[idx],
             "vision": {
                 "cam_head": {
                     "color": rgb,
+                    "shape": rgb.shape,
                     "depth": np.full((16, 16), 2.0, dtype=np.float32),
-                    "intrinsics": np.eye(3, dtype=np.float32),
-                    "extrinsics": np.eye(4, dtype=np.float32),
+                    "intrinsic_matrix": np.eye(3),
+                    "extrinsic_matrix": np.eye(4),
                 }
             },
             "state": {
                 "left_arm_joint_state": np.full(6, float(self.steps[idx]), dtype=np.float32),
-                "left_ee_joint_state": np.array([0.5], dtype=np.float32),
+                "left_ee_pose": np.array([0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]),
+                "left_ee_joint_state": [0.5],
                 "right_arm_joint_state": np.zeros(6, dtype=np.float32),
-                "right_ee_joint_state": np.array([0.5], dtype=np.float32),
+                "right_ee_pose": np.array([-0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]),
+                "right_ee_joint_state": [0.5],
+                "support_ee0_joint_state": [0.0],
             },
         }
 
@@ -190,8 +223,9 @@ class _FakeNativeRoboDojoRuntime:
         return [self._frame(i) for i in range(self.num_envs)]
 
     def step_batch(
-        self, action_dicts: list[dict[str, np.ndarray]], active_ids: list[int], action_type: str
+        self, actions: list[dict[str, dict[str, np.ndarray]]], active_ids: list[int], action_type: str
     ) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+        self.last_actions = actions
         if self.step_delay_s > 0:
             time.sleep(self.step_delay_s)
         for idx in active_ids:
@@ -233,19 +267,28 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         assert len(caps["task_ids"]) >= 40
 
         spec = env.describe_task("beat_block_hammer")
+        assert spec["data_format_version"] == "v2.0"
         assert spec["max_steps"] == 400
-        assert spec["cameras"] == ["cam_head", "cam_left_wrist", "cam_right_wrist"]
-        assert spec["action_schema"]["action_type"] == "joint"
-        assert spec["action_schema"]["total_dim"] == 14
+        meta = spec["metadata"]
+        assert list(meta["camera_spec"]) == ["cam_head", "cam_left_wrist", "cam_right_wrist"]
+        assert meta["camera_spec"]["cam_head"]["shape"] == [240, 320, 3]  # D435 in demo_clean
+        assert meta["robot_spec"]["name"] == "aloha-agilex"
+        assert spec["action_type"] == "joint" and spec["action_types"] == ["joint", "ee"]
+        assert action_dim(meta["action_spec"]) == 14
         ee_spec = env.describe_task("beat_block_hammer", action_type="ee")
-        assert ee_spec["action_schema"]["action_type"] == "ee"
-        assert ee_spec["action_schema"]["total_dim"] == 16
-        assert ee_spec["action_schema"]["fields"]["left_ee_pose"]["representation"] == "xyz_wxyz"
-        state = spec["observation_schema"]["state"]
-        assert state == ee_spec["observation_schema"]["state"]
-        assert state["left_arm_joint_state"]["unit"] == "rad"
-        assert state["left_ee_joint_state"]["bounds"] == [0.0, 1.0]
-        assert state["left_ee_pose"]["frame"] == "world"
+        assert ee_spec["action_type"] == "ee"
+        assert action_dim(ee_spec["metadata"]["action_spec"]) == 16
+        ee_pose = ee_spec["metadata"]["action_spec"]["left_arm"]["ee_pose"]
+        assert ee_pose["frame"] == "base" and ee_pose["mode"] == "absolute"
+        assert ee_pose["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
+        state = meta["state_spec"]
+        assert state == ee_spec["metadata"]["state_spec"]
+        assert state["left_arm"]["joint_state"]["unit"] == "rad"
+        assert state["left_arm"]["joint_state"]["source"] == "commanded"
+        assert state["left_ee"]["joint_state"]["bounds"] == [0.0, 1.0]
+        assert state["left_arm"]["ee_pose"]["frame"] == "base"
+        # One body: the base is its URDF root link, which needs the robot assets.
+        assert "base_link" not in meta["robot_spec"]
 
         # Reject multi-slot / heterogeneous requests honestly.
         with pytest.raises(SandboxError) as cap_err:
@@ -260,40 +303,46 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         sess = env.create_session(tasks="beat_block_hammer", terminate_on_success=True, action_type="joint")
         assert sess["num_envs"] == 1
         rst = env.reset(seeds=[42])
-        obs0 = rst["observations"][0]
+        assert rst["seeds"] == [42]
+        obs0 = env.get_obs()["observations"][0]
         assert set(obs0["vision"].keys()) == {"cam_head", "cam_left_wrist", "cam_right_wrist"}
-        assert obs0["state"]["left_arm_joint_state"].shape == (6,)
-        assert obs0["state"]["left_ee_pose"].shape == (7,)
-        for key, value in obs0["state"].items():
-            assert state[key]["shape"] == list(value.shape)
-            assert state[key]["dtype"] == str(value.dtype)
+        assert obs0["state"]["left_arm"]["joint_state"].shape == (6,)
+        assert obs0["state"]["left_arm"]["ee_pose"].shape == (7,)
+        assert obs0["state"]["right_ee"]["joint_state"].tolist() == [0.2]
+        assert sorted(obs0["time"]) == ["timestamp_ns"]
+        for part, name, field in iter_fields(state):
+            value = obs0["state"][part][name]
+            assert field["shape"] == list(value.shape)
+            assert field["dtype"] == str(value.dtype)
+        # Holding still is an absolute target equal to the current readings.
+        action_spec = sess["task_specs"][0]["metadata"]["action_spec"]
+        assert hold_action(obs0, action_spec)["left_ee"]["joint_state"].tolist() == [0.8]
 
-        act = {
-            "left_arm_joint_state": np.zeros(6, dtype=np.float32),
-            "left_ee_joint_state": np.array([1.0], dtype=np.float32),
-            "right_arm_joint_state": np.zeros(6, dtype=np.float32),
-            "right_ee_joint_state": np.array([0.0], dtype=np.float32),
-        }
-        res1 = env.step([act])
+        res1 = env.take_action([_joint_action(left_gripper=1.0, right_gripper=0.0)])
         assert res1["step_counts"] == [1]
         assert res1["dones"] == [False]
         assert created[0].last_action_type == "qpos"
+        # Native order: left arm, left gripper, right arm, right gripper.
         assert created[0].last_action is not None and created[0].last_action.shape == (14,)
+        assert created[0].last_action[6] == 1.0 and created[0].last_action[13] == 0.0
+        assert "action_timestamp_ns" in env.get_obs()["observations"][0]["time"]
+        act = _joint_action()
 
-        res2 = env.step([act])
+        res2 = env.take_action([act])
         assert res2["dones"] == [True]
-        assert res2["rewards"] == [1.0]
+        assert res2["executed"] == [True]
+        assert env.take_action([None]) == {"step_counts": [2], "dones": [True], "executed": [False]}
 
         fin = env.finish()
         assert fin["scores"] == [1.0]
         assert fin["summary"]["success_rate"] == 1.0
         assert created[0].step_lim == 400
 
-        # abort() must clear stale observations so observe() cannot return pre-abort frames.
+        # abort() must clear stale observations so get_obs() cannot return pre-abort frames.
         env.reset(seeds=[43])
         env.abort(reason="cancelled")
         with pytest.raises(SandboxError) as stale:
-            env.observe()
+            env.get_obs()
         assert stale.value.code is ErrorCode.STALE_EPISODE
 
     assert created[0].closed is True
@@ -312,21 +361,71 @@ def test_robotwin_isolation_blocks_native_env_and_privileged_methods() -> None:
         for forbidden in ("reset", "score", "finish", "create_session"):
             assert not hasattr(view, forbidden)
 
-        step_res = view.step([np.zeros(14, dtype=np.float32)])
+        step_res = view.take_action([_joint_action()])
         assert "rewards" not in step_res
         assert "reward_breakdown" not in step_res
 
 
-def test_robotwin_action_validation_rejects_bad_keys_and_nan() -> None:
-    with pytest.raises(SandboxError) as e1:
-        action_to_robotwin_flat({"left_arm_joint_state": np.zeros(6)}, action_type="joint")
-    assert e1.value.code is ErrorCode.INVALID_ACTION
+def test_robotwin_action_validation_rejects_bad_fields_flat_vectors_and_nan() -> None:
+    with RoboTwinEnv(native_factory=lambda name: _FakeNativeRoboTwinTask(name)) as env:
+        spec = env.describe_task("beat_block_hammer")["metadata"]["action_spec"]
+        ee_spec = env.describe_task("beat_block_hammer", action_type="ee")["metadata"]["action_spec"]
 
-    bad = np.zeros(14, dtype=np.float32)
-    bad[0] = np.nan
-    with pytest.raises(SandboxError) as e2:
-        action_to_robotwin_flat(bad, action_type="joint")
-    assert e2.value.code is ErrorCode.INVALID_ACTION
+    pose = [0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0]
+    ee_action = {
+        "left_arm": {"ee_pose": pose},
+        "left_ee": {"joint_state": [0.5]},
+        "right_arm": {"ee_pose": pose},
+        "right_ee": {"joint_state": [0.25]},
+    }
+    flat = action_to_robotwin_flat(ee_action, ee_spec, "ee")
+    assert flat.dtype == np.float32 and flat.shape == (16,)
+    assert flat[7] == 0.5 and flat[15] == 0.25
+
+    bad_actions = [
+        {"left_arm": {"joint_state": np.zeros(6)}},  # missing parts
+        {**_joint_action(), "left_arm": {"joint_state": np.zeros(5)}},  # wrong size
+        {**_joint_action(), "left_arm": {"ee_pose": pose}},  # field of the other mode
+        np.zeros(14),  # flat vectors are no longer accepted
+    ]
+    nan_action = _joint_action()
+    nan_action["left_arm"]["joint_state"][0] = np.nan
+    for bad in [*bad_actions, nan_action]:
+        with pytest.raises(SandboxError) as err:
+            action_to_robotwin_flat(bad, spec, "joint")
+        assert err.value.code is ErrorCode.INVALID_ACTION
+
+
+def test_robotwin_one_body_robot_reports_and_takes_poses_in_its_base_frame() -> None:
+    created: list[_FakeNativeRoboTwinTask] = []
+
+    def _factory(task_name: str) -> _FakeNativeRoboTwinTask:
+        created.append(_FakeNativeRoboTwinTask(task_name))
+        return created[-1]
+
+    with RoboTwinEnv(native_factory=_factory) as env:
+        sess = env.create_session(
+            tasks="beat_block_hammer", action_type="ee", sensors=SensorConfig(calibration=True)
+        )
+        env.reset(seeds=[7])
+        obs = env.get_obs()["observations"][0]
+        # The native left end pose [0.1, 0.2, 0.3] with no rotation, seen from the root.
+        half = np.sqrt(0.5)
+        expected = [0.85, -0.1, 0.3, half, 0.0, 0.0, -half]
+        np.testing.assert_allclose(obs["state"]["left_arm"]["ee_pose"], expected, atol=1e-12)
+        # The camera's world pose is rotation W.T at [-2, 1, -3]; the root undoes its own turn.
+        base_from_world = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        extrinsics = obs["vision"]["cam_head"]["extrinsics"]
+        np.testing.assert_allclose(
+            extrinsics[:3, :3], base_from_world @ _WORLD_TO_CAM[:, :3].T, atol=1e-12
+        )
+        np.testing.assert_allclose(extrinsics[:3, 3], [1.65, 2.0, -3.0], atol=1e-12)
+
+        # Readings sent back as targets reach native planning as the same world poses.
+        env.take_action([hold_action(obs, sess["task_specs"][0]["metadata"]["action_spec"])])
+        sent = created[-1].last_action
+        np.testing.assert_allclose(sent[:7], [0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(sent[8:15], [-0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -353,21 +452,30 @@ def test_robodojo_real_submodule_discovery_and_batched_lifecycle() -> None:
         assert len(caps["task_ids"]) >= 40
 
         spec = env.describe_task("align_blocks", env_cfg_type="arx_x5")
-        assert spec["robot"] == "dual_x5"
-        assert spec["action_space"] == {"arm_dim": [6, 6], "ee_dim": [1, 1]}
-        assert spec["action_schema"]["action_type"] == "joint"
-        assert spec["action_schema"]["total_dim"] == 14
+        meta = spec["metadata"]
+        assert meta["robot_spec"]["name"] == "dual_x5"
+        assert meta["robot_spec"]["is_mobile"] is False
+        assert list(meta["robot_spec"]["parts"]) == ["left_arm", "left_ee", "right_arm", "right_ee"]
+        # 25 Hz control with 0.004 s physics steps: ten physics steps per action.
+        assert meta["frequency_hz"] == pytest.approx(25.0)
+        assert meta["physics_dt_s"] == pytest.approx(0.004)
+        assert meta["decimation"] == 10
+        assert list(meta["camera_spec"]) == ["cam_head", "cam_left_wrist", "cam_right_wrist"]
+        assert meta["camera_spec"]["cam_head"]["shape"] == [480, 640, 3]
+        assert spec["extensions"] == {"env_cfg_type": "arx_x5", "has_articulation": False}
+        assert spec["action_type"] == "joint"
+        assert action_dim(meta["action_spec"]) == 14
         ee_spec = env.describe_task("align_blocks", env_cfg_type="arx_x5", action_type="ee")
-        assert ee_spec["action_schema"]["action_type"] == "ee"
-        assert ee_spec["action_schema"]["total_dim"] == 16
-        assert ee_spec["action_schema"]["fields"]["left_ee_pose"]["representation"] == "xyz_wxyz"
-        state = spec["observation_schema"]["state"]
-        assert state == ee_spec["observation_schema"]["state"]
-        assert state["left_arm_joint_state"]["shape"] == [6]
-        assert state["left_ee_pose"]["frame"] == "env_origin"
-        assert state["left_ee_pose"]["dtype"] == "float32"
-        assert ee_spec["action_schema"]["fields"]["left_ee_pose"]["dtype"] == "float64"
-        assert ee_spec["action_schema"]["fields"]["left_ee_pose"]["frame"] == "env_origin"
+        assert ee_spec["action_type"] == "ee"
+        assert action_dim(ee_spec["metadata"]["action_spec"]) == 16
+        assert ee_spec["metadata"]["action_spec"]["left_arm"]["ee_pose"]["frame"] == "base"
+        # Two separately mounted arms: poses are measured from the slot's scene origin.
+        assert meta["robot_spec"]["base_link"] == "env"
+        state = meta["state_spec"]
+        assert state == ee_spec["metadata"]["state_spec"]
+        assert state["left_arm"]["joint_state"]["shape"] == [6]
+        assert state["left_arm"]["ee_pose"]["frame"] == "base"
+        assert state["left_ee"]["joint_state"]["source"] == "commanded"
 
         # Reject heterogeneous session & partial reset honestly.
         with pytest.raises(SandboxError) as het_err:
@@ -388,49 +496,62 @@ def test_robodojo_real_submodule_discovery_and_batched_lifecycle() -> None:
         assert pr_err.value.code is ErrorCode.UNSUPPORTED_OPERATION
 
         rst = env.reset(seeds=[10, 11])
-        assert len(rst["observations"]) == 2
+        assert rst["seeds"] == [10, 11]
+        observations = env.get_obs()["observations"]
+        assert len(observations) == 2
+        assert observations[0]["time"]["sim_step"] == 0
 
-        # Flat 14D vector actions are unpacked cleanly via robot_dims.
-        res1 = env.step(np.zeros((2, 14), dtype=np.float32))
+        res1 = env.take_action([
+            hold_action(obs, spec["metadata"]["action_spec"])
+            for obs, spec in zip(observations, sess["task_specs"])
+        ])
         assert res1["step_counts"] == [1, 1]
-        assert res1["rewards"] == [0.5, 0.5]
+        assert res1["executed"] == [True, True]
+        assert env.score()["scores"] == [0.5, 0.5]
         assert res1["dones"] == [False, False]
+        sent = created[0].last_actions[0]
+        assert sent["left_ee"]["joint_state"].tolist() == [0.5]
+        assert sent["right_arm"]["joint_state"].shape == (6,)
+        assert env.get_obs()["observations"][0]["time"]["sim_time_s"] == pytest.approx(0.04)
 
-        res2 = env.step(np.zeros((2, 14), dtype=np.float32))
-        assert res2["rewards"] == [0.5, 0.5]
+        res2 = env.take_action([_joint_action()] * 2)
+        assert res2["executed"] == [True, True]
         assert res2["dones"] == [True, True]
 
         fin = env.finish()
         assert fin["scores"] == [1.0, 1.0]
         assert fin["summary"]["success_rate"] == 1.0
 
-        # abort() must clear stale observations so observe() raises STALE_EPISODE.
+        # abort() must clear stale observations so get_obs() raises STALE_EPISODE.
         env.reset(seeds=[12, 13])
         env.abort(reason="cancelled")
         with pytest.raises(SandboxError) as stale:
-            env.observe()
+            env.get_obs()
         assert stale.value.code is ErrorCode.STALE_EPISODE
 
     assert created[0].closed is True
 
 
 def test_robodojo_action_validation_and_session_link_isolation() -> None:
-    with pytest.raises(SandboxError) as bad_dim:
-        normalize_robodojo_action(
-            np.zeros(10), action_type="joint", robot_dims={"arm_dim": [6, 6], "ee_dim": [1, 1]}
-        )
-    assert bad_dim.value.code is ErrorCode.INVALID_ACTION
-
     with RoboDojoEnv(
         native_factory=lambda name, bundle, params: _FakeNativeRoboDojoRuntime(
             name, int(bundle["sim"]["scene"]["num_envs"])
         )
     ) as env:
+        with pytest.raises(SandboxError) as bad_type:
+            env.create_session(tasks="align_blocks", num_envs=2, action_type="cartesian")  # type: ignore[arg-type]
+        assert bad_type.value.code is ErrorCode.INVALID_FRAME
+
         env.create_session(tasks="align_blocks", num_envs=2)
         env.reset(seeds=[0, 1])
-        proxy = exam_view(env=env)
+        short_arm = {**_joint_action(), "right_arm": {"joint_state": np.zeros(5)}}
+        for bad in (np.zeros((2, 14)), [_joint_action(), short_arm], [_joint_action()]):
+            with pytest.raises(SandboxError) as err:
+                env.take_action(bad)
+            assert err.value.code is ErrorCode.INVALID_ACTION
 
-        step_res = proxy.step(np.zeros((2, 14), dtype=np.float32))
+        proxy = exam_view(env=env)
+        step_res = proxy.take_action([_joint_action()] * 2)
         assert "rewards" not in step_res
         assert "reward_breakdown" not in step_res
 
@@ -466,16 +587,14 @@ async def test_both_adapters_serve_over_rpc_with_session_link_isolation() -> Non
                 num_envs=2,
                 image_encoding="jpeg",
             )
-            rst = await examiner.reset(seeds=[1, 2])
+            await examiner.reset(seeds=[1, 2])
             # JPEG automatically decoded to RGB uint8 ndarray over RPC.
-            img = rst["observations"][0]["vision"]["cam_head"]["color"]
+            img = (await examiner.get_obs())["observations"][0]["vision"]["cam_head"]["color"]
             assert isinstance(img, np.ndarray) and img.shape == (16, 16, 3)
             assert img[:, :5, 0].mean() > 170
 
             examinee = await exam_view_async(auth=await issue_token_async(examiner))
-            step_res = await examinee.step(
-                np.zeros((2, 14), dtype=np.float32)
-            )
+            step_res = await examinee.take_action([_joint_action()] * 2)
             assert "rewards" not in step_res
             assert "reward_breakdown" not in step_res
 
@@ -514,9 +633,9 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert native.setup_demo_calls[0]["now_ep_num"] == 101
         assert native.setup_demo_calls[0]["seed"] == 101
         assert native.setup_demo_calls[0]["kwargs"]["data_type"]["depth"] is False
-        assert rst0["infos"][0]["actual_seed"] == 101
-        head0 = rst0["observations"][0]["vision"]["cam_head"]
-        assert head0["depth"] is None
+        assert rst0["seeds"] == [101]
+        head0 = env.get_obs()["observations"][0]["vision"]["cam_head"]
+        assert "depth" not in head0
         assert "intrinsics" not in head0 and "extrinsics" not in head0
 
         # Subsequent resets close previous SAPIEN scene and clear cache every clear_cache_freq=5.
@@ -525,9 +644,9 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert native.close_env_calls == [False, False, False, False, True]
 
         fin = env.finish()
-        assert fin["actual_seed"] == 106
-        assert fin["step_lim"] == 400
-        assert fin["take_action_cnt"] == 0
+        assert set(fin) == {
+            "scores", "goal_success", "dones", "step_counts", "reward_breakdown", "summary",
+        }
 
         # terminate_on_success=True validates supported reward_mode and still strips depth/calibration.
         with pytest.raises(SandboxError) as bad_rm:
@@ -540,9 +659,9 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
         assert bad_rm.value.code is ErrorCode.UNSUPPORTED_OPERATION
 
         env.create_session(tasks="beat_block_hammer", terminate_on_success=True, force=True)
-        rst_train = env.reset(seeds=[150])
-        head_train = rst_train["observations"][0]["vision"]["cam_head"]
-        assert head_train["depth"] is None
+        env.reset(seeds=[150])
+        head_train = env.get_obs()["observations"][0]["vision"]["cam_head"]
+        assert "depth" not in head_train
         assert "intrinsics" not in head_train and "extrinsics" not in head_train
 
         # sensors=SensorConfig(calibration=True, depth=True) enables depth + camera_meta + cancel_chunk mid-flight.
@@ -552,12 +671,16 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
             max_steps=20,
             force=True,
         )
-        rst_priv = env.reset(seeds=[200])
+        env.reset(seeds=[200])
         assert created[-1].setup_demo_calls[0]["kwargs"]["data_type"]["depth"] is True
-        head_priv = rst_priv["observations"][0]["vision"]["cam_head"]
-        assert isinstance(head_priv["depth"], np.ndarray)
+        head_priv = env.get_obs()["observations"][0]["vision"]["cam_head"]
+        # Native millimeters become float32 meters.
+        assert head_priv["depth"].dtype == np.float32
+        np.testing.assert_allclose(head_priv["depth"], 1.25)
         assert head_priv["intrinsics"].shape == (3, 3)
+        # The camera pose in the robot's base frame; values are checked in the base-frame test.
         assert head_priv["extrinsics"].shape == (4, 4)
+        np.testing.assert_allclose(head_priv["extrinsics"][3], [0.0, 0.0, 0.0, 1.0])
         assert isinstance(head_priv["timestamp_ns"], int)
 
         # Override eval_success threshold by giving 8-step chunk and cancelling after 1st step.
@@ -567,10 +690,11 @@ def test_robotwin_multi_reset_cleanup_seed_validation_modes_and_cancel(tmp_path:
             setattr(created[-1], "take_action_cnt", created[-1].take_action_cnt + 1),
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut = pool.submit(env.step_chunk, [[np.zeros(14, dtype=np.float32)] * 8])
+            fut = pool.submit(env.take_action_chunk, [[_joint_action()] * 8])
             time.sleep(0.04)
             env.cancel_chunk()
             chunk_res = fut.result(timeout=5.0)
+        assert set(chunk_res) == {"step_counts", "dones", "executed_steps", "cancelled"}
         assert chunk_res["cancelled"] is True
         assert 1 <= chunk_res["executed_steps"][0] < 8
 
@@ -618,9 +742,9 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
             assert vis["approximate_depth"] is False
             assert vis["intrinsic_matrix"] is False
             assert vis["extrinsic_matrix"] is False
-            rst_rgb = env.reset(seeds=[0, 0])
-            head_rgb = rst_rgb["observations"][0]["vision"]["cam_head"]
-            assert head_rgb["depth"] is None
+            env.reset(seeds=[0, 0])
+            head_rgb = env.get_obs()["observations"][0]["vision"]["cam_head"]
+            assert "depth" not in head_rgb
             assert "intrinsics" not in head_rgb and "extrinsics" not in head_rgb
 
         # Enable depth and calibration explicitly and replay the requested layouts.
@@ -640,10 +764,10 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
         rt = created[-1]
         assert rt.last_seeds == [0, 0]
         assert rt.last_layout_ids == [3, 7]
-        assert rst["layout_ids"] == [3, 7]
-        assert rst["infos"] == [{"layout_id": 3}, {"layout_id": 7}]
+        assert set(rst) == {"episode_id", "is_partial", "max_steps_per_env", "seeds"}
+        assert rst["seeds"] == [0, 0] and rst["max_steps_per_env"] == [20, 20]
 
-        head = rst["observations"][0]["vision"]["cam_head"]
+        head = env.get_obs()["observations"][0]["vision"]["cam_head"]
         assert isinstance(head["depth"], np.ndarray)
         assert head["intrinsics"].shape == (3, 3)
         assert head["extrinsics"].shape == (4, 4)
@@ -656,10 +780,11 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
             ([rt._frame(i) for i in range(rt.num_envs)], [0.0, 0.0], [0.0, 0.0]),
         )[1]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            fut = pool.submit(env.step_chunk, np.zeros((2, 8, 14), dtype=np.float32))
+            fut = pool.submit(env.take_action_chunk, [[_joint_action()] * 8] * 2)
             time.sleep(0.04)
             env.cancel_chunk()
             chunk_res = fut.result(timeout=5.0)
+        assert set(chunk_res) == {"step_counts", "dones", "executed_steps", "cancelled"}
         assert chunk_res["cancelled"] is True
         assert 1 <= chunk_res["executed_steps"][0] < 8
 
@@ -669,7 +794,7 @@ def test_robodojo_layout_ids_sensor_options_and_cancel() -> None:
 # Eval surface: success stays hidden until the step limit (terminate_on_success)
 # ---------------------------------------------------------------------------
 
-_OUTCOME_FIELDS = {"rewards","chunk_rewards","reward_breakdown","terminated","truncated","terminal_reasons"}
+_OUTCOME_FIELDS = {"rewards","reward_breakdown","terminated","truncated","terminal_reasons"}
 
 def _robotwin_eval_episode(
     *, terminate_on_success: bool | None
@@ -692,9 +817,9 @@ def _robotwin_eval_episode(
         dones: list[bool] = []
         public: list[dict[str, Any]] = []
         while not dones or not dones[-1]:
-            res = view.step([np.zeros(14, dtype=np.float32)])
+            res = view.take_action([_joint_action()])
             dones.append(res["dones"][0])
-            public.extend([res, view.observe()])
+            public.extend([res, view.get_obs()])
         return dones, public, created[0], env.finish()
 
 
@@ -724,11 +849,14 @@ def test_robotwin_explicit_early_stop() -> None:
         sess = env.create_session(tasks="beat_block_hammer", terminate_on_success=True, max_steps=4)
         assert sess["terminate_on_success"] is True
         env.reset(seeds=[1])
-        first = env.step([np.zeros(14, dtype=np.float32)])
-        second = env.step([np.zeros(14, dtype=np.float32)])
+        first = env.take_action([_joint_action()])
+        second = env.take_action([_joint_action()])
         assert first["dones"] == [False]
         assert second["dones"] == [True]
-        assert second["terminated"] == [True] and second["terminal_reasons"] == ["success"]
+        assert second["executed"] == [True]
+        score = env.score()
+        assert set(score) == {"scores", "goal_success", "dones", "step_counts", "reward_breakdown"}
+        assert score["goal_success"] == [True] and score["dones"] == [True]
 
 
 @pytest.mark.asyncio
@@ -751,7 +879,7 @@ async def test_robodojo_exam_link_over_rpc_sees_schema_but_not_success() -> None
                 tasks="align_blocks", env_cfg_type="arx_x5", num_envs=2, max_steps=4
             )
             spec = await examiner.describe_task("align_blocks", env_cfg_type="arx_x5")
-            assert spec["action_schema"] == sess["action_schema"]
+            assert spec["metadata"]["action_spec"] == sess["task_specs"][0]["metadata"]["action_spec"]
             for bad in ("../arx_x5", "missing_robot"):
                 with pytest.raises(SandboxError) as exc:
                     await examiner.describe_task("align_blocks", env_cfg_type=bad)
@@ -759,13 +887,11 @@ async def test_robodojo_exam_link_over_rpc_sees_schema_but_not_success() -> None
 
             await examiner.reset(seeds=[1, 2])
             examinee = await exam_view_async(auth=await issue_token_async(examiner))
-            assert examinee.action_schema == spec["action_schema"]
+            assert examinee.action_spec == spec["metadata"]["action_spec"]
             dones: list[list[bool]] = []
             for _ in range(4):
-                res = await examinee.step(
-                    np.zeros((2, 14), dtype=np.float32)
-                )
-                obs = await examinee.observe()
+                res = await examinee.take_action([_joint_action()] * 2)
+                obs = await examinee.get_obs()
                 for payload in (res, obs):
                     assert not _OUTCOME_FIELDS & set(payload)
                 assert obs["dones"] == res["dones"]
@@ -778,3 +904,162 @@ async def test_robodojo_exam_link_over_rpc_sees_schema_but_not_success() -> None
     finally:
         await server.stop()
         dojo.close()
+
+
+# ---------------------------------------------------------------------------
+# Robot Data Format v2.0 conversion, robot description and get_doc
+# ---------------------------------------------------------------------------
+
+
+def test_robodojo_native_frame_converts_to_data_format_v2() -> None:
+    native = _FakeNativeRoboDojoRuntime("align_blocks", 1)._frame(0)
+    native["state"]["ee_pose"] = np.zeros(7)  # one-arm key
+    obs = robodojo_obs_to_v2(
+        native,
+        task_name="align_blocks",
+        include_depth=True,
+        include_calibration=True,
+        physics_dt_s=0.004,
+        action_timestamp_ns=123,
+    )
+    assert obs["data_format_version"] == "v2.0"
+    assert set(obs["state"]) == {"arm", "left_arm", "left_ee", "right_arm", "right_ee"}
+    assert set(obs["state"]["left_arm"]) == {"joint_state", "ee_pose"}
+    assert obs["state"]["left_ee"]["joint_state"].tolist() == [0.5]
+    assert obs["state"]["arm"]["ee_pose"].shape == (7,)
+    assert set(obs["vision"]["cam_head"]) == {"timestamp_ns", "color", "depth", "intrinsics", "extrinsics"}
+    assert obs["time"]["action_timestamp_ns"] == 123
+    assert obs["time"]["sim_step"] == 0 and obs["time"]["sim_time_s"] == 0.0
+    assert obs["extensions"] == {"detailed_instruction": "Line the blocks up along the table edge."}
+
+    without_sensors = robodojo_obs_to_v2(native, task_name="align_blocks")
+    assert set(without_sensors["vision"]["cam_head"]) == {"timestamp_ns", "color"}
+
+
+def test_robodojo_serve_script_keeps_native_env_package_importable(tmp_path: Path) -> None:
+    # RoboDojo's ``env`` is a namespace package. Running serve.py puts the adapter
+    # directory first on sys.path, where adapters/robodojo/env.py would shadow it.
+    (tmp_path / "env").mkdir()
+    (tmp_path / "env" / "global_configs.py").write_text("ASSETS_PATH = 'native'\n")
+    serve = Path(__file__).resolve().parents[2] / "adapters" / "robodojo" / "serve.py"
+    code = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(serve.parent)!r})\n"
+        f"runpy.run_path({str(serve)!r}, run_name='serve')\n"
+        "import env.global_configs\n"
+        "print(env.global_configs.ASSETS_PATH)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.stdout.strip() == "native", result.stderr
+
+
+def test_robodojo_link_frames_keep_declared_state_and_drop_extensions() -> None:
+    with RoboDojoEnv(
+        native_factory=lambda name, bundle, params: _FakeNativeRoboDojoRuntime(
+            name, int(bundle["sim"]["scene"]["num_envs"])
+        )
+    ) as env:
+        env.create_session(tasks="align_blocks", num_envs=1, sensors=SensorConfig(calibration=True))
+        env.reset(seeds=[0])
+        examiner_obs = env.get_obs()["observations"][0]
+        assert "extensions" in examiner_obs
+        link_obs = exam_view(env=env, sensors=SensorConfig(calibration=True)).get_obs()["observations"][0]
+        assert set(link_obs) == {"data_format_version", "instruction", "time", "state", "vision"}
+        assert {p: sorted(f) for p, f in link_obs["state"].items()} == {
+            "left_arm": ["ee_pose", "joint_state"],
+            "left_ee": ["joint_state"],
+            "right_arm": ["ee_pose", "joint_state"],
+            "right_ee": ["joint_state"],
+        }
+        assert set(link_obs["vision"]["cam_head"]) == {"timestamp_ns", "color", "intrinsics", "extrinsics"}
+
+
+_URDF = """<robot name="x5">
+  <link name="base_link"/><link name="link1"/><link name="link6"/>
+  <joint name="joint1" type="revolute"><parent link="base_link"/><child link="link1"/>
+    <axis xyz="0 0 1"/><limit lower="-3.1" upper="3.1" effort="10" velocity="3"/></joint>
+  <joint name="joint6" type="revolute"><parent link="link1"/><child link="link6"/></joint>
+</robot>
+"""
+
+
+def _x5_assets(root: Path) -> Path:
+    robot = root / "Robots" / "x5"
+    robot.mkdir(parents=True)
+    (robot / "x5.urdf").write_text(_URDF)
+    (robot / "robot_config.yml").write_text(
+        "urdf_path: x5.urdf\n"
+        "ee_link: link6\n"
+        "arm_joints_name: [joint1, joint2, joint3, joint4, joint5, joint6]\n"
+        "gripper_joints_name: [joint7, joint8]\n"
+        "camera:\n"
+        "  - {name: cam_wrist, link: camera_link, type: d435}\n"
+    )
+    return root
+
+
+def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path: Path) -> None:
+    def factory(name: str, bundle: dict[str, Any], params: dict[str, Any]) -> _FakeNativeRoboDojoRuntime:
+        return _FakeNativeRoboDojoRuntime(name, int(bundle["sim"]["scene"]["num_envs"]))
+
+    with RoboDojoEnv(native_factory=factory) as bare:
+        # Without assets the description stays truthful: no joint names, links or URDF.
+        robot = bare.get_robot_description()
+        assert "urdf" not in robot and robot["camera_links"] == {}
+        assert "joint_names" not in robot["parts"]["left_arm"]
+
+    with RoboDojoEnv(assets_root=_x5_assets(tmp_path), native_factory=factory) as env:
+        spec = env.describe_task("align_blocks")
+        left = spec["metadata"]["robot_spec"]["parts"]["left_arm"]
+        assert left == {
+            "kind": "arm",
+            "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
+            "base_link": "base_link",
+            "ee_link": "link6",
+        }
+        assert spec["metadata"]["robot_spec"]["parts"]["left_ee"]["joint_names"] == ["joint7", "joint8"]
+        assert spec["metadata"]["camera_spec"]["cam_right_wrist"] == {
+            "sensor_type": "camera",
+            "shape": [480, 640, 3],
+            "mount_link": "camera_link",
+        }
+
+        env.create_session(tasks="align_blocks", num_envs=2)
+        robot = env.get_robot_description()
+        assert robot["name"] == "dual_x5" and robot["is_mobile"] is False
+        assert robot["camera_links"] == {"cam_left_wrist": "camera_link", "cam_right_wrist": "camera_link"}
+        assert robot["urdf"]["file"] == "x5.urdf" and robot["urdf"]["root_link"] == "base_link"
+        assert robot["urdf"]["joints"][0]["limit"]["upper"] == 3.1
+        mapping = {row["path"]: row for row in robot["control_mapping"]}
+        assert list(mapping)[:4] == [
+            "left_arm/joint_state", "left_ee/joint_state", "right_arm/joint_state", "right_ee/joint_state",
+        ]
+        assert mapping["left_arm/joint_state"]["joints"][0] == "joint1"
+        assert mapping["left_ee/joint_state"]["names"] == ["opening"]
+        assert mapping["left_ee/joint_state"]["joints"] == ["joint7", "joint8"]
+        assert mapping["left_arm/ee_pose"]["link"] == "link6" and mapping["left_arm/ee_pose"]["in_action"] is False
+
+        doc = env.get_doc()
+        for text in ("# robodojo environment", "`left_arm/joint_state`", "## Notes", "inverse kinematics"):
+            assert text in doc
+        env.reset(seeds=[0, 1])
+        link_doc = exam_view(env=env).get_doc()
+        assert "`left_arm/joint_state`" in link_doc and "reset(" not in link_doc
+
+
+def test_robotwin_robot_description_and_doc_without_assets() -> None:
+    with RoboTwinEnv(native_factory=lambda name: _FakeNativeRoboTwinTask(name)) as env:
+        env.create_session(tasks="beat_block_hammer", action_type="ee")
+        robot = env.get_robot_description()
+        assert robot["name"] == "aloha-agilex" and "urdf" not in robot
+        paths = [row["path"] for row in robot["control_mapping"]]
+        assert paths[:4] == ["left_arm/ee_pose", "left_ee/joint_state", "right_arm/ee_pose", "right_ee/joint_state"]
+        assert "left_arm/joint_state" in paths
+        doc = env.get_doc()
+        assert "`left_arm/ee_pose`" in doc and "motion planning" in doc

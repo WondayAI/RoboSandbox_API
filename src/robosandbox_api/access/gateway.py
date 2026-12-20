@@ -34,8 +34,9 @@ class SessionGateway:
                 ErrorCode.UNSUPPORTED_OPERATION,
                 "exam links require fixed-length episodes without auto-reset",
             )
+        captured = sensor_options(config.get("sensors"))
         for name, enabled in self.sensors.items():
-            if enabled and not config.get("sensors", {}).get(name):
+            if enabled and not captured[name]:
                 raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "sensor was not enabled")
         if not episode.num_envs:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "no current observation")
@@ -76,6 +77,6 @@ class SessionGateway:
         snapshot = episode.snapshot if data is None else data
         return initial_data(snapshot, episode.config, self.sensors, self._policy)
 
-    def project(self, data):
+    def project(self, data, *, env_ids=None):
         self.check()
-        return public_result(data, self.sensors, self._policy)
+        return public_result(data, self.sensors, self._policy, env_ids=env_ids)

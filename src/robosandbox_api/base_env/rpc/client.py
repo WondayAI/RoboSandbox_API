@@ -15,9 +15,10 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import CloseCode
 
-from ..session import SessionState, expected_episode
+from ..session import Episode, SessionState, expected_episode, session_action_spec
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
+    VALID_FAULT_OWNERS,
     ErrorCode,
     SandboxError,
     ServerRestartedError,
@@ -34,9 +35,7 @@ from robosandbox_api.base_env.rpc.wire import (
 from robosandbox_api.base_env.source import serialize_max_steps, serialize_tasks
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
 from robosandbox_api.base_env.types import (
-    VALID_FAULT_OWNERS,
     AbortResult,
-    ActionSchema,
     ActionType,
     CancelChunkResult,
     Capabilities,
@@ -45,16 +44,17 @@ from robosandbox_api.base_env.types import (
     FinishResult,
     HealthStatus,
     ImageEncoding,
-    ObserveResult,
+    GetObsResult,
     ResetResult,
     RewardMode,
     ScoreResult,
-    StepChunkResult,
-    StepResult,
+    TakeActionChunkResult,
+    TakeActionResult,
     TaskSpec,
     clone_data,
     decode_obs_images,
 )
+from robosandbox_api.data_format import ActionSpec, RobotDescription
 
 T = TypeVar("T")
 
@@ -63,10 +63,6 @@ def _decode_payload_images(payload: dict[str, Any]) -> dict[str, Any]:
     obs = payload.get("observations")
     if obs is not None:
         decode_obs_images(obs)
-    inter = payload.get("intermediate_observations")
-    if isinstance(inter, list):
-        for step_obs in inter:
-            decode_obs_images(step_obs)
     infos = payload.get("infos")
     if isinstance(infos, list):
         for info in infos:
@@ -88,7 +84,7 @@ class RpcConfig:
     ws_ping_interval_s: float | None = 20.0
     ws_ping_timeout_s: float | None = 20.0
     decode_images: bool = True
-    # One reply can contain a batch of RGB-D cameras and intermediate chunk frames.
+    # One reply can contain a batch of RGB-D camera frames.
     max_message_bytes: int = 1024**3
 
     def __post_init__(self) -> None:
@@ -119,7 +115,7 @@ class AsyncRpcEnv:
         self._session_token: str | None = None
         self.batch_id: str | None = None
         self.action_type: ActionType | None = None
-        self.action_schema: ActionSchema | None = None
+        self.action_spec: ActionSpec | None = None
         self.task_specs: tuple[TaskSpec, ...] = ()
 
     @property
@@ -416,6 +412,32 @@ class AsyncRpcEnv:
             payload["action_type"] = str(action_type)
         return dict((await self._request(MessageType.DESCRIBE_TASK, payload)).payload)  # type: ignore[return-value]
 
+    async def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        payload = {
+            key: str(value)
+            for key, value in (
+                ("task_name", task_name),
+                ("env_cfg_type", env_cfg_type),
+                ("action_type", action_type),
+            )
+            if value is not None
+        }
+        reply = await self._request(MessageType.GET_DOC, payload, session_id=self.session_id)
+        return str(reply.payload.get("text", ""))
+
+    async def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
+        payload = {"env_cfg_type": str(env_cfg_type)} if env_cfg_type is not None else {}
+        reply = await self._request(
+            MessageType.GET_ROBOT_DESCRIPTION, payload, session_id=self.session_id
+        )
+        return dict(reply.payload)  # type: ignore[return-value]
+
     async def create_session(
         self,
         *,
@@ -466,24 +488,15 @@ class AsyncRpcEnv:
             payload.update(extra)
 
         reply = await self._request(MessageType.CREATE_SESSION, payload)
-        res = dict(reply.payload)
-        sid = res.get("session_id") or reply.session_id
-        if sid is not None:
-            self.session_id = str(sid)
-        self._session.create(res)
+        result = dict(reply.payload)
+        result["sensors"] = SensorConfig(**result["sensors"])
+        self.session_id = result["session_id"]
+        self._session.create(result)
         self.batch_id = None
-        self.action_type = res.get("action_type", action_type)
-        raw_schema = res.get("action_schema")
-        self.action_schema = clone_data(dict(raw_schema)) if isinstance(raw_schema, Mapping) else None
-        raw_specs = res.get("task_specs")
-        if isinstance(raw_specs, Sequence) and not isinstance(raw_specs, (str, bytes)) and raw_specs:
-            self.task_specs = tuple(clone_data(dict(s)) for s in raw_specs if isinstance(s, Mapping))
-        elif isinstance(res.get("task_spec"), Mapping):
-            n_slots = int(res.get("num_envs") or len(res.get("task_names") or ()) or 1)
-            self.task_specs = tuple(clone_data(dict(res["task_spec"])) for _ in range(max(1, n_slots)))
-        else:
-            self.task_specs = ()
-        return res  # type: ignore[return-value]
+        self.task_specs = tuple(clone_data(spec) for spec in result["task_specs"])
+        self.action_type = self.task_specs[0]["action_type"]
+        self.action_spec = clone_data(session_action_spec(self.task_specs))
+        return result  # type: ignore[return-value]
 
     async def close_session(self, session_id: str | None = None) -> CloseSessionResult:
         sid = self._resolve_session_id(session_id)
@@ -495,7 +508,7 @@ class AsyncRpcEnv:
             self.batch_id = None
             self._session.end()
             self.action_type = None
-            self.action_schema = None
+            self.action_spec = None
             self.task_specs = ()
         return dict(reply.payload)  # type: ignore[return-value]
 
@@ -534,62 +547,61 @@ class AsyncRpcEnv:
         reply = await self._request(
             MessageType.RESET, payload, session_id=sid, batch_id=batch_id
         )
-        res = dict(reply.payload)
-        bid = res.get("batch_id") or reply.batch_id
-        if bid is not None:
-            self.batch_id = str(bid)
-        if self.config.decode_images:
-            _decode_payload_images(res)
-        if bid is not None and sid == self.session_id:
-            res.setdefault("session_id", sid)
-            res.setdefault("batch_id", bid)
-            self._session.reset(res, cache_observations=False)
-        return res
+        result = ResetResult(**reply.payload)
+        self.batch_id = reply.batch_id
+        if sid == self.session_id and self.batch_id is not None:
+            # The server owns the frames. Local links fetch a snapshot when they open.
+            config = self._session.config
+            self._session.current = Episode(
+                sid, self.batch_id, result["episode_id"], config, config["num_envs"], {},
+            )
+        return result
 
-    async def step(
+    async def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult:
+    ) -> TakeActionResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid, "actions": actions}
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
-            MessageType.STEP, payload, session_id=sid, batch_id=bid
+            MessageType.TAKE_ACTION, payload, session_id=sid, batch_id=bid
         )
-        res = dict(reply.payload)
-        if self.config.decode_images:
-            _decode_payload_images(res)
-        return res
+        return TakeActionResult(
+            step_counts=reply.payload["step_counts"],
+            dones=reply.payload["dones"],
+            executed=reply.payload["executed"],
+        )
 
-    async def step_chunk(
+    async def take_action_chunk(
         self,
         action_chunks: Any,
         *,
-        return_intermediate_obs: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult:
+    ) -> TakeActionChunkResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {
             "session_id": sid,
             "action_chunks": action_chunks,
-            "return_intermediate_obs": bool(return_intermediate_obs),
         }
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
-            MessageType.STEP_CHUNK, payload, session_id=sid, batch_id=bid
+            MessageType.TAKE_ACTION_CHUNK, payload, session_id=sid, batch_id=bid
         )
-        res = dict(reply.payload)
-        if self.config.decode_images:
-            _decode_payload_images(res)
-        return res
+        return TakeActionChunkResult(
+            step_counts=reply.payload["step_counts"],
+            dones=reply.payload["dones"],
+            executed_steps=reply.payload["executed_steps"],
+            cancelled=reply.payload["cancelled"],
+        )
 
     async def _session_snapshot(self, generation: str) -> dict[str, Any]:
         # Another connection may have advanced this episode since our last request.
@@ -602,13 +614,13 @@ class AsyncRpcEnv:
         )
         return _decode_payload_images(reply.payload) if self.config.decode_images else reply.payload
 
-    async def observe(
+    async def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid}
@@ -617,29 +629,35 @@ class AsyncRpcEnv:
         if env_ids is not None:
             payload["env_ids"] = [int(i) for i in env_ids]
         reply = await self._request(
-            MessageType.OBSERVE, payload, session_id=sid, batch_id=bid
+            MessageType.GET_OBS, payload, session_id=sid, batch_id=bid
         )
-        res = dict(reply.payload)
-        return (_decode_payload_images(res) if self.config.decode_images else res)  # type: ignore[return-value]
+        observations = reply.payload["observations"]
+        if self.config.decode_images:
+            decode_obs_images(observations)
+        return GetObsResult(
+            observations=observations,
+            step_counts=reply.payload["step_counts"],
+            dones=reply.payload["dones"],
+        )
 
     async def cancel_chunk(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> CancelChunkResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid}
+        if env_ids is not None:
+            payload["env_ids"] = [int(i) for i in env_ids]
         if bid is not None:
             payload["batch_id"] = bid
-        return dict(
-            (
-                await self._request(
-                    MessageType.CANCEL_CHUNK, payload, session_id=sid, batch_id=bid
-                )
-            ).payload
-        )  # type: ignore[return-value]
+        reply = await self._request(
+            MessageType.CANCEL_CHUNK, payload, session_id=sid, batch_id=bid
+        )
+        return CancelChunkResult(ok=bool(reply.payload["ok"]))
 
     async def score(
         self,
@@ -653,9 +671,16 @@ class AsyncRpcEnv:
         payload: dict[str, Any] = {"session_id": sid, "final_check": bool(final_check)}
         if bid is not None:
             payload["batch_id"] = bid
-        return dict(
-            (await self._request(MessageType.SCORE, payload, session_id=sid, batch_id=bid)).payload
-        )  # type: ignore[return-value]
+        payload = (
+            await self._request(MessageType.SCORE, payload, session_id=sid, batch_id=bid)
+        ).payload
+        return ScoreResult(
+            scores=payload["scores"],
+            goal_success=payload["goal_success"],
+            dones=payload["dones"],
+            step_counts=payload["step_counts"],
+            reward_breakdown=payload["reward_breakdown"],
+        )
 
     async def finish(
         self,
@@ -668,13 +693,27 @@ class AsyncRpcEnv:
         payload: dict[str, Any] = {"session_id": sid}
         if bid is not None:
             payload["batch_id"] = bid
-        res = dict(
-            (await self._request(MessageType.FINISH, payload, session_id=sid, batch_id=bid)).payload
-        )
+        payload = (
+            await self._request(MessageType.FINISH, payload, session_id=sid, batch_id=bid)
+        ).payload
+        allowed = {
+            key: payload[key]
+            for key in (
+                "scores",
+                "goal_success",
+                "dones",
+                "step_counts",
+                "reward_breakdown",
+                "summary",
+                "artifacts",
+                "video_paths",
+            )
+            if key in payload
+        }
         if sid == self.session_id and (bid is None or bid == self.batch_id):
             self.batch_id = None
             self._session.end()
-        return res  # type: ignore[return-value]
+        return FinishResult(**allowed)
 
     async def abort(
         self,
@@ -744,8 +783,8 @@ class RpcEnv:
         return self._async.action_type
 
     @property
-    def action_schema(self) -> ActionSchema | None:
-        return clone_data(self._async.action_schema) if self._async.action_schema is not None else None
+    def action_spec(self) -> ActionSpec | None:
+        return clone_data(self._async.action_spec) if self._async.action_spec is not None else None
 
     @property
     def task_specs(self) -> tuple[TaskSpec, ...]:
@@ -773,6 +812,18 @@ class RpcEnv:
             )
         )
 
+    def get_doc(
+        self,
+        task_name: str | None = None,
+        env_cfg_type: str | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> str:
+        return self._run(self._async.get_doc(task_name, env_cfg_type, action_type=action_type))
+
+    def get_robot_description(self, env_cfg_type: str | None = None) -> RobotDescription:
+        return self._run(self._async.get_robot_description(env_cfg_type))
+
     def create_session(self, **kwargs: Any) -> CreateSessionResult:
         return self._run(self._async.create_session(**kwargs))
 
@@ -782,46 +833,40 @@ class RpcEnv:
     def reset(self, **kwargs: Any) -> ResetResult:
         return self._run(self._async.reset(**kwargs))
 
-    def step(
+    def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult:
+    ) -> TakeActionResult:
         return self._run(
-            self._async.step(actions, session_id=session_id, batch_id=batch_id)
+            self._async.take_action(actions, session_id=session_id, batch_id=batch_id)
         )
 
-    def step_chunk(
+    def take_action_chunk(
         self,
         action_chunks: Any,
         *,
-        return_intermediate_obs: bool = False,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult:
+    ) -> TakeActionChunkResult:
         return self._run(
-            self._async.step_chunk(
-                action_chunks,
-                return_intermediate_obs=return_intermediate_obs,
-                session_id=session_id,
-                batch_id=batch_id,
-            )
+            self._async.take_action_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
         )
 
     def _session_snapshot(self, generation: str) -> dict[str, Any]:
         return self._run(self._async._session_snapshot(generation))
 
-    def observe(
+    def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         return self._run(
-            self._async.observe(
+            self._async.get_obs(
                 env_ids=env_ids, session_id=session_id, batch_id=batch_id
             )
         )
@@ -829,11 +874,14 @@ class RpcEnv:
     def cancel_chunk(
         self,
         *,
+        env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> CancelChunkResult:
         return self._run(
-            self._async.cancel_chunk(session_id=session_id, batch_id=batch_id)
+            self._async.cancel_chunk(
+                env_ids=env_ids, session_id=session_id, batch_id=batch_id
+            )
         )
 
     def score(

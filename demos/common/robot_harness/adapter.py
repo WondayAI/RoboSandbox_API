@@ -11,7 +11,7 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
-from robosandbox_api import ErrorCode, SandboxEnv, SandboxError, clone_data
+from robosandbox_api import ErrorCode, SandboxEnv, SandboxError, clone_data, iter_fields
 from robosandbox_api.access import SessionLink
 
 from .actions import make_action
@@ -22,18 +22,11 @@ from .tools import RobotHarnessTools, ToolOutput
 def build_context(
     env: SandboxEnv | SessionLink,
     *,
-    reset_result: Mapping[str, Any] | None = None,
     slot_idx: int = 0,
     episode_id: str | None = None,
-    record_train_rewards: bool = False,
 ) -> TurnContext:
     """Bind one task without creating, resetting, scoring or closing the environment."""
-    tools = RoboSandboxAdapter(
-        env,
-        slot_idx=slot_idx,
-        reset_result=reset_result,
-        record_train_rewards=record_train_rewards,
-    )
+    tools = RoboSandboxAdapter(env, slot_idx=slot_idx)
     return TurnContext(
         task_name=tools.task_name,
         instruction=tools.instruction,
@@ -43,43 +36,40 @@ def build_context(
 
 
 class RoboSandboxAdapter(RobotHarnessTools):
-    """Translate describe_robot, observe and act. Inherited finish stops only the agent."""
+    """Translate describe_robot, get_obs and act. Inherited finish stops only the agent."""
 
     def __init__(
         self,
         env: SandboxEnv | SessionLink,
         *,
         slot_idx: int = 0,
-        reset_result: Mapping[str, Any] | None = None,
         default_cameras: Sequence[str] | None = ("cam_head", "cam_third_view"),
         image_max_side: int | None = 384,
-        record_train_rewards: bool = False,
     ) -> None:
         super().__init__()
         self._env = env
         self.slot_idx = slot_idx
         self._default_cameras = default_cameras
         self._image_max_side = image_max_side
-        self._record_train_rewards = record_train_rewards and not isinstance(env, SessionLink)
         self.action_type = env.action_type
         self._specs = env.task_specs
 
         # A link supplies its own filtered input. Never import the examiner's reset data.
         if isinstance(env, SessionLink):
-            observations = env.get_obs()
+            # The constructor may run on an event-loop thread. Use the link's
+            # already-authorized initial snapshot here and defer live RPC reads
+            # to tool calls, which run in a worker thread.
+            observations = env.initial_obs()
             task_names, instructions = env.task_names, env.instructions
             counts = env.step_counts
             self.env_done = slot_idx not in env.active_env_ids
         else:
-            snapshot = reset_result if reset_result is not None else env.observe()
-            if snapshot.get("is_partial"):
-                raise ValueError("The harness requires a full reset result")
+            snapshot = env.get_obs()
             observations = snapshot["observations"]
-            task_names = snapshot.get("task_names", ())
-            instructions = snapshot.get("instructions", ())
-            counts = snapshot.get("step_counts", ())
-            if 0 <= slot_idx < len(snapshot.get("dones", ())):
-                self.env_done = bool(snapshot["dones"][slot_idx])
+            task_names, instructions = (), ()
+            counts = snapshot["step_counts"]
+            if 0 <= slot_idx < len(observations):
+                self.env_done = snapshot["dones"][slot_idx]
         if not 0 <= slot_idx < len(observations) or (
             self._specs and len(self._specs) != len(observations)
         ):
@@ -87,10 +77,9 @@ class RoboSandboxAdapter(RobotHarnessTools):
         self._observations = list(observations)
         self._spec = self._specs[slot_idx] if self._specs else {}
         obs = observations[slot_idx]
-        self.step_count = int(counts[slot_idx] if counts else obs.get("step", 0))
+        self.step_count = int(counts[slot_idx] if counts else 0)
         self.task_name = str(
             (task_names[slot_idx] if task_names else None)
-            or obs.get("task_name")
             or self._spec.get("task_name")
             or self._spec.get("task_id")
             or ""
@@ -104,82 +93,90 @@ class RoboSandboxAdapter(RobotHarnessTools):
 
     def _read_observation(self) -> dict[str, Any]:
         try:
-            result = self._env.observe(env_ids=[self.slot_idx])
+            result = self._env.get_obs(env_ids=[self.slot_idx])
         except SandboxError as exc:
             if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
                 raise
             if isinstance(self._env, SessionLink):
-                self._observations[self.slot_idx] = self._env.get_obs([self.slot_idx])[0]
+                self._observations[self.slot_idx] = self._env.initial_obs(env_ids=[self.slot_idx])[0]
         else:
             self._observations[self.slot_idx] = result["observations"][0]
-            if result.get("step_counts"):
-                self.step_count = result["step_counts"][0]
-            if result.get("dones"):
-                self.env_done = result["dones"][0]
+            self.step_count = result["step_counts"][0]
+            self.env_done = result["dones"][0]
         return self._observations[self.slot_idx]
 
-    def _schema(self, slot: int) -> dict[str, Any]:
-        spec = self._specs[slot] if self._specs else {}
-        schema = spec.get("action_schema") or spec.get("action_schemas", {}).get(self.action_type)
-        if schema and schema.get("keys"):
-            return schema
-        if spec.get("action_keys"):
-            return {"keys": spec["action_keys"]}
-        return self._env.action_schema or {}
+    def _refresh_after_step(self) -> None:
+        """Refresh all cached slots after a control call.
 
-    def _step(self, target: dict[str, np.ndarray], steps: int) -> dict[str, Any]:
+        ``take_action()`` and ``take_action_chunk()`` intentionally return execution status only.
+        The next action still needs a current observation, especially when this
+        adapter is holding the other slots at their measured positions.
+        """
+        result = self._env.get_obs()
+        observations = result["observations"]
+        if len(observations) != len(self._observations):
+            raise ValueError("get_obs() returned a different number of slots after take_action()")
+        self._observations = list(observations)
+        counts = result["step_counts"]
+        dones = result["dones"]
+        if len(counts) <= self.slot_idx or len(dones) <= self.slot_idx:
+            raise ValueError("get_obs() returned incomplete slot status after take_action()")
+        self.step_count = int(counts[self.slot_idx])
+        self.env_done = bool(dones[self.slot_idx])
+
+    def _action_spec(self, slot: int) -> dict[str, Any]:
+        spec = self._specs[slot] if self._specs else {}
+        return (spec.get("metadata") or {}).get("action_spec") or self._env.action_spec or {}
+
+    def _step(self, target: dict[str, dict[str, np.ndarray]], steps: int) -> dict[str, Any]:
         # BaseEnv advances all slots together. Hold the others at their measured positions.
         actions = [
-            target if idx == self.slot_idx else make_action(obs, self._schema(idx))
+            target if idx == self.slot_idx else make_action(obs, self._action_spec(idx))
             for idx, obs in enumerate(self._observations)
         ]
         if steps == 1:
-            return self._env.step(actions)
+            return self._env.take_action(actions)
         try:
-            return self._env.step_chunk([[action] * steps for action in actions])
+            return self._env.take_action_chunk([[action] * steps for action in actions])
         except SandboxError as exc:
             if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
                 raise
-        for count in range(1, steps + 1):
-            result = self._env.step(actions)
+        counts = [0] * len(actions)
+        for _ in range(steps):
+            result = self._env.take_action(actions)
+            for i, executed in enumerate(result["executed"]):
+                counts[i] += int(executed)
             if result["dones"][self.slot_idx]:
                 break
-        return {**result, "executed_steps": [count] * len(actions)}
+        return {**result, "executed_steps": counts}
 
     def describe_robot(self) -> ToolOutput:
         t0 = time.perf_counter()
         obs = self._observations[self.slot_idx]
         spec = self._spec
-        action_schema = self._schema(self.slot_idx)
-        action_keys = action_schema.get("keys", {})
-
-        vision = obs.get("vision") or {}
-        cameras = list(spec.get("cameras") or list(vision.keys()))
-        state = obs.get("state") or {}
+        metadata = spec.get("metadata") or {}
+        action_spec = self._action_spec(self.slot_idx)
+        state_spec = metadata.get("state_spec") or {}
+        cameras = metadata.get("camera_spec") or {}
         data: dict[str, Any] = {
-            "robot": spec.get("robot") or spec.get("embodiment") or "robot",
-            "task_name": self.task_name or obs.get("task_name", ""),
+            "robot": (metadata.get("robot_spec") or {}).get("name") or "robot",
+            "task_name": self.task_name,
             "instruction": self.instruction,
             "action_type": self.action_type,
-            "action_keys": {str(k): int(v) for k, v in action_keys.items()},
-            "cameras": cameras,
+            "action_paths": {f"{p}/{n}": _size(f) for p, n, f in iter_fields(action_spec)},
+            "cameras": list(cameras or obs.get("vision") or {}),
             "max_steps": spec.get("max_steps"),
-            "control_hz": spec.get("control_hz"),
+            "frequency_hz": metadata.get("frequency_hz"),
             "current_step": self.step_count,
-            "current_state": _round_state(state),
+            "current_state": _round_state(obs.get("state") or {}),
         }
-        if action_schema:
-            data["action_schema"] = clone_data(action_schema)
-        action_fields = action_schema.get("fields", {})
-        args = [
-            _field_signature(name, {**action_fields.get(name, {}), "shape": [dim]})
-            for name, dim in action_keys.items()
-        ]
+        if action_spec:
+            data["action_spec"] = clone_data(action_spec)
+        if state_spec:
+            data["state_spec"] = clone_data(state_spec)
+        args = [_field_signature(f"{p}/{n}", f) for p, n, f in iter_fields(action_spec)]
         data["action_signature"] = "act(action={" + ", ".join(args) + "})"
-        observation_schema = spec.get("observation_schema") or {}
-        if observation_schema:
-            data["observation_schema"] = clone_data(observation_schema)
-        data["observation_signature"] = _observation_signature(obs, observation_schema)
+        data["observation_signature"] = _observation_signature(obs, state_spec)
         return ToolOutput(
             tool_name="describe_robot",
             ok=True,
@@ -187,7 +184,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
-    def observe(self, *, cameras: Sequence[str] | None = None) -> ToolOutput:
+    def get_obs(self, *, cameras: Sequence[str] | None = None) -> ToolOutput:
         t0 = time.perf_counter()
         obs = self._read_observation()
         vision = obs.get("vision") or {}
@@ -215,7 +212,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             )
 
         data = {
-            "task_name": obs.get("task_name", self.task_name or ""),
+            "task_name": self.task_name,
             "instruction": self.instruction,
             "step_count": self.step_count,
             "done": self.env_done,
@@ -223,7 +220,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             "state": _round_state(obs.get("state") or {}),
         }
         return ToolOutput(
-            tool_name="observe",
+            tool_name="get_obs",
             ok=True,
             data=data,
             images=images,
@@ -250,11 +247,12 @@ class RoboSandboxAdapter(RobotHarnessTools):
             n_steps = max(1, min(8, int(steps)))
             target = make_action(
                 self._observations[self.slot_idx],
-                self._schema(self.slot_idx),
+                self._action_spec(self.slot_idx),
                 action=action,
                 delta=delta,
             )
             res = self._step(target, n_steps)
+            self._refresh_after_step()
         except (TypeError, ValueError) as err:
             return ToolOutput(
                 tool_name="act",
@@ -268,31 +266,12 @@ class RoboSandboxAdapter(RobotHarnessTools):
             return ToolOutput(
                 tool_name="act",
                 ok=False,
-                data={"error": f"Env step failed ({err.code.value}): {err.message}"},
+                data={"error": f"Env action failed ({err.code.value}): {err.message}"},
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        obs_list = res.get("observations") or []
-        if len(obs_list) > self.slot_idx:
-            self._observations = list(obs_list)
-        counts = res.get("step_counts") or []
-        if len(counts) > self.slot_idx:
-            self.step_count = int(counts[self.slot_idx])
-        dones = res.get("dones") or []
-        if len(dones) > self.slot_idx:
-            self.env_done = bool(dones[self.slot_idx])
-
-        # Optionally record step rewards for outer RL telemetry (NEVER returned to the LLM!).
-        if self._record_train_rewards:
-            chunk_rews = res.get("chunk_rewards")
-            step_rews = res.get("rewards")
-            if isinstance(chunk_rews, list) and len(chunk_rews) > self.slot_idx:
-                self.step_rewards.append(float(chunk_rews[self.slot_idx]))
-            elif isinstance(step_rews, list) and len(step_rews) > self.slot_idx:
-                self.step_rewards.append(float(step_rews[self.slot_idx]))
-
         is_noop_hold = action is None and delta is None
-        executed = res.get("executed_steps")
+        executed = res.get("executed" if n_steps == 1 else "executed_steps")
         exec_n = (
             int(executed[self.slot_idx])
             if isinstance(executed, list) and len(executed) > self.slot_idx
@@ -329,7 +308,9 @@ def _rgb_to_lossless_bmp(rgb: np.ndarray, *, max_side: int | None = None) -> byt
 def _round_state(state: Mapping[str, Any], *, digits: int = 4) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in state.items():
-        if isinstance(v, np.ndarray):
+        if isinstance(v, Mapping):
+            out[str(k)] = _round_state(v, digits=digits)
+        elif isinstance(v, np.ndarray):
             out[str(k)] = [round(float(x), digits) for x in v.reshape(-1).tolist()]
         elif isinstance(v, (list, tuple)):
             out[str(k)] = [round(float(x), digits) if isinstance(x, (int, float)) else x for x in v]
@@ -338,6 +319,14 @@ def _round_state(state: Mapping[str, Any], *, digits: int = 4) -> dict[str, Any]
         else:
             out[str(k)] = v
     return out
+
+
+def _size(field: Mapping[str, Any]) -> int:
+    return int(np.prod(field.get("shape") or [1]))
+
+
+# Camera fields carry fixed units in Robot Data Format v2.0.
+_CAMERA_FIELDS = {"color": {"unit": "RGB"}, "depth": {"unit": "m"}, "approximate_depth": {"unit": "mm"}}
 
 
 def _field_signature(name: str, spec: Mapping[str, Any], sample: Any = None) -> str:
@@ -351,29 +340,29 @@ def _field_signature(name: str, spec: Mapping[str, Any], sample: Any = None) -> 
     if shape is None and isinstance(sample, (tuple, list)):
         shape = [len(sample)]
     dims = "[" + ", ".join(map(str, shape)) + "]" if shape is not None else ""
-    notes = [str(spec[k]) for k in ("unit", "frame", "representation") if spec.get(k)]
+    notes = [str(spec[k]) for k in ("unit", "frame", "mode") if spec.get(k)]
     if spec.get("bounds") is not None:
         notes.append(str(spec["bounds"]))
     suffix = f" ({', '.join(notes)})" if notes else ""
     return f"{name}: {dtype or 'array'}{dims}{suffix}"
 
 
-def _observation_signature(obs: Mapping[str, Any], schema: Mapping[str, Any]) -> str:
-    state = schema.get("state", {})
+def _observation_signature(obs: Mapping[str, Any], state_spec: Mapping[str, Any]) -> str:
     fields = [
-        _field_signature(f"state.{name}", state.get(name, {}), value)
-        for name, value in (obs.get("state") or {}).items()
+        _field_signature(f"state/{part}/{name}", (state_spec.get(part) or {}).get(name, {}), value)
+        for part, values in (obs.get("state") or {}).items()
+        if isinstance(values, Mapping)
+        for name, value in values.items()
         if value is not None
     ]
     for camera, values in (obs.get("vision") or {}).items():
-        camera_schema = schema.get("vision", {}).get(camera, {})
         if isinstance(values, Mapping):
             fields.extend(
-                _field_signature(f"vision.{camera}.{name}", camera_schema.get(name, {}), value)
+                _field_signature(f"vision/{camera}/{name}", _CAMERA_FIELDS.get(name, {}), value)
                 for name, value in values.items()
                 if value is not None and name != "timestamp_ns"
             )
-    return "observe() -> {" + ", ".join(fields) + "}"
+    return "get_obs() -> {" + ", ".join(fields) + "}"
 
 
 def _select_cameras(

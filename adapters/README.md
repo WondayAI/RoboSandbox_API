@@ -6,8 +6,8 @@ The adapters below use optional Git submodules in `third_party/`. Each simulator
 
 | Adapter | Simulator | Tasks and parallelism | Features |
 | --- | --- | --- | --- |
-| [RoboTwin](robotwin/env.py) | SAPIEN | One task and one slot per instance | Joint (`joint`) and end-effector (`ee`) control, `step_chunk`, `observe` and JPEG images |
-| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | `progress_delta`, `progress` and `sparse` rewards, `step_chunk`, `observe` and JPEG images |
+| [RoboTwin](robotwin/env.py) | SAPIEN | One task and one slot per instance | Joint (`joint`) and end-effector (`ee`) control, `take_action_chunk`, `get_obs` and JPEG images |
+| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | `progress_delta`, `progress` and `sparse` rewards, `take_action_chunk`, `get_obs` and JPEG images |
 
 ## Prepare the simulator
 
@@ -40,7 +40,8 @@ from robosandbox_api import open_source
 
 with open_source(RoboTwinEnv, task_config="demo_clean") as env:
     env.create_session(tasks="beat_block_hammer", action_type="joint")
-    obs = env.reset(seeds=[0])["observations"]
+    env.reset(seeds=[0])
+    obs = env.get_obs()["observations"]
     # Run your policy here.
     report = env.finish()
 ```
@@ -51,15 +52,18 @@ Run four copies of `align_blocks`. This example sends each robot its current joi
 
 ```python
 from adapters.robodojo import RoboDojoEnv
+from robosandbox_api import hold_action
 
 with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     env.create_session(tasks="align_blocks", env_cfg_type="arx_x5", num_envs=4, terminate_on_success=True)
-    obs = env.reset(seeds=[0, 1, 2, 3])["observations"]
-    keys = env.task_specs[0]["action_schema"]["keys"]
-    actions = [{key: slot["state"][key] for key in keys} for slot in obs]
-    res = env.step(actions)
+    env.reset(seeds=[0, 1, 2, 3])
+    obs = env.get_obs()["observations"]
+    actions = [hold_action(slot, env.action_spec) for slot in obs]
+    res = env.take_action(actions)
     summary = env.finish()
 ```
+
+Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. In `joint` mode an action sets `{arm}/joint_state`, in `ee` mode `{arm}/ee_pose` in the `base` frame, and both set `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` lists the fields and the adapter's notes. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
 
 ## Run the simulator as an RPC service
 

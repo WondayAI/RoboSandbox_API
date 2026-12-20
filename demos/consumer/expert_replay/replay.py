@@ -25,6 +25,8 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
         sys.path.insert(0, _p)
 
 from demos.common.env_factory import add_provider_args, open_env_from_args  # noqa: E402
+from demos.common.robot_harness.actions import make_action  # noqa: E402
+from robosandbox_api import hold_action, iter_fields  # noqa: E402
 
 DEFAULT_TRACE = Path(__file__).resolve().parent / "assets" / "sample_211_pi_x5_ee_trace.json"
 
@@ -38,8 +40,8 @@ def _load_trace_actions(trace_path: Path) -> dict[str, Any]:
 
 def _load_bundle_joint_actions(
     bundle_dir: Path,
-    act_joint_names: list[str],
-    q0: np.ndarray,
+    hold: dict[str, dict[str, Any]],
+    action_spec: dict[str, Any],
     *,
     settle_steps: int = 15,
     warmup_steps: int = 5,
@@ -50,11 +52,14 @@ def _load_bundle_joint_actions(
     ticks = [t for t in align["action_native_ticks"] if isinstance(t, int) and 0 <= t < len(jp)]
 
     def _to_act(qpos: dict[str, float]) -> dict[str, Any]:
-        vec = np.asarray(q0, dtype=np.float32).copy()
-        for i, jn in enumerate(act_joint_names):
-            if jn in qpos:
-                vec[i] = float(qpos[jn])
-        return {"joint_pos": vec}
+        # Component i of a field drives the joint named names[i]; others hold.
+        action = {part: {f: np.array(v, dtype=np.float64) for f, v in fields.items()} for part, fields in hold.items()}
+        for part, name, field in iter_fields(action_spec):
+            values = action[part][name].reshape(-1)
+            for i, joint in enumerate(field.get("names") or ()):
+                if joint in qpos:
+                    values[i] = float(qpos[joint])
+        return action
 
     actions = [_to_act(jp[0][0]["qpos"])] * max(0, warmup_steps)
     actions.extend(_to_act(jp[t][0]["qpos"]) for t in ticks)
@@ -120,19 +125,10 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 max_steps=30,
                 force=True,
             )
-            rst_nop = env.reset(seeds=[seed])
-            obs_nop = rst_nop["observations"][0]
-            if action_type == "ee":
-                hold_act: dict[str, Any] = {
-                    "left_ee_pose": np.asarray(obs_nop["state"]["left_ee_pose"], dtype=np.float32),
-                    "left_ee_aperture": 1.0,
-                    "right_ee_pose": np.asarray(obs_nop["state"]["right_ee_pose"], dtype=np.float32),
-                    "right_ee_aperture": 1.0,
-                }
-            else:
-                hold_act = {"joint_pos": np.asarray(obs_nop["state"]["joint_pos"], dtype=np.float32)}
+            env.reset(seeds=[seed])
+            hold_act = hold_action(env.get_obs()["observations"][0], env.action_spec)
             for _ in range(5):
-                env.step([hold_act])
+                env.take_action([hold_act])
             env.score(final_check=True)
             fin_nop = env.finish()
             env.close_session()
@@ -159,8 +155,8 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             max_steps=expected_len + args.settle_steps + 40,
             force=True,
         )
-        rst = env.reset(seeds=[seed])
-        obs0 = rst["observations"][0]
+        env.reset(seeds=[seed])
+        obs0 = env.get_obs()["observations"][0]
         _maybe_save_frame(obs0, args.save_frames_dir, 0, args.camera)
 
         sc_init = env.score(final_check=False)
@@ -169,40 +165,28 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
         print(f"  Initial score={init_score} goal_success={init_ok}", flush=True)
 
         if trace_data is not None:
+            # A recorded step may move one arm only; complete it from the latest frame.
             actions = list(trace_data["actions"])
             if args.settle_steps > 0 and actions:
                 actions.extend([actions[-1]] * args.settle_steps)
         else:
-            meta = obs0.get("metadata") or {}
-            act_names = list((meta.get("action_spec") or meta.get("robot_spec") or {}).get("joint_names") or ())
-            q0 = np.asarray(obs0["state"]["joint_pos"], dtype=np.float32)
             actions = _load_bundle_joint_actions(
-                args.bundle_dir, act_names, q0, settle_steps=args.settle_steps
+                args.bundle_dir,
+                hold_action(obs0, env.action_spec),
+                env.action_spec,
+                settle_steps=args.settle_steps,
             )
 
-        max_reward = 0.0
-        first_success_step: int | None = None
+        obs = obs0
         for idx, act in enumerate(actions, start=1):
-            res = env.step([act])
-            obs = res["observations"][0]
-            if args.save_frames_dir is not None and (idx % args.frame_stride == 0 or res["dones"][0]):
+            res = env.take_action([make_action(obs, env.action_spec, action=act)])
+            done = res["dones"][0]
+            save_frame = args.save_frames_dir is not None and (idx % args.frame_stride == 0 or done)
+            if save_frame or (not done and idx < len(actions)):
+                obs = env.get_obs()["observations"][0]
+            if save_frame:
                 _maybe_save_frame(obs, args.save_frames_dir, idx, args.camera)
-            step_cnt = int(res["step_counts"][0])
-            r_val = float(res["rewards"][0])
-            bd = (res.get("reward_breakdown") or [{}])[0]
-            g_ok = bool(bd.get("goal_success", False))
-            max_reward = max(max_reward, r_val)
-            if (r_val >= 1.0 or g_ok) and first_success_step is None:
-                first_success_step = step_cnt
-                print(
-                    f"  [PASS] reward transitioned 0.0 -> {r_val:.1f} (goal_success={g_ok}) at step {step_cnt}!",
-                    flush=True,
-                )
-            if res["dones"][0]:
-                print(
-                    f"  Episode done at step {step_cnt}: reason={(res.get('terminal_reasons') or [None])[0]} reward={r_val}",
-                    flush=True,
-                )
+            if done:
                 break
 
         sc_final = env.score(final_check=True)
@@ -215,10 +199,11 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             "final_score_check": float(sc_final["scores"][0]),
             "final_score": float(fin["scores"][0]),
             "goal_success": bool(fin["goal_success"][0]),
-            "max_reward": max_reward,
-            "first_success_step": first_success_step,
             "total_steps": int(fin["step_counts"][0]),
-            "terminal_reason": (fin.get("terminal_reasons") or [None])[0],
+            "terminal_reason": (
+                "success" if fin["goal_success"][0]
+                else "timeout" if fin["dones"][0] else None
+            ),
             "wall_s": wall_s,
         }
         print("  Replay summary:", json.dumps(report["replay"], ensure_ascii=False), flush=True)

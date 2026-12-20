@@ -264,10 +264,10 @@ def test_docker_sandbox_managed_and_persistent_with_exam_isolation(tmp_path: Pat
         assert not env_file_path.exists()
 
         env.create_session(tasks="align_blocks", num_envs=2, terminate_on_success=True, max_steps=2)
-        rst = env.reset(seeds=[1, 2])
-        assert len(rst["observations"]) == 2
-        res = env.step([{"a": 1}, {"a": 1}])
-        assert "rewards" in res
+        env.reset(seeds=[1, 2])
+        assert len(env.get_obs()["observations"]) == 2
+        res = env.take_action([{"a": 1}, {"a": 1}])
+        assert res == {"step_counts": [1, 1], "dones": [False, False], "executed": [True, True]}
 
     removed_markers = list(state_dir.glob("*.removed"))
     assert len(removed_markers) == 1
@@ -297,13 +297,13 @@ def test_docker_sandbox_managed_and_persistent_with_exam_isolation(tmp_path: Pat
             auth = issue_token(examiner)
             assert auth.token != sandbox.auth_token
             with exam_view(auth=auth) as candidate:
-                step_res = candidate.step([{"a": 1}])
+                step_res = candidate.take_action([{"a": 1}])
                 assert "rewards" not in step_res
                 assert "reward_breakdown" not in step_res
                 assert not hasattr(candidate, "finish")
                 revoke_token(examiner, auth.grant_id)
                 with pytest.raises(SandboxError) as exc:
-                    candidate.observe()
+                    candidate.get_obs()
                 assert exc.value.code is ErrorCode.UNAUTHORIZED
             with exam_view(env=examiner) as local:
                 assert local.step_counts == [1]
@@ -342,7 +342,7 @@ def test_docker_exam_client_is_server_enforced_by_default(tmp_path: Path) -> Non
             examiner.reset(seeds=[3])
             auth = issue_token(examiner)
             with exam_view(auth=auth) as candidate:
-                res = candidate.step([{"a": 1}])
+                res = candidate.take_action([{"a": 1}])
                 assert "rewards" not in res and "terminated" not in res
             with pytest.raises(SandboxError) as exc:
                 with connect_rpc(sandbox.ws_url, auth_token=auth.token):

@@ -11,18 +11,18 @@ Run `python demos/consumer/first_episode.py` from the repository root after `pyt
 | Consumer call | Method to implement on `BaseEnv` | What the slider does |
 | --- | --- | --- |
 | `env.capabilities()` | `capabilities` | Advertises one task, `reach_target`, and one slot. |
-| `env.describe_task(...)` | `describe_task` | Describes the goal and one joint action, `delta_cm`. |
+| `env.describe_task(...)` | `describe_task` | Describes the goal and one action field, `arm/joint_state`: a move in meters. |
 | `env.create_session(...)` | `_on_create_session` | Selects the task, step limit and whether to stop on success. |
 | `env.reset()` | `_on_reset` | Starts at 0 cm with a target of 3 cm. |
-| `env.step([{"delta_cm": [1]}])` | `_on_step` | Moves one centimeter and returns the new position. |
+| `env.take_action([{"arm": {"joint_state": [0.01]}}])` | `_on_take_action` | Moves one centimeter. Read the new position with `env.get_obs()`. |
 | `env.score()` or `env.finish()` | `_on_score` | Awards 1 if the slider reached the target, otherwise 0. |
 
-Try changing `target_cm` in the provider from `3` to `-2`. Run the consumer again. The same policy now moves left twice because it reads the target from the observation.
+Try changing `target_cm` in the provider from `3` to `-2`. Run the consumer again. The same policy now moves left twice because it reads the target from the task's `extensions`.
 
 ## Connect a simulator
 
 1. Subclass [BaseEnv](../../src/robosandbox_api/base_env/source.py) and implement the six methods above. Describe the units, dimensions and names your robot uses.
-2. In the consumer, pass your environment class to `open_source`. Choose a task and adapt the policy to the action schema returned by `describe_task()`.
+2. In the consumer, pass your environment class to `open_source`. Choose a task and adapt the policy to the `action_spec` returned by `describe_task()`.
 3. To accept remote clients, pass an instance to `serve()` in the simulator process. See [serve.py](serve.py) and the [two-terminal walkthrough](../README.md#local-rpc-walkthrough).
 
 | Reference | Use it to learn about |

@@ -17,7 +17,11 @@ import os
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_ADAPTER_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _ADAPTER_DIR.parents[1]
+# Running this file puts its directory first on sys.path, where ``env.py`` would
+# shadow RoboDojo's ``env`` namespace package. Import the adapter by package path.
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _ADAPTER_DIR]
 for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
