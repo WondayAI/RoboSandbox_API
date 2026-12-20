@@ -59,7 +59,7 @@ with open_source(DemoSourceRobotEnv) as env:
         metadata = session["task_specs"][0]["metadata"]
         print(metadata["action_spec"]["left_arm"]["ee_pose"])  # shape [7], unit m, frame base
         print(metadata["state_spec"]["left_arm"]["joint_state"])  # shape [6], unit rad, measured
-        robot = env.get_robot_description()
+        robot = env.get_robot_description()[0]
         print(robot["control_mapping"][0]["path"])  # left_arm/ee_pose
         print(robot["parts"]["left_arm"]["joint_dim"])  # 6
     finally:

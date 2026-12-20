@@ -3,7 +3,8 @@
 Serves either:
 - Any :class:`SandboxEnv` (e.g. a :class:`BaseEnv` source adapter) — turning any
   source environment into an isolated RPC service in one line via :func:`serve`.
-- Any low-level :class:`SimEnvHandler` (e.g. WonderSim ``Maniverse_SimServer``).
+- Any low-level :class:`SimEnvHandler` that already returns standard Robot Data
+  Format v2.0 payloads.
 
 """
 
@@ -54,7 +55,6 @@ from robosandbox_api.base_env.doc import distinct_specs, render_doc
 from robosandbox_api.base_env.source import _normalize_finish_result, _normalize_score_result
 from robosandbox_api.base_env.types import CreateSessionResult
 from robosandbox_api.data_format import robot_description
-from robosandbox_api.data_format.normalize import normalize_frames, normalize_task_spec
 from ..session import (
     SessionState,
     action_env_ids,
@@ -907,16 +907,12 @@ class RpcEnvServer:
         state = self._source_state or self._states.get(session_id or "")
         return session_task_specs(state.config) if state is not None else []
 
-    def _format_frames(self, res: dict[str, Any]) -> dict[str, Any]:
-        """A handler's reset, take_action or get_obs result with its frames in the format."""
-        return normalize_frames(res) if self._source_state is None else res
-
     async def _handler_session_result(
         self, res: dict[str, Any], params: dict[str, Any]
     ) -> CreateSessionResult:
-        """Normalize low-level handler slots and release the session if validation fails."""
+        """Validate standard low-level handler slots and release failed sessions."""
         try:
-            specs = [normalize_task_spec(spec) for spec in session_task_specs(res)]
+            specs = session_task_specs(res)
             return build_session_result(res, params, specs)
         except Exception:
             sid = res.get("session_id")
@@ -1029,6 +1025,11 @@ class RpcEnvServer:
 
         if mtype == MessageType.GET_META_INFO.value:
             specs = self._session_specs(frame.session_id)
+            if not specs:
+                raise SandboxError(
+                    ErrorCode.SESSION_NOT_FOUND,
+                    "create_session() must be called before get_meta_info()",
+                )
             raw_ids = frame.payload.get("env_ids")
             env_ids = list(range(len(specs))) if raw_ids is None else select_env_ids(raw_ids, len(specs))
             get_meta_info = getattr(self._handler, "get_meta_info", None)
@@ -1048,6 +1049,11 @@ class RpcEnvServer:
 
         if mtype == MessageType.GET_ROBOT_DESCRIPTION.value:
             specs = self._session_specs(frame.session_id)
+            if not specs:
+                raise SandboxError(
+                    ErrorCode.SESSION_NOT_FOUND,
+                    "create_session() must be called before get_robot_description()",
+                )
             raw_ids = frame.payload.get("env_ids")
             env_ids = list(range(len(specs))) if raw_ids is None else select_env_ids(raw_ids, len(specs))
             describe_robot = getattr(self._handler, "get_robot_description", None)
@@ -1102,7 +1108,7 @@ class RpcEnvServer:
             self._touch_session(sid)
             state = self._state(sid)
             if self._source_state is None:
-                res = state.reset(self._format_frames(dict(res)))
+                res = state.reset(dict(res))
             reply = self._reply(frame, MessageType.RESET_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = state.require(res["episode_id"]).batch_id
@@ -1125,7 +1131,7 @@ class RpcEnvServer:
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.take_action(self._format_frames(dict(res)), env_ids=ids)
+                res = episode.take_action(dict(res), env_ids=ids)
             reply = self._reply(frame, MessageType.TAKE_ACTION_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
@@ -1148,7 +1154,7 @@ class RpcEnvServer:
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.take_action_chunk(self._format_frames(dict(res)), env_ids=ids)
+                res = episode.take_action_chunk(dict(res), env_ids=ids)
             reply = self._reply(frame, MessageType.TAKE_ACTION_CHUNK_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
@@ -1178,7 +1184,7 @@ class RpcEnvServer:
                     raw = await get_obs_fn(sid, batch_id=bid, env_ids=env_ids)
                 else:
                     raw = await asyncio.to_thread(get_obs_fn, sid, batch_id=bid, env_ids=env_ids)
-                res = self._format_frames(dict(raw))
+                res = dict(raw)
             state.require(episode.generation)
             if res is None or self._source_state is None:
                 res = episode.get_obs(env_ids, res)

@@ -414,7 +414,7 @@ def test_robotwin_resolves_embodiment_aliases_before_native_setup(requested: str
         assert spec["metadata"]["robot_spec"]["name"] == "ARX-X5"
         # The checkout's arx_x5.yml maps to dual_x5 even without simulator assets.
         assert action_dim(spec["metadata"]["action_spec"]) == 14
-        assert env.get_robot_description()["name"] == "ARX-X5"
+        assert env.get_robot_description()[0]["name"] == "ARX-X5"
         env.reset(seeds=[42])
         assert native.setup_demo_calls[0]["kwargs"]["embodiment"] == ["ARX-X5"]
 
@@ -1212,7 +1212,7 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
     with RoboDojoEnv(native_factory=factory) as bare:
         # Without assets the description stays truthful: no joint names, links or URDF.
         bare.create_session(tasks="align_blocks", num_envs=1)
-        robot = bare.get_robot_description()
+        robot = bare.get_robot_description()[0]
         assert "urdf" not in robot and robot["camera_links"] == {}
         assert "joint_names" not in robot["parts"]["left_arm"]
 
@@ -1234,7 +1234,7 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
             "mount_link": "camera_link",
         }
 
-        robot = env.get_robot_description()
+        robot = env.get_robot_description()[0]
         assert robot["name"] == "dual_x5" and robot["is_mobile"] is False
         assert robot["camera_links"] == {"cam_left_wrist": "camera_link", "cam_right_wrist": "camera_link"}
         assert robot["urdf"]["file"] == "x5.urdf" and robot["urdf"]["root_link"] == "base_link"
@@ -1260,7 +1260,7 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
 def test_robotwin_robot_description_and_doc_without_assets() -> None:
     with RoboTwinEnv(native_factory=lambda name: _FakeNativeRoboTwinTask(name)) as env:
         env.create_session(tasks="beat_block_hammer")
-        robot = env.get_robot_description()
+        robot = env.get_robot_description()[0]
         assert robot["name"] == "aloha-agilex" and "urdf" not in robot
         paths = [row["path"] for row in robot["control_mapping"]]
         assert paths[:6] == [

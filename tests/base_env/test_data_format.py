@@ -27,7 +27,6 @@ from robosandbox_api import (
 )
 from robosandbox_api.access import exam_view
 from robosandbox_api.data_format import is_action_field, is_state_field, spec_paths
-from robosandbox_api.data_format.normalize import normalize_frames, normalize_task_spec
 from tests.fake_env import FakeRobotEnv
 
 JOINTS = [f"joint{i}" for i in range(1, 7)]
@@ -220,13 +219,13 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
         assert "`reset(env_ids=[...])` restarts only the selected slots." in doc
         assert "| `take_action(actions, env_ids=None)` | yes |" in doc
         assert "| `get_obs(*, env_ids=None)` | yes |" in doc
-        assert env.get_robot_description()["name"] == "arx_x5"
-        assert env.get_robot_description()["control_mapping"][0]["path"] == "left_arm/joint_state"
-        assert env.get_robot_description(slot=1)["name"] == "arx_x5"
+        assert env.get_robot_description()[0]["name"] == "arx_x5"
+        assert env.get_robot_description()[0]["control_mapping"][0]["path"] == "left_arm/joint_state"
+        assert env.get_robot_description(env_ids=[1])[0]["name"] == "arx_x5"
         for bad_slot in (-1, 2, True):
             with pytest.raises(SandboxError) as exc:
-                env.get_robot_description(slot=bad_slot)
-            assert exc.value.code is ErrorCode.INVALID_FRAME
+                env.get_robot_description(env_ids=[bad_slot])
+            assert exc.value.code is ErrorCode.INVALID_ACTION
 
         env.reset()
         with exam_view(env=env) as view:
@@ -236,238 +235,11 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
                 assert hidden not in link_doc
             assert "| `get_obs(env_ids=None)` | yes |" in link_doc
             assert "| `take_action(actions, env_ids=None)` | yes |" in link_doc
-            assert "| `get_robot_description(slot=0)` | yes |" in link_doc
+            assert "| `get_robot_description(env_ids=None)` | yes |" in link_doc
             assert "`active_env_ids`" in link_doc and "`active_env_ids()`" not in link_doc
         with exam_view(env=env, sensors=SensorConfig(calibration=True)) as view:
             assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_base_cam`" in view.get_doc()
-            robot = view.get_robot_description(slot=1)
+            robot = view.get_robot_description(env_ids=[1])[0]
             assert [row["path"] for row in robot["control_mapping"]] == [
                 "left_arm/joint_state", "left_arm/ee_pose", "right_arm/joint_state", "right_arm/ee_pose",
             ]
-
-
-
-# WonderSim's dialect: every action field of the robot, the schema of the requested
-# action_type, its own unit and source names, and per-frame camera metadata.
-POSE = ["x", "y", "z", "qw", "qx", "qy", "qz"]
-
-
-def _declared(size, unit, **extra):
-    """A field as WonderSim declares it."""
-    return {"shape": [size], "dtype": "float64", "unit": unit, "mode": "absolute", **extra}
-
-
-WONDERSIM_PARTS = {
-    "left_arm": {
-        "joint_state": _declared(2, "rad", frame="base", names=["j1", "j2"]),
-        "ee_pose": _declared(7, "m+wxyz", frame="base", reference_link="left_base"),
-        "tcp_pose": _declared(7, "m+wxyz", frame="base"),
-    },
-    "left_ee": {"joint_state": _declared(1, "normalized_0_1", frame="base")},
-    "torso": {"joint_state": _declared(1, "m", names=["lift"])},
-    "base": {"twist": _declared(3, "m/s+rad/s", frame="base", mode="velocity")},
-}
-SCHEMA_FIELDS = {
-    "left_arm/joint_state": {"dim": 2, "dtype": "float32", "unit": "rad/m"},
-    "left_arm/ee_pose": {
-        "dim": 7, "dtype": "float32", "semantic": "end_effector_pose", "unit": "m+wxyz",
-        "frame": "base", "representation": "pos_quat_wxyz",
-    },
-    "left_ee/joint_state": {
-        "dim": 1, "dtype": "float32", "unit": "normalized_0_1", "bounds": [0.0, 1.0],
-    },
-    "torso/joint_state": {"dim": 2, "dtype": "float32", "unit": "rad/m"},
-    "base/twist": {"dim": 3, "dtype": "float32", "unit": "m/s+rad/s", "frame": "base"},
-}
-
-
-def _schema(*paths):
-    """The action_schema of one action_type whose fields are ``paths`` in flat-vector order."""
-    return {
-        "keys": {path: SCHEMA_FIELDS[path]["dim"] for path in paths},
-        "fields": {path: SCHEMA_FIELDS[path] for path in paths},
-    }
-
-
-def test_wondersim_specs_become_the_session_action_fields():
-    state = {
-        "left_arm": {"ee_pose": {"shape": [7], "unit": "m+wxyz", "source": "simulation"}},
-        "base": {"pose": {"shape": [7], "unit": "m+wxyz", "source": "simulation_gt"}},
-    }
-    # TaskSpec with the union of fields beside the schema of the requested mode.
-    ee_paths = ["left_arm/ee_pose", "left_ee/joint_state", "base/twist"]
-    described = normalize_task_spec({
-        "metadata": {
-            "state_spec": state,
-            "action_spec": WONDERSIM_PARTS,
-            "control_mapping": {"left_arm/tcp_pose": {"in_action": True, "unit": "m+wxyz"}},
-        },
-        "action_schema": _schema(*ee_paths),
-    })
-    metadata = described["metadata"]
-    # get_robot_description() derives the control mapping from the converted specs.
-    assert set(metadata) == {"state_spec", "action_spec"}
-    assert spec_paths(metadata["action_spec"]) == ee_paths
-    assert metadata["action_spec"]["left_arm"]["ee_pose"] == {
-        "shape": [7], "dtype": "float64", "unit": "m", "frame": "base",
-        "reference_link": "left_base", "mode": "absolute", "names": POSE,
-    }
-    assert metadata["action_spec"]["left_ee"]["joint_state"] == {
-        "shape": [1], "dtype": "float64", "unit": "normalized", "frame": "base",
-        "mode": "absolute", "bounds": [0.0, 1.0],
-    }
-    assert metadata["action_spec"]["base"]["twist"] == WONDERSIM_PARTS["base"]["twist"]
-    assert metadata["state_spec"]["left_arm"]["ee_pose"] == {
-        "shape": [7], "unit": "m", "source": "measured", "names": POSE,
-    }
-    assert metadata["state_spec"]["base"]["pose"]["source"] == "ground_truth"
-    assert described["action_schema"] == _schema(*ee_paths)
-
-    # create_session: the fields sit under "parts" beside controller settings.
-    joint_paths = ["left_arm/joint_state", "left_ee/joint_state", "torso/joint_state"]
-    wrapper = {"control_mode": "joint", "joint_groups": {"arm": [0, 1]}, "parts": WONDERSIM_PARTS}
-    joint = normalize_task_spec({
-        "metadata": {"action_spec": wrapper}, "action_schema": _schema(*joint_paths),
-    })["metadata"]["action_spec"]
-    check_action_spec(joint)
-    assert spec_paths(joint) == joint_paths
-    assert joint["left_arm"]["joint_state"]["names"] == ["j1", "j2"]
-    # The schema sets the size, so a declaration of another size is not the action field.
-    assert joint["torso"]["joint_state"] == {
-        "shape": [2], "dtype": "float64", "unit": "rad/m", "mode": "absolute",
-    }
-
-    # Legacy assets declare no parts, so the schema describes each field.
-    legacy = normalize_task_spec({
-        "metadata": {"action_spec": {"control_mode": "joint"}},
-        "action_schema": _schema("left_arm/ee_pose"),
-    })["metadata"]["action_spec"]
-    assert legacy == {"left_arm": {"ee_pose": {
-        "shape": [7], "dtype": "float64", "unit": "m", "frame": "base", "mode": "absolute",
-        "names": POSE,
-    }}}
-    # So does a slot that WonderSim could not describe, and its robot keeps its mobility.
-    bare = normalize_task_spec({
-        "task_name": "t", "is_mobile": True, "action_schema": _schema("left_arm/ee_pose"),
-    })
-    assert bare["metadata"] == {"robot_spec": {"is_mobile": True}, "action_spec": legacy}
-    assert normalize_task_spec({"task_name": "t"}) == {"task_name": "t"}
-    declared = {"robot_spec": {"name": "r", "is_mobile": False}}
-    assert normalize_task_spec({"is_mobile": True, "metadata": declared})["metadata"] == declared
-
-    # Specs already in the format pass through unchanged.
-    with FakeRobotEnv() as env:
-        spec = env._build_task_spec("align_blocks")
-    assert normalize_task_spec(spec) == spec
-
-
-def test_wondersim_frames_report_extrinsics_like_the_format():
-    pose = np.array([
-        [0.0, -1.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0],
-    ])
-
-    def frame(extrinsics, base_link="base_link"):
-        return {
-            "state": {},
-            "vision": {"cam_head": {"extrinsics": pose.copy()}},
-            "metadata": {
-                "robot_spec": {"base_link": base_link},
-                "state_spec": {"vision": {"cam_head": {"extrinsics": extrinsics}}},
-            },
-        }
-
-    legacy = frame({"frame": "base", "convention": "opengl"})
-    scene = frame({"frame": "env", "convention": "opencv"})
-    shared = frame({"frame": "env", "convention": "opencv"}, base_link="env")
-    plain = {"state": {}, "vision": {"cam_head": {"extrinsics": pose}}}
-    result = normalize_frames({
-        "observations": [legacy, scene, shared, plain],
-        "infos": [{"final_observation": legacy, "seed": 1}, {}],
-    })
-    converted, dropped, kept, untouched = result["observations"]
-    # OpenGL looks along -z with y up; OpenCV looks along +z with y down.
-    opencv = converted["vision"]["cam_head"]["extrinsics"]
-    np.testing.assert_allclose(opencv[:3, :3], pose[:3, :3] @ np.diag([1.0, -1.0, -1.0]))
-    np.testing.assert_allclose(opencv[:3, 3], pose[:3, 3])
-    declared = converted["metadata"]["state_spec"]["vision"]["cam_head"]["extrinsics"]
-    assert declared == {"frame": "base", "convention": "opencv"}
-    # The handler's frame is left as it was.
-    assert legacy["metadata"]["state_spec"]["vision"]["cam_head"]["extrinsics"] == {
-        "frame": "base", "convention": "opengl",
-    }
-    np.testing.assert_array_equal(legacy["vision"]["cam_head"]["extrinsics"], pose)
-    # A pose from the scene origin is not a base-frame pose unless the base is the scene.
-    assert "extrinsics" not in dropped["vision"]["cam_head"]
-    assert "extrinsics" not in dropped["metadata"]["state_spec"]["vision"]["cam_head"]
-    np.testing.assert_array_equal(kept["vision"]["cam_head"]["extrinsics"], pose)
-    assert kept["metadata"] == shared["metadata"]
-    assert untouched is plain
-    final = result["infos"][0]["final_observation"]
-    np.testing.assert_allclose(final["vision"]["cam_head"]["extrinsics"], opencv)
-    assert result["infos"][0]["seed"] == 1 and result["infos"][1] == {}
-
-
-def test_wondersim_extrinsics_must_come_from_the_link_the_camera_names():
-    # Two separately mounted arms: the base frame is the scene, and each wrist camera is
-    # measured from its arm's base link when that arm's pose is known.
-    declared = {
-        "cam_head": ({"frame": "env", "convention": "opencv"}, None),
-        "cam_left_wrist": ({"frame": "env", "convention": "opencv"}, "left_base"),
-        "cam_right_wrist": (
-            {"frame": "base", "reference_link": "right_base", "convention": "opencv"},
-            "right_base",
-        ),
-        "cam_chest": ({"frame": "base", "convention": "opencv"}, "chest_link"),
-        "cam_top": ({"frame": "base"}, None),
-        "cam_third_view": (None, None),
-    }
-    obs = {
-        "vision": {name: {"extrinsics": np.eye(4)} for name in declared},
-        "metadata": {
-            "robot_spec": {"base_link": "env"},
-            "camera_spec": {
-                name: {"reference_link": link} if link else {}
-                for name, (_, link) in declared.items()
-            },
-            "state_spec": {"vision": {
-                name: {"extrinsics": extrinsics} if extrinsics else {"color": {}}
-                for name, (extrinsics, _) in declared.items()
-            }},
-        },
-    }
-    frame = normalize_frames({"observations": [obs]})["observations"][0]
-    calibrated = {name for name, camera in frame["vision"].items() if "extrinsics" in camera}
-    # A scene pose of a camera that names its own link, a scene pose labeled with that
-    # link, and a pose of unknown axes or origin are not the format's extrinsics.
-    assert calibrated == {"cam_head", "cam_right_wrist"}
-    vision = frame["metadata"]["state_spec"]["vision"]
-    assert {name for name, spec in vision.items() if "extrinsics" in spec} == calibrated
-
-
-def test_wondersim_frame_metadata_uses_the_format_names():
-    obs = {
-        "state": {"left_arm": {"ee_pose": np.zeros(7)}},
-        "metadata": {
-            "robot_spec": {"base_link": "base_link"},
-            "state_spec": {
-                "left_arm": {"ee_pose": {"shape": [7], "unit": "m+wxyz", "source": "simulation"}},
-                "vision": {"cam_head": {"depth": {"unit": "m", "source": "simulation_estimated"}}},
-                "privileged_info": {"object_poses": {"unit": "m+wxyz", "source": "simulation_gt"}},
-            },
-            "action_spec": {"control_mode": "joint", "parts": WONDERSIM_PARTS},
-            "control_mapping": {"left_arm/ee_pose": {"in_action": True, "unit": "m+wxyz"}},
-            "camera_links": {"cam_head": "head_link"},
-        },
-    }
-    # Frames without cameras carry the same metadata.
-    frame = normalize_frames({"observations": [obs]})["observations"][0]
-    metadata = frame["metadata"]
-    state = metadata["state_spec"]
-    assert state["left_arm"]["ee_pose"] == {
-        "shape": [7], "unit": "m", "source": "measured", "names": POSE,
-    }
-    assert state["vision"]["cam_head"]["depth"]["source"] == "estimated"
-    assert state["privileged_info"]["object_poses"]["source"] == "ground_truth"
-    # The session's action fields and control mapping are described once, by the task.
-    assert set(metadata) == {"robot_spec", "state_spec", "camera_links"}
-    assert obs["metadata"]["state_spec"]["left_arm"]["ee_pose"]["unit"] == "m+wxyz"

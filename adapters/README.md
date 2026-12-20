@@ -80,7 +80,7 @@ the selected configuration, such as `arx_x5`. RoboTwin reports the resolved
 embodiment in the same spelling used by checkpoints, such as `aloha_agilex`. It accepts `arx_x5` for `ARX-X5`.
 The examiner retains the seeds, scores and provider extensions.
 
-Read `link.get_robot_description(slot)["parts"]` for the robot's dimensions.
+Read `link.get_robot_description(env_ids=[slot])[0]["parts"]` for the robot's dimensions.
 Each arm's `joint_dim` stays the same when switching from joint targets to
 seven-value poses. Each hand or gripper's `control_dim` counts independent
 commands. For example, a pair of coupled fingers takes one opening value.

@@ -35,18 +35,15 @@ In [`run_episode`](../demos/consumer/wondersim.py), the consumer calls `reset()`
 
 For a different task, create a session and read its `action_spec` or `env.get_doc()` first. See [model inference](../demos/consumer/README.md#run-inference) for a live model and [expert replay](../demos/consumer/README.md#expert-replay) for a custom recording or a hold baseline.
 
-### How WonderSim data is converted
+### Provider data contract
 
-WonderSim runs as a low-level handler behind `RpcEnvServer`, which [converts](../src/robosandbox_api/data_format/normalize.py) its task descriptions and frames before any client, session link or generated document reads them:
+The WonderSim provider converts its native task descriptions and observations to Robot Data Format v2.0 before returning them to `RpcEnvServer`. The RPC server only validates the standard task and action specs, records episode snapshots and applies access-policy filtering. It does not inspect WonderSim field names or camera conventions.
 
-- WonderSim declares the action fields of every control mode, either per part or under `parts` beside its controller settings. When `action_schema["keys"]` is present, each slot's `action_spec` keeps those fields in WonderSim's flat-vector order. The schema sets each field's size, and it describes the fields of a slot that WonderSim could not describe.
-- The units `m+wxyz` and `normalized_0_1` become `m` and `normalized`, and seven-value poses gain the component names `x, y, z, qw, qx, qy, qz`. The sources `simulation`, `simulation_estimated` and `simulation_gt` become `measured`, `estimated` and `ground_truth`.
-- WonderSim's top-level `is_mobile` becomes `robot_spec.is_mobile` unless `robot_spec` declares it, so session links apply the mobile-robot rules.
-- WonderSim's `control_mapping` is removed. `get_robot_description()` builds the mapping from the converted specs.
-- Each frame repeats the task's `metadata` with the same names, but without its `action_spec` and `control_mapping`, which cover every control mode. The session's action fields are in `task_specs`.
-- Each frame's `metadata` also says how its camera `extrinsics` were measured. A camera keeps them only when the frame declares them measured from its `camera_spec` `reference_link`, or from `robot_spec.base_link` when it names none. OpenGL axes become OpenCV axes.
+The provider must return the effective session `task_specs` directly in the format. Each slot includes a complete `metadata.action_spec`, `metadata.state_spec` and `metadata.robot_spec`, including `robot_spec.is_mobile` and `base_link` when applicable. Each part declares its supported control fields, and a consumer selects one mutually exclusive field per part in each action.
 
-`create_session` closes the new session when its slot list has a gap, a slot's specs cannot be read or its action fields fall outside the format. If WonderSim supplies a schema for a slot, clients can read it at `session["task_specs"][i]["action_schema"]`.
+Every observation, including `infos[*].final_observation`, uses the same standard metadata vocabulary. Camera frames carry standard color and depth buffers. Calibrated `extrinsics` use OpenCV axes and are only included when the provider can publish the session-authorized reference frame. The provider must return copies when converting native observations so simulator-owned state is not mutated.
+
+A handler that does not return standard Robot Data Format v2.0 payloads is invalid for `RpcEnvServer`. Conversion belongs in the provider implementation, where the native task and camera semantics are available.
 
 ## Choose a deployment
 

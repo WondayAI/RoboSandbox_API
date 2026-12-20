@@ -92,7 +92,7 @@ def test_link_exposes_only_public_evaluation_metadata_per_slot():
                 assert (spec["bench_name"], spec["task_name"]) == ("RoboDojo", task)
                 assert spec["env_cfg_type"] == "arx_x5"
                 assert {"seed", "score", "extensions"}.isdisjoint(spec)
-                parts = link.get_robot_description(slot)["parts"]
+                parts = link.get_robot_description(env_ids=[slot])[0]["parts"]
                 assert parts["left_arm"]["joint_dim"] == 6
                 assert parts["right_arm"]["joint_dim"] == 6
                 assert "score" not in parts["right_arm"]

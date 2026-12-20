@@ -2,8 +2,7 @@
 
 ``types`` defines the frames and specs, ``vocabulary`` the part, field and frame
 names, ``specs`` the field builders and traversal, ``actions`` the action helpers
-and ``robot`` the robot description derived from a slot's metadata. ``normalize``
-converts WonderSim's dialect for ``RpcEnvServer``.
+and ``robot`` the robot description derived from a slot's metadata.
 """
 
 from .actions import (

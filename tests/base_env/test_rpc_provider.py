@@ -395,7 +395,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
             assert err.value.code is ErrorCode.SESSION_NOT_FOUND
 
             sess = await env.create_session(tasks="demo")
-            robot = await env.get_robot_description()
+            robot = (await env.get_robot_description())[0]
             assert robot["name"] == "demo_arm"
             assert robot["control_mapping"] == [
                 {
@@ -405,8 +405,8 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 }
             ]
             with pytest.raises(SandboxError) as bad_slot:
-                await env.get_robot_description(slot=1)
-            assert bad_slot.value.code is ErrorCode.INVALID_FRAME
+                await env.get_robot_description(env_ids=[1])
+            assert bad_slot.value.code is ErrorCode.INVALID_ACTION
             assert "| `action/arm/joint_state` | [1] | rad |" in await env.get_doc()
             assert env.action_spec == {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
             assert set(sess) == CreateSessionResult.__required_keys__
@@ -448,30 +448,53 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
         await server.stop()
 
 
-async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> None:
-    def declared(size: int, unit: str, **extra: Any) -> dict[str, Any]:
-        return {"shape": [size], "dtype": "float64", "unit": unit, "mode": "absolute", **extra}
-
-    # WonderSim declares every action field once and lists the fields of each action_type in
-    # a schema. It has its own unit and source names and describes extrinsics in each frame.
-    parts = {
-        "arm": {
-            "joint_state": declared(1, "rad", frame="base", names=["j1"]),
-            "ee_pose": declared(7, "m+wxyz", frame="base", reference_link="arm_base"),
+@pytest.mark.asyncio
+async def test_rpc_server_passes_standard_handler_payloads_without_conversion() -> None:
+    action_spec = {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
+    task_spec = {
+        "task_name": "demo",
+        "metadata": {
+            "robot_spec": {
+                "name": "demo",
+                "base_link": "base_link",
+                "parts": {"arm": {"kind": "arm", "joint_names": ["j1"]}},
+            },
+            "state_spec": {
+                "arm": {
+                    "joint_state": {
+                        "shape": [1],
+                        "dtype": "float64",
+                        "unit": "rad",
+                        "source": "measured",
+                    }
+                }
+            },
+            "action_spec": action_spec,
         },
-        "ee": {"joint_state": declared(1, "normalized_0_1")},
     }
-    schemas = {
-        "joint": {"keys": {"arm/joint_state": 1, "ee/joint_state": 1}},
-        "ee": {"keys": {"arm/ee_pose": 7, "ee/joint_state": 1}},
-        "legs": {"keys": {"leg/joint_state": 6}},
-        "broken": {"keys": {"arm/joint_state": "one"}},
-        "gap": {"keys": {"arm/joint_state": 1, "ee/joint_state": 1}},
+    frame = {
+        "state": {"arm": {"joint_state": np.array([0.25])}},
+        "vision": {
+            "cam_head": {
+                "color": np.zeros((4, 4, 3), dtype=np.uint8),
+                "extrinsics": np.diag([1.0, 1.0, 1.0, 1.0]),
+            }
+        },
+        "metadata": {
+            "robot_spec": task_spec["metadata"]["robot_spec"],
+            "state_spec": {
+                "arm": task_spec["metadata"]["state_spec"]["arm"],
+                "vision": {
+                    "cam_head": {
+                        "extrinsics": {"frame": "base", "convention": "opencv"}
+                    }
+                },
+            },
+            "provider_marker": "already-standard",
+        },
     }
-    created: list[str] = []
-    closed: list[str] = []
 
-    class WonderSimLike:
+    class StandardHandler:
         _session = None
 
         def get_health(self) -> dict[str, Any]:
@@ -480,64 +503,48 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
         def get_capabilities(self) -> dict[str, Any]:
             return {"task_ids": ["demo"], "max_slots": 1}
 
-        def _task_spec(
-            self, task_name: str, env_cfg_type: str | None = None
-        ) -> dict[str, Any]:
-            ee_pose = declared(7, "m+wxyz", frame="base", source="simulation")
-            return {
-                "task_name": task_name,
-                "metadata": {
-                    "robot_spec": {"name": "demo", "base_link": "base_link"},
-                    "state_spec": {"arm": {"ee_pose": ee_pose}},
-                    "action_spec": parts,
-                },
-                "action_schema": schemas[env_cfg_type or "ee"],
-            }
-
         def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
-            cfg = params.get("env_cfg_type")
-            spec = self._task_spec("demo", env_cfg_type=cfg)
-            spec["metadata"]["action_spec"] = {"control_mode": "joint", "parts": parts}
-            created.append(f"ws-{len(created)}")
-            slots = [None, spec] if cfg == "gap" else [spec]
             return {
-                "session_id": created[-1], "num_envs": len(slots), "terminate_on_success": False,
-                "max_steps_per_env": [1] * len(slots),
-                "task_specs": slots, "action_schema": spec["action_schema"],
+                "session_id": "standard-1",
+                "num_envs": 1,
+                "task_specs": [task_spec],
+                "max_steps_per_env": [2],
+                "terminate_on_success": False,
             }
 
         def close_session(self, session_id: str) -> dict[str, Any]:
-            closed.append(session_id)
             return {"ok": True, "session_id": session_id}
 
         def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-            camera = {"color": np.zeros((4, 4, 3), np.uint8), "extrinsics": np.eye(4)}
-            opengl = {"frame": "base", "convention": "opengl"}
-            frame = {
-                "state": {"arm": {"ee_pose": np.array([0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0])}},
-                "vision": {"cam_head": camera},
-                "metadata": {
-                    "robot_spec": {"base_link": "base_link"},
-                    "state_spec": {"vision": {"cam_head": {"extrinsics": opengl}}},
-                    "action_spec": {"control_mode": "joint", "parts": parts},
-                },
-            }
-            return {"batch_id": "b-1", "observations": [frame]}
+            return {"batch_id": "batch-1", "observations": [frame]}
 
         def get_obs(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {**self.reset(session_id, {}), "step_counts": [0], "dones": [False], "latency_ms": 1.0}
+            return {
+                "observations": [frame],
+                "step_counts": [0],
+                "dones": [False],
+            }
 
         def take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
-            return {**self.reset(session_id, {}), "dones": [False], "step_counts": [1]}
+            return {
+                "observations": [frame],
+                "step_counts": [1],
+                "dones": [False],
+            }
 
         def take_action_chunk(self, session_id: str, action_chunks: Any, **kwargs: Any) -> dict[str, Any]:
-            return {**self.take_action(session_id, action_chunks), "executed_steps": [1]}
+            return {
+                "observations": [frame],
+                "step_counts": [1],
+                "dones": [False],
+                "executed_steps": [1],
+            }
 
         def score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {"scores": [0.0]}
+            return {"scores": [0.0], "goal_success": [False], "dones": [False], "step_counts": [1]}
 
         def finish(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {"scores": [0.0]}
+            return {"scores": [0.0], "goal_success": [False], "dones": [False], "step_counts": [1]}
 
         def abort(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
             return {"ok": True}
@@ -545,45 +552,23 @@ async def test_rpc_server_reports_wondersim_specs_and_frames_in_the_format() -> 
         def shutdown(self) -> None:
             return None
 
-    pose_names = ["x", "y", "z", "qw", "qx", "qy", "qz"]
-    ee_spec = {
-        "arm": {"ee_pose": {**parts["arm"]["ee_pose"], "unit": "m", "names": pose_names}},
-        "ee": {"joint_state": {**parts["ee"]["joint_state"], "unit": "normalized"}},
-    }
-    server = RpcEnvServer(WonderSimLike(), ServerConfig(port=0, auth_token="control"))
+    server = RpcEnvServer(StandardHandler(), ServerConfig(port=0, auth_token="control"))
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
-            sess = await env.create_session(tasks="demo", env_cfg_type="ee")
-            assert set(sess) == CreateSessionResult.__required_keys__
-            assert sess["task_specs"][0]["metadata"]["action_spec"] == env.action_spec == ee_spec
-            assert sess["task_specs"][0]["metadata"]["state_spec"]["arm"]["ee_pose"]["source"] == "measured"
-            assert sess["task_specs"][0]["action_schema"] == schemas["ee"]
-            assert sess["max_steps_per_env"] == [1]
-            assert sess["task_specs"] == list(env.task_specs)
-            doc = await env.get_doc()
-            assert "| `action/arm/ee_pose` | [7] | m | base (arm_base) | absolute |" in doc
-            # The legacy OpenGL camera pose arrives with OpenCV axes.
+            session = await env.create_session(tasks="demo")
+            assert session["task_specs"] == [task_spec]
+            assert env.action_spec == action_spec
             await env.reset()
-            snapshot = await env.get_obs()
-            assert set(snapshot) == GetObsResult.__required_keys__
-            obs = snapshot["observations"][0]
-            extrinsics = obs["vision"]["cam_head"]["extrinsics"]
-            np.testing.assert_allclose(extrinsics, np.diag([1.0, -1.0, -1.0, 1.0]))
-            # The frame's copy of every control mode's fields gives way to the task's.
-            assert set(obs["metadata"]) == {"robot_spec", "state_spec"}
-            async with await exam_view_async(auth=await issue_token_async(env)) as exam:
-                assert exam.action_spec == ee_spec
-                assert set((await exam.get_obs())["observations"][0]["state"]["arm"]) == {"ee_pose"}
-
-            # A schema path outside the format, a schema that cannot be read, or a slot
-            # list with a gap closes the new session.
-            for cfg in ("legs", "broken", "gap"):
-                with pytest.raises(SandboxError) as err:
-                    await env.create_session(tasks="demo", env_cfg_type=cfg, force=True)
-                assert err.value.code is ErrorCode.INTERNAL
-            assert created == ["ws-0", "ws-1", "ws-2", "ws-3"]
-            assert closed == ["ws-1", "ws-2", "ws-3"]
+            observation = (await env.get_obs())["observations"][0]
+            assert observation["metadata"]["provider_marker"] == "already-standard"
+            np.testing.assert_array_equal(
+                observation["vision"]["cam_head"]["extrinsics"],
+                frame["vision"]["cam_head"]["extrinsics"],
+            )
+            assert await env.take_action([{"arm": {"joint_state": [0.0]}}]) == {
+                "step_counts": [1], "dones": [False], "executed": [True]
+            }
     finally:
         await server.stop()
 
@@ -612,15 +597,15 @@ async def test_rpc_action_spec_descriptions_and_session_reuse_state_machine() ->
             assert action_spec["left_arm"]["joint_state"]["shape"] == [6]
             assert env.action_spec == action_spec
 
-            robot = await env.get_robot_description()
+            robot = (await env.get_robot_description())[0]
             assert robot["name"] == "arx_x5"
             assert robot["control_mapping"][0]["path"] == "left_arm/joint_state"
             mapping = {row["path"]: row for row in robot["control_mapping"]}
             assert mapping["left_arm/joint_state"]["joints"] == [f"joint{i}" for i in range(1, 7)]
             assert mapping["left_arm/joint_state"]["in_state"] and mapping["left_arm/joint_state"]["in_action"]
             with pytest.raises(SandboxError) as bad_slot:
-                await env.get_robot_description(slot=1)
-            assert bad_slot.value.code is ErrorCode.INVALID_FRAME
+                await env.get_robot_description(env_ids=[1])
+            assert bad_slot.value.code is ErrorCode.INVALID_ACTION
 
             doc = await env.get_doc()
             assert "## Task `align_blocks`" in doc

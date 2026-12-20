@@ -18,7 +18,7 @@ if __name__ == "__main__":
             pprint(env.task_specs[0]["metadata"]["state_spec"])
             for spec in env.task_specs:
                 print(spec["task_name"], list(spec["metadata"]["action_spec"]))
-            robot = env.get_robot_description()
+            robot = env.get_robot_description()[0]
             for row in robot["control_mapping"]:
                 print(row["path"], row.get("joints") or row.get("link", ""))
             # get_doc() explains every field, frame and call as Markdown.
