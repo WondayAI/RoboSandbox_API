@@ -80,7 +80,7 @@ def test_numeric_values_round_trip() -> None:
         "int_scalar": np.int32(-7),
         "py_complex": 3 - 4j,
     }
-    frame = decode_frame(encode_frame(RpcFrame(message_type="step", request_id="r", payload=payload)))
+    frame = decode_frame(encode_frame(RpcFrame(message_type="take_action", request_id="r", payload=payload)))
     for key, value in payload.items():
         got = frame.payload[key]
         np.testing.assert_array_equal(got, value)
@@ -89,7 +89,7 @@ def test_numeric_values_round_trip() -> None:
 
 
 def test_encode_rejects_non_numeric_arrays() -> None:
-    frame = RpcFrame(message_type="step", request_id="r", payload={"x": np.array(["a"])})
+    frame = RpcFrame(message_type="take_action", request_id="r", payload={"x": np.array(["a"])})
     with pytest.raises(SandboxError) as exc:
         encode_frame(frame)
     assert exc.value.code is ErrorCode.INVALID_FRAME
@@ -118,7 +118,7 @@ async def test_client_message_limit_applies_to_handshake_and_observations() -> N
         async with connect_rpc_async(server.url) as env:
             await env.create_session(tasks="align_blocks")
             await env.reset()
-            obs = (await env.observe())["observations"][0]
+            obs = (await env.get_obs())["observations"][0]
             assert obs["vision"]["cam_head"]["color"].shape == (768, 1024, 3)
             await env.close_session()
 
@@ -126,14 +126,14 @@ async def test_client_message_limit_applies_to_handshake_and_observations() -> N
             await env.create_session(tasks="align_blocks")
             assert "observations" not in await env.reset()
             with pytest.raises(SandboxError, match="max_message_bytes=65536") as err:
-                await env.observe()
+                await env.get_obs()
             assert err.value.code is ErrorCode.CAPACITY_EXCEEDED
             assert not err.value.retryable
 
         async with connect_rpc_async(server.url, max_message_bytes=4 * 1024**2) as env:
             await env.create_session(tasks="align_blocks", force=True)
             await env.reset()
-            assert (await env.observe())["observations"]
+            assert (await env.get_obs())["observations"]
 
         with pytest.raises(SandboxError, match="max_message_bytes=32") as err:
             async with connect_rpc_async(server.url, max_message_bytes=32, max_connect_attempts=1):

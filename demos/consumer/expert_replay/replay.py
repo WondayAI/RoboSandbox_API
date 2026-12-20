@@ -126,9 +126,9 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
                 force=True,
             )
             env.reset(seeds=[seed])
-            hold_act = hold_action(env.observe()["observations"][0], env.action_spec)
+            hold_act = hold_action(env.get_obs()["observations"][0], env.action_spec)
             for _ in range(5):
-                env.step([hold_act])
+                env.take_action([hold_act])
             env.score(final_check=True)
             fin_nop = env.finish()
             env.close_session()
@@ -156,7 +156,7 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
             force=True,
         )
         env.reset(seeds=[seed])
-        obs0 = env.observe()["observations"][0]
+        obs0 = env.get_obs()["observations"][0]
         _maybe_save_frame(obs0, args.save_frames_dir, 0, args.camera)
 
         sc_init = env.score(final_check=False)
@@ -179,11 +179,11 @@ def run_demo(args: argparse.Namespace) -> dict[str, Any]:
 
         obs = obs0
         for idx, act in enumerate(actions, start=1):
-            res = env.step([make_action(obs, env.action_spec, action=act)])
+            res = env.take_action([make_action(obs, env.action_spec, action=act)])
             done = res["dones"][0]
             save_frame = args.save_frames_dir is not None and (idx % args.frame_stride == 0 or done)
             if save_frame or (not done and idx < len(actions)):
-                obs = env.observe()["observations"][0]
+                obs = env.get_obs()["observations"][0]
             if save_frame:
                 _maybe_save_frame(obs, args.save_frames_dir, idx, args.camera)
             if done:

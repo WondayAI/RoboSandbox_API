@@ -14,20 +14,17 @@ from typing import Any
 from ..data_format import DATA_FORMAT_VERSION, action_dim, hold_action, iter_fields
 from .types import TaskSpec
 
-# (name, signature, capability flag or None, purpose). ``observe`` and ``step``
-# are the observation and action calls that higher-level tools name get_obs
-# and take_action.
+# (name, signature, capability flag or None, purpose). ``get_obs`` and
+# ``take_action`` are the observation and action calls exposed to consumers.
 OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
-    ("observe", "observe(env_ids=None)", None,
-     "get_obs: read the latest observations without advancing the simulation"),
-    ("step", "step(actions)", None,
+    ("get_obs", "get_obs(env_ids=None)", None,
+     "read the latest observations without advancing the simulation"),
+    ("take_action", "take_action(actions)", None,
      "take_action: apply one action per slot and return step_counts, dones and executed"),
-    ("step_chunk", "step_chunk(action_chunks)",
+    ("take_action_chunk", "take_action_chunk(action_chunks)",
      "supports_action_chunk", "run an action sequence per slot and report executed_steps, step_counts, dones and cancelled"),
     ("cancel_chunk", "cancel_chunk(env_ids=None)", "supports_cancel_chunk",
-     "stop selected slots in a running step_chunk at the next step boundary"),
-    ("get_obs", "get_obs(env_ids=None)", None,
-     "copy the initial frames from this link"),
+     "stop selected slots in a running take_action_chunk at the next step boundary"),
     ("get_doc", "get_doc()", None, "this document"),
     ("get_robot_description", "get_robot_description()", None,
      "robot name, links, cameras, control mapping and parsed URDF"),
@@ -38,15 +35,15 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
      "create_session(tasks=..., env_cfg_type=None, num_envs=None, action_type='joint', ...)",
      None, "reserve slots"),
     ("reset", "reset(env_ids=None, seeds=None, layout_ids=None, max_steps=None)", None,
-     "start an attempt, then read initial frames with observe()"),
+     "start an attempt, then read initial frames with get_obs()"),
     ("score", "score(final_check=False)", None, "read scores without ending the batch"),
     ("finish", "finish()", None, "end the batch and return the final scores"),
     ("abort", "abort(reason='')", None, "end the batch without a score"),
     ("close_session", "close_session()", None, "release the slots"),
 )
-ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS if name != "get_obs")
+ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS)
 LINK_OPERATIONS = (
-    "get_obs", "observe", "step", "step_chunk", "cancel_chunk", "get_doc", "get_robot_description",
+    "get_obs", "take_action", "take_action_chunk", "cancel_chunk", "get_doc", "get_robot_description",
 )
 
 _CONVENTIONS = (
@@ -144,7 +141,7 @@ def _task_section(
 def _observation_section(
     metadata: Mapping[str, Any], caps: Mapping[str, Any], allowed: Sequence[str]
 ) -> list[str]:
-    readers = [f"`{name}()`" for name in ("get_obs", "observe") if name in allowed]
+    readers = ["`get_obs()`"] if "get_obs" in allowed else []
     lines = [
         "### Observation",
         "",
@@ -185,7 +182,7 @@ def _action_section(action_spec: Mapping[str, Any]) -> list[str]:
     }
     return [
         *lines,
-        "Send one action per slot: `step([action_slot0, action_slot1, ...])`. Every field "
+        "Send one action per slot: `take_action([action_slot0, action_slot1, ...])`. Every field "
         "below is required. `mode` says whether a value is an absolute target, a change from "
         "the current value or a velocity. Flattened in this order the action has "
         f"{action_dim(action_spec)} values.",

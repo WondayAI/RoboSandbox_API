@@ -158,7 +158,7 @@ def main() -> None:
             )
             examiner.reset(seeds=[1000, 1001])
             with exam_view(auth=issue_token(examiner)) as examinee:
-                res = examinee.step(hold_all(examinee, examinee.get_obs()))
+                res = examinee.take_action(hold_all(examinee, examinee.get_obs()))
                 assert "rewards" not in res and not hasattr(examinee, "finish")
 
             report = examiner.finish()

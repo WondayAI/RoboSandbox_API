@@ -14,5 +14,5 @@ if __name__ == "__main__":
         for _ in range(2):
             if view.is_done:
                 break
-            view.step([hold_action(view.get_obs()[0], view.action_spec)])
+            view.take_action([hold_action(view.get_obs()["observations"][0], view.action_spec)])
         print("Candidate steps", view.step_counts)

@@ -23,7 +23,7 @@ with open_source(DemoSourceRobotEnv) as env:
     env.reset()
     with exam_view(env=env) as view:
         while not view.is_done:
-            view.step([hold_action(view.get_obs()[0], view.action_spec)])
+            view.take_action([hold_action(view.get_obs()["observations"][0], view.action_spec)])
     print(env.finish()["scores"])
 ```
 
@@ -65,10 +65,10 @@ from robosandbox_api.access import link_session
 def candidate(auth, policy):
     with link_session(auth=auth) as view:
         while not view.is_done:
-            view.step(policy(view.observe()["observations"]))
+            view.take_action(policy(view.get_obs()["observations"]))
 ```
 
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. The synchronous `get_obs()` copies the initial frames. After `step()` or `step_chunk()`, read fresh frames directly from `observe()`. Use `await` for `observe`, `step`, `step_chunk` and `cancel_chunk(env_ids=None)`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. `get_obs()` reads the current visible frames. After `take_action()` or `take_action_chunk()`, call `get_obs()` again for fresh frames. Use `await` for `get_obs`, `take_action`, `take_action_chunk` and `cancel_chunk(env_ids=None)`. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
 
 ## What the candidate can see
 

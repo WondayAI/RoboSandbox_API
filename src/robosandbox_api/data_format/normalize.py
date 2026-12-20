@@ -80,7 +80,7 @@ def normalize_task_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def normalize_frames(result: dict[str, Any]) -> dict[str, Any]:
-    """Put the frames of a reset, step or observe result into the format.
+    """Put the frames of a reset, action or get_obs result into the format.
 
     Converted frames are copies. ``result`` itself is updated and returned.
     """

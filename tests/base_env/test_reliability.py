@@ -124,7 +124,7 @@ def test_sandbox_error_defaults_overrides_and_classify_exception() -> None:
 @pytest.mark.asyncio
 async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
     class _CustomErrEnv(FakeRobotEnv):
-        def _on_step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
             if actions == ["trigger_custom_override"]:
                 raise SandboxError(
                     ErrorCode.INTERNAL,
@@ -134,7 +134,7 @@ async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
                     retryable=False,
                     has_valid_reward=False,
                 )
-            return super()._on_step(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id)
 
     backend = _CustomErrEnv()
     server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
@@ -146,7 +146,7 @@ async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
 
             # Default policy error (INVALID_ACTION)
             with pytest.raises(SandboxError) as policy_exc:
-                await env.step("not-a-list")
+                await env.take_action("not-a-list")
             assert policy_exc.value.code is ErrorCode.INVALID_ACTION
             assert policy_exc.value.fault_owner == "policy"
             assert policy_exc.value.retryable is False
@@ -154,7 +154,7 @@ async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
 
             # Explicit override preserved across wire
             with pytest.raises(SandboxError) as custom_exc:
-                await env.step(["trigger_custom_override"])
+                await env.take_action(["trigger_custom_override"])
             assert custom_exc.value.code is ErrorCode.INTERNAL
             assert custom_exc.value.fault_owner == "sim"
             assert custom_exc.value.retryable is False
@@ -188,7 +188,7 @@ async def test_zombie_session_reaper_releases_slot_after_client_drop() -> None:
         await worker1.connect()
         sess1 = await worker1.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
         await worker1.reset(seeds=[7])
-        await worker1.step([{"a": 1}])
+        await worker1.take_action([{"a": 1}])
         await worker1.close()  # Abruptly drop client WITHOUT calling close_session()!
 
         # Immediately after drop, another worker with force=False hits SLOT_BUSY.
@@ -251,7 +251,7 @@ async def test_zombie_reaper_handles_session_without_reset_and_protects_inflight
             # Next verify an active in-flight slow step (> session_idle_timeout_s) completes safely.
             await env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, force=False)
             await env.reset(seeds=[1])
-            step_res = await env.step([{"a": 1}])
+            step_res = await env.take_action([{"a": 1}])
             assert step_res["step_counts"] == [1]
             health1 = await env.health()
             assert health1["details"].get("reaped_sessions", 0) == 1
@@ -272,11 +272,11 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
     cancel_seen = threading.Event()
 
     class _SlowStepEnv(FakeRobotEnv):
-        def _on_step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
             if actions == ["hang"]:
                 unblock.wait(timeout=3.0)
-                return super()._on_step(session_id, [{"a": 1}], batch_id=batch_id)
-            return super()._on_step(session_id, actions, batch_id=batch_id)
+                return super()._on_take_action(session_id, [{"a": 1}], batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id)
 
         def cancel_chunk(self, *, session_id: str | None = None, batch_id: str | None = None) -> dict[str, Any]:
             cancel_seen.set()
@@ -294,7 +294,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
             await env.reset(seeds=[1])
 
             with pytest.raises(SandboxError) as timeout_exc:
-                await env.step(["hang"])
+                await env.take_action(["hang"])
             assert timeout_exc.value.code is ErrorCode.ENV_TIMEOUT
             assert timeout_exc.value.fault_owner == "sim"
             assert timeout_exc.value.retryable is True
@@ -310,7 +310,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
             assert (await env.health())["details"].get("sim_call_hung") is True
 
             with pytest.raises(SandboxError) as fast_fail:
-                await env.step([{"a": 1}])
+                await env.take_action([{"a": 1}])
             assert fast_fail.value.code is ErrorCode.ENV_TIMEOUT
 
             # Release the blocked sim thread -> health and sim calls recover cleanly!
@@ -327,7 +327,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
                 await asyncio.sleep(0.03)
             assert recovered, "Server did not recover after hung call completed"
 
-            ok_step = await env.step([{"a": 1}])
+            ok_step = await env.take_action([{"a": 1}])
             assert ok_step["step_counts"][0] >= 2
             await env.close_session()
     finally:
@@ -348,11 +348,11 @@ async def test_async_pod_pool_failover_and_zero_slot_busy() -> None:
             super().__init__()
             self._fail_once = fail_once
 
-        def _on_step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
             if self._fail_once:
                 self._fail_once = False
                 raise SandboxError(ErrorCode.SIMULATOR_CRASHED, "simulated GPU crash")
-            return super()._on_step(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id)
 
     b0 = _FlakyEnv(fail_once=True)
     b1 = _FlakyEnv(fail_once=False)
@@ -422,11 +422,11 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
     unblock = threading.Event()
 
     class _SlowMainThreadEnv(FakeRobotEnv):
-        def _on_step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
             if actions == ["hang"]:
                 unblock.wait(timeout=3.0)
-                return super()._on_step(session_id, [{"a": 1}], batch_id=batch_id)
-            return super()._on_step(session_id, actions, batch_id=batch_id)
+                return super()._on_take_action(session_id, [{"a": 1}], batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, batch_id=batch_id)
 
     backend = _SlowMainThreadEnv()
     dispatcher = MainThreadDispatcher()
@@ -443,13 +443,13 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
             await env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
             await env.reset(seeds=[1])
             with pytest.raises(SandboxError) as exc:
-                await env.step(["hang"])
+                await env.take_action(["hang"])
             assert exc.value.code is ErrorCode.ENV_TIMEOUT
             assert exc.value.fault_owner == "sim"
             assert exc.value.retryable is True
             unblock.set()
             await asyncio.sleep(0.15)
-            ok = await env.step([{"a": 1}])
+            ok = await env.take_action([{"a": 1}])
             assert ok["step_counts"][0] >= 2
             await env.close_session()
     finally:

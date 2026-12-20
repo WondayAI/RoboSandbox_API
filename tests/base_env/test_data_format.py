@@ -225,8 +225,8 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
             # The link was granted no calibration, so its camera rows offer none.
             for hidden in ("create_session", "reset(", "finish(", "describe_task", "`intrinsics` [3, 3]"):
                 assert hidden not in link_doc
-            assert "`get_obs(env_ids=None)`" in link_doc and "`step(actions)`" in link_doc
-            assert "| `observe(env_ids=None)` | yes |" in link_doc
+            assert "`get_obs(env_ids=None)`" in link_doc and "`take_action(actions)`" in link_doc
+            assert "| `get_obs(env_ids=None)` | yes |" in link_doc
         with exam_view(env=env, sensors=SensorConfig(calibration=True)) as view:
             assert "`intrinsics` [3, 3] and `extrinsics` [4, 4] (`T_base_cam`" in view.get_doc()
             robot = view.get_robot_description(slot=1)

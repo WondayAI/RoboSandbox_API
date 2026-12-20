@@ -44,12 +44,12 @@ from robosandbox_api.base_env.types import (
     FinishResult,
     HealthStatus,
     ImageEncoding,
-    ObserveResult,
+    GetObsResult,
     ResetResult,
     RewardMode,
     ScoreResult,
-    StepChunkResult,
-    StepResult,
+    TakeActionChunkResult,
+    TakeActionResult,
     TaskSpec,
     clone_data,
     decode_obs_images,
@@ -557,34 +557,34 @@ class AsyncRpcEnv:
             )
         return result
 
-    async def step(
+    async def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult:
+    ) -> TakeActionResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid, "actions": actions}
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
-            MessageType.STEP, payload, session_id=sid, batch_id=bid
+            MessageType.TAKE_ACTION, payload, session_id=sid, batch_id=bid
         )
-        return StepResult(
+        return TakeActionResult(
             step_counts=reply.payload["step_counts"],
             dones=reply.payload["dones"],
             executed=reply.payload["executed"],
         )
 
-    async def step_chunk(
+    async def take_action_chunk(
         self,
         action_chunks: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult:
+    ) -> TakeActionChunkResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {
@@ -594,9 +594,9 @@ class AsyncRpcEnv:
         if bid is not None:
             payload["batch_id"] = bid
         reply = await self._request(
-            MessageType.STEP_CHUNK, payload, session_id=sid, batch_id=bid
+            MessageType.TAKE_ACTION_CHUNK, payload, session_id=sid, batch_id=bid
         )
-        return StepChunkResult(
+        return TakeActionChunkResult(
             step_counts=reply.payload["step_counts"],
             dones=reply.payload["dones"],
             executed_steps=reply.payload["executed_steps"],
@@ -614,13 +614,13 @@ class AsyncRpcEnv:
         )
         return _decode_payload_images(reply.payload) if self.config.decode_images else reply.payload
 
-    async def observe(
+    async def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         sid = self._resolve_session_id(session_id)
         bid = batch_id if batch_id is not None else self.batch_id
         payload: dict[str, Any] = {"session_id": sid}
@@ -629,12 +629,12 @@ class AsyncRpcEnv:
         if env_ids is not None:
             payload["env_ids"] = [int(i) for i in env_ids]
         reply = await self._request(
-            MessageType.OBSERVE, payload, session_id=sid, batch_id=bid
+            MessageType.GET_OBS, payload, session_id=sid, batch_id=bid
         )
         observations = reply.payload["observations"]
         if self.config.decode_images:
             decode_obs_images(observations)
-        return ObserveResult(
+        return GetObsResult(
             observations=observations,
             step_counts=reply.payload["step_counts"],
             dones=reply.payload["dones"],
@@ -833,40 +833,40 @@ class RpcEnv:
     def reset(self, **kwargs: Any) -> ResetResult:
         return self._run(self._async.reset(**kwargs))
 
-    def step(
+    def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult:
+    ) -> TakeActionResult:
         return self._run(
-            self._async.step(actions, session_id=session_id, batch_id=batch_id)
+            self._async.take_action(actions, session_id=session_id, batch_id=batch_id)
         )
 
-    def step_chunk(
+    def take_action_chunk(
         self,
         action_chunks: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult:
+    ) -> TakeActionChunkResult:
         return self._run(
-            self._async.step_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
+            self._async.take_action_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
         )
 
     def _session_snapshot(self, generation: str) -> dict[str, Any]:
         return self._run(self._async._session_snapshot(generation))
 
-    def observe(
+    def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         return self._run(
-            self._async.observe(
+            self._async.get_obs(
                 env_ids=env_ids, session_id=session_id, batch_id=batch_id
             )
         )

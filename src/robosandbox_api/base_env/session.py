@@ -11,7 +11,15 @@ from uuid import uuid4
 from ..data_format import check_action_spec
 from .errors import ErrorCode, SandboxError
 from .observations import SensorConfig, sensor_options
-from .types import CreateSessionResult, ObserveResult, ResetResult, StepChunkResult, StepResult, TaskSpec, clone_data
+from .types import (
+    CreateSessionResult,
+    GetObsResult,
+    ResetResult,
+    TakeActionChunkResult,
+    TakeActionResult,
+    TaskSpec,
+    clone_data,
+)
 
 # Carries a caller's expected generation across a scheduling boundary.
 expected_episode: ContextVar[str | None] = ContextVar("expected_episode", default=None)
@@ -109,10 +117,10 @@ class Episode:
                 return bool(self.cancel_env_ids)
             return env_id in self.cancel_env_ids
 
-    def step(self, result: Mapping[str, Any]) -> StepResult:
+    def take_action(self, result: Mapping[str, Any]) -> TakeActionResult:
         """Record one control step. Providers may supply frames for the snapshot."""
         if result.get("env_ids") and result["env_ids"] != list(range(self.num_envs)):
-            raise SandboxError(ErrorCode.INVALID_FRAME, "step returned slots out of order")
+            raise SandboxError(ErrorCode.INVALID_FRAME, "take_action returned slots out of order")
         for key in ("step_counts", "dones"):
             if not isinstance(result.get(key), list) or len(result[key]) != self.num_envs:
                 raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must match the session slots")
@@ -127,14 +135,14 @@ class Episode:
             # A final action advances its counter. A previously stopped slot stays put.
             executed = [bool(now > prev) for now, prev in zip(counts, self.snapshot["step_counts"])]
         self.update(result)
-        return StepResult(
+        return TakeActionResult(
             step_counts=list(counts), dones=list(result["dones"]), executed=list(executed)
         )
 
-    def step_chunk(self, result: Mapping[str, Any]) -> StepChunkResult:
+    def take_action_chunk(self, result: Mapping[str, Any]) -> TakeActionChunkResult:
         """Cache any provider frames and report execution per slot."""
         if result.get("env_ids") and result["env_ids"] != list(range(self.num_envs)):
-            raise SandboxError(ErrorCode.INVALID_FRAME, "step_chunk returned slots out of order")
+            raise SandboxError(ErrorCode.INVALID_FRAME, "take_action_chunk returned slots out of order")
         for key in ("step_counts", "dones", "executed_steps"):
             if not isinstance(result.get(key), list) or len(result[key]) != self.num_envs:
                 raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must match the session slots")
@@ -144,7 +152,7 @@ class Episode:
         if not isinstance(cancelled, bool):
             raise SandboxError(ErrorCode.INVALID_FRAME, "cancelled must be a bool")
         self.update(result)
-        return StepChunkResult(
+        return TakeActionChunkResult(
             step_counts=list(result["step_counts"]),
             dones=list(result["dones"]),
             executed_steps=list(result["executed_steps"]),
@@ -159,16 +167,16 @@ class Episode:
                 snapshot[key] = list(values)
         self.snapshot = snapshot
 
-    def observe(
+    def get_obs(
         self, env_ids: list[int] | None, result: Mapping[str, Any] | None = None
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         """Read a provider snapshot or select the requested slots from the cached frames."""
         ids = list(range(self.num_envs)) if env_ids is None else env_ids
         if any(i < 0 or i >= self.num_envs for i in ids):
             raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
         if result is None:
             snapshot = self.snapshot
-            return ObserveResult(
+            return GetObsResult(
                 observations=[snapshot["observations"][i] for i in ids],
                 step_counts=[snapshot["step_counts"][i] for i in ids],
                 dones=[snapshot["dones"][i] for i in ids],
@@ -176,11 +184,11 @@ class Episode:
 
         # Session links apply each slot's visibility rules in request order.
         if "env_ids" in result and result["env_ids"] != ids:
-            raise SandboxError(ErrorCode.INVALID_FRAME, "observe returned slots out of order")
+            raise SandboxError(ErrorCode.INVALID_FRAME, "get_obs returned slots out of order")
         for key in ("observations", "step_counts", "dones"):
             if not isinstance(result.get(key), list) or len(result[key]) != len(ids):
                 raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must match the requested slots")
-        return ObserveResult(
+        return GetObsResult(
             observations=result["observations"],
             step_counts=result["step_counts"],
             dones=result["dones"],

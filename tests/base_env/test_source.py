@@ -13,13 +13,13 @@ from robosandbox_api import (
     BaseEnv,
     CreateSessionResult,
     ErrorCode,
-    ObserveResult,
+    GetObsResult,
     ResetResult,
     SandboxEnv,
     SandboxError,
     SensorConfig,
-    StepChunkResult,
-    StepResult,
+    TakeActionChunkResult,
+    TakeActionResult,
     action_dim,
     decode_obs_images,
     decode_rgb_jpeg,
@@ -68,22 +68,22 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
         assert not ResetResult.__optional_keys__
         assert rst["is_partial"] is False
         assert rst["max_steps_per_env"] == [3, 3] and rst["seeds"] == [10, 20]
-        initial = env.observe()
-        assert set(initial) == ObserveResult.__required_keys__ == {"observations", "step_counts", "dones"}
-        assert not ObserveResult.__optional_keys__
+        initial = env.get_obs()
+        assert set(initial) == GetObsResult.__required_keys__ == {"observations", "step_counts", "dones"}
+        assert not GetObsResult.__optional_keys__
         assert len(initial["observations"]) == 2
         assert initial["step_counts"] == [0, 0] and initial["dones"] == [False, False]
 
-        res = env.step([{"a": 1}, {"a": 2}])
-        assert set(res) == StepResult.__required_keys__ == {"step_counts", "dones", "executed"}
-        assert not StepResult.__optional_keys__
+        res = env.take_action([{"a": 1}, {"a": 2}])
+        assert set(res) == TakeActionResult.__required_keys__ == {"step_counts", "dones", "executed"}
+        assert not TakeActionResult.__optional_keys__
         assert res == {"step_counts": [1, 1], "dones": [False, False], "executed": [True, True]}
 
-        chunk_res = env.step_chunk([[{"a": 1}, {"a": 1}], [{"a": 2}, {"a": 2}]])
-        assert set(chunk_res) == StepChunkResult.__required_keys__ == {
+        chunk_res = env.take_action_chunk([[{"a": 1}, {"a": 1}], [{"a": 2}, {"a": 2}]])
+        assert set(chunk_res) == TakeActionChunkResult.__required_keys__ == {
             "step_counts", "dones", "executed_steps", "cancelled",
         }
-        assert not StepChunkResult.__optional_keys__
+        assert not TakeActionChunkResult.__optional_keys__
         assert chunk_res == {
             "step_counts": [3, 3], "dones": [True, True], "executed_steps": [2, 2], "cancelled": False,
         }
@@ -94,9 +94,9 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
         assert set(pr) == ResetResult.__required_keys__
         assert pr["episode_id"] != rst["episode_id"]
         assert pr["max_steps_per_env"] == [3] and pr["seeds"] == [99]
-        assert len(env.observe(env_ids=[0])["observations"]) == 1
-        snap = env.observe(env_ids=[1, 0])
-        assert set(snap) == ObserveResult.__required_keys__
+        assert len(env.get_obs(env_ids=[0])["observations"]) == 1
+        snap = env.get_obs(env_ids=[1, 0])
+        assert set(snap) == GetObsResult.__required_keys__
         assert snap["step_counts"] == [3, 0] and snap["dones"] == [True, False]
         assert [obs["time"]["sim_step"] for obs in snap["observations"]] == [3, 0]
 
@@ -104,16 +104,16 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
         assert fin["scores"] == [0.0, 1.0]
 
 
-def test_step_chunk_counts_only_actions_executed_by_each_slot():
+def test_take_action_chunk_counts_only_actions_executed_by_each_slot():
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2, max_steps=2)
         env.reset()
-        env.step([{}, {}])
+        env.take_action([{}, {}])
         env.reset(env_ids=[1])
-        assert env.step_chunk([[{}] * 3, [{}] * 3]) == {
+        assert env.take_action_chunk([[{}] * 3, [{}] * 3]) == {
             "step_counts": [2, 2], "dones": [True, True], "executed_steps": [1, 2], "cancelled": False,
         }
-        assert env.step_chunk([[None], [None]]) == {
+        assert env.take_action_chunk([[None], [None]]) == {
             "step_counts": [2, 2], "dones": [True, True], "executed_steps": [0, 0], "cancelled": False,
         }
         assert env.step_call_count == 3
@@ -124,28 +124,28 @@ def test_cancel_chunk_can_target_one_slot():
         env.create_session(tasks="align_blocks", num_envs=2, max_steps=10)
         env.reset()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(env.step_chunk, [[{}] * 4, [{}] * 4])
+            future = pool.submit(env.take_action_chunk, [[{}] * 4, [{}] * 4])
             time.sleep(0.01)
             assert env.cancel_chunk(env_ids=[0]) == {"ok": True}
             result = future.result(timeout=2.0)
         assert result["cancelled"] is True
         assert 0 <= result["executed_steps"][0] < 4
         assert result["executed_steps"][1] == 4
-        assert env.observe()["step_counts"] == result["step_counts"]
+        assert env.get_obs()["step_counts"] == result["step_counts"]
         assert env.cancel_chunk() == {"ok": True}
-        assert env.step([{}, {}])["executed"] == [True, True]
+        assert env.take_action([{}, {}])["executed"] == [True, True]
 
 
 def test_step_distinguishes_a_final_action_from_a_skipped_slot():
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2, max_steps=1)
         env.reset()
-        assert env.step([{}, {}])["executed"] == [True, True]
+        assert env.take_action([{}, {}])["executed"] == [True, True]
         env.reset(env_ids=[0])
-        result = env.step([{}, None])
+        result = env.take_action([{}, None])
         assert result == {"step_counts": [1, 1], "dones": [True, True], "executed": [True, False]}
         result["step_counts"][0] = 42
-        assert env.step([None, None]) == {
+        assert env.take_action([None, None]) == {
             "step_counts": [1, 1], "dones": [True, True], "executed": [False, False],
         }
 
@@ -153,66 +153,66 @@ def test_step_distinguishes_a_final_action_from_a_skipped_slot():
 @pytest.mark.parametrize("frames", [{}, {"observations": None}, {"observations": []}])
 def test_step_without_frames_keeps_the_cached_observation(frames):
     class StatusOnlyEnv(FakeRobotEnv):
-        _on_observe = BaseEnv._on_observe
+        _on_get_obs = BaseEnv._on_get_obs
 
-        def _on_step(self, *args, **kwargs):
-            result = super()._on_step(*args, **kwargs)
+        def _on_take_action(self, *args, **kwargs):
+            result = super()._on_take_action(*args, **kwargs)
             return {"step_counts": result["step_counts"], "dones": result["dones"], **frames}
 
     with StatusOnlyEnv() as env:
         env.create_session(tasks="align_blocks", max_steps=2)
         env.reset()
         for count in (1, 2):
-            result = env.step([{}])
+            result = env.take_action([{}])
             assert result == {"step_counts": [count], "dones": [count == 2], "executed": [True]}
-        cached = env.observe()
+        cached = env.get_obs()
         assert cached["observations"][0]["time"]["sim_step"] == 0
         assert cached["step_counts"] == [2] and cached["dones"] == [True]
 
 
 def test_step_detects_execution_when_provider_reuses_its_counters():
     class ReusingEnv(FakeRobotEnv):
-        def _on_step(self, *args, **kwargs):
-            result = super()._on_step(*args, **kwargs)
+        def _on_take_action(self, *args, **kwargs):
+            result = super()._on_take_action(*args, **kwargs)
             result["step_counts"] = self._step_counts
             return result
 
     with ReusingEnv() as env:
         env.create_session(tasks="align_blocks", max_steps=2)
         env.reset()
-        first = env.step([{}])
-        assert env.step([{}])["executed"] == [True]
+        first = env.take_action([{}])
+        assert env.take_action([{}])["executed"] == [True]
         assert first["step_counts"] == [1]
 
 
 def test_step_uses_provider_execution_flags_and_rejects_malformed_flags():
     class SelectiveEnv(FakeRobotEnv):
-        def _on_step(self, *args, **kwargs):
-            return {**super()._on_step(*args, **kwargs), "executed": self.executed}
+        def _on_take_action(self, *args, **kwargs):
+            return {**super()._on_take_action(*args, **kwargs), "executed": self.executed}
 
     with SelectiveEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2)
         env.reset()
         env.executed = [False, True]
-        assert env.step([{}, {}])["executed"] == [False, True]
+        assert env.take_action([{}, {}])["executed"] == [False, True]
         for invalid in ([True], [True, "secret"]):
             env.executed = invalid
             with pytest.raises(SandboxError) as error:
-                env.step([{}, {}])
+                env.take_action([{}, {}])
             assert error.value.code is ErrorCode.INVALID_FRAME
 
 
 @pytest.mark.parametrize("invalid", [{"env_ids": [0, 1]}, {"step_counts": [0]}, {"dones": None}])
-def test_observe_rejects_misaligned_provider_results(invalid):
+def test_get_obs_rejects_misaligned_provider_results(invalid):
     class MisalignedEnv(FakeRobotEnv):
-        def _on_observe(self, *args, **kwargs):
-            return {**super()._on_observe(*args, **kwargs), **invalid}
+        def _on_get_obs(self, *args, **kwargs):
+            return {**super()._on_get_obs(*args, **kwargs), **invalid}
 
     with MisalignedEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2)
         env.reset()
         with pytest.raises(SandboxError) as err:
-            env.observe(env_ids=[1, 0])
+            env.get_obs(env_ids=[1, 0])
         assert err.value.code is ErrorCode.INVALID_FRAME
 
 
@@ -226,7 +226,7 @@ def test_partial_reset_reports_limits_and_seeds_in_selected_slot_order():
         with pytest.raises(SandboxError, match="reset all slots"):
             env.reset(env_ids=[2])
         env.reset()
-        env.step([{}, {}, {}])
+        env.take_action([{}, {}, {}])
         result = env.reset(env_ids=[2, 0], seeds=[42, 10])
         assert result["max_steps_per_env"] == [6, 4]
         assert result["seeds"] == [42, 10]
@@ -399,7 +399,7 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
         def _on_reset(self, session_id, params):
             return {"observations": [{"step": 0}]}
 
-        def _on_step(self, session_id, actions, *, batch_id=None):
+        def _on_take_action(self, session_id, actions, *, batch_id=None):
             return {"observations": [{"step": 1}], "step_counts": [1], "dones": [False]}
 
     with pytest.raises(TypeError):
@@ -433,11 +433,11 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
             self._steps = 0
             return {"observations": [{"step": 0}]}
 
-        def _on_step(self, session_id, actions, *, batch_id=None):
+        def _on_take_action(self, session_id, actions, *, batch_id=None):
             self._steps += 1
             return {"observations": [{"step": self._steps}], "step_counts": [self._steps], "dones": [False]}
 
-        def _on_observe(self, session_id, *, batch_id=None, env_ids=None):
+        def _on_get_obs(self, session_id, *, batch_id=None, env_ids=None):
             return {"observations": [{"step": self._steps}], "step_counts": [self._steps], "dones": [False]}
 
         def _on_score(self, session_id, *, batch_id=None, final_check=False):
@@ -446,15 +446,15 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
     with _ScoreOnlyEnv() as env:
         env.create_session(tasks="t", num_envs=1)
 
-        # Before reset(): step / observe / score / finish all fail with STALE_EPISODE.
-        for fn in (lambda: env.step([{}]), env.observe, env.score, env.finish):
+        # Before reset(): step / get_obs / score / finish all fail with STALE_EPISODE.
+        for fn in (lambda: env.take_action([{}]), env.get_obs, env.score, env.finish):
             with pytest.raises(SandboxError) as err:
                 fn()
             assert err.value.code is ErrorCode.STALE_EPISODE
 
         rst1 = env.reset(seeds=[1])
         view1 = exam_view(env=env)
-        env.step([{}])
+        env.take_action([{}])
 
         # score() evaluates without ending the batch; canonical fields are normalized.
         sc = env.score(final_check=False)
@@ -463,7 +463,7 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
         assert sc["goal_success"] == [False]
         assert sc["reward_breakdown"][0]["progress"] == 0.5
         # Can continue stepping after score().
-        env.step([{}])
+        env.take_action([{}])
 
         # Default _on_finish() delegates to _on_score(final_check=True) + builds summary.
         fin1 = env.finish()
@@ -474,8 +474,8 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
             "scores", "goal_success", "dones", "step_counts", "reward_breakdown", "summary",
         }
 
-        # After finish(), active batch is cleared: step/score/finish/observe and old SessionLink are stale.
-        for fn in (lambda: env.step([{}]), env.observe, env.score, env.finish, lambda: view1.step([{}])):
+        # After finish(), active batch is cleared: step/score/finish/get_obs and old SessionLink are stale.
+        for fn in (lambda: env.take_action([{}]), env.get_obs, env.score, env.finish, lambda: view1.take_action([{}])):
             with pytest.raises(SandboxError) as err:
                 fn()
             assert err.value.code is ErrorCode.STALE_EPISODE
@@ -483,7 +483,7 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
         # Session reuse: reset() after finish() creates a fresh batch_id on the same session.
         rst2 = env.reset(seeds=[2])
         assert rst2["episode_id"] != rst1["episode_id"]
-        env.step([{}])
+        env.take_action([{}])
         fin2 = env.finish()
         assert set(fin2) == set(fin1)
         assert fin2["scores"] == [0.5]

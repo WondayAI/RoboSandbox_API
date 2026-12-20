@@ -28,12 +28,12 @@ from robosandbox_api.base_env.types import (
     FinishResult,
     HealthStatus,
     ImageEncoding,
-    ObserveResult,
+    GetObsResult,
     ResetResult,
     RewardMode,
     ScoreResult,
-    StepChunkResult,
-    StepResult,
+    TakeActionChunkResult,
+    TakeActionResult,
     TaskSpec,
 )
 from robosandbox_api.data_format import RobotDescription
@@ -104,21 +104,21 @@ class SandboxEnv(Protocol):
         batch_id: str | None = None,
     ) -> ResetResult: ...
 
-    def step(
+    def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult: ...
+    ) -> TakeActionResult: ...
 
-    def step_chunk(
+    def take_action_chunk(
         self,
         action_chunks: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult: ...
+    ) -> TakeActionChunkResult: ...
 
     def cancel_chunk(
         self,
@@ -128,13 +128,13 @@ class SandboxEnv(Protocol):
         batch_id: str | None = None,
     ) -> CancelChunkResult: ...
 
-    def observe(
+    def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult: ...
+    ) -> GetObsResult: ...
 
     def score(
         self,
@@ -228,21 +228,21 @@ class AsyncSandboxEnv(Protocol):
         batch_id: str | None = None,
     ) -> ResetResult: ...
 
-    async def step(
+    async def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult: ...
+    ) -> TakeActionResult: ...
 
-    async def step_chunk(
+    async def take_action_chunk(
         self,
         action_chunks: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult: ...
+    ) -> TakeActionChunkResult: ...
 
     async def cancel_chunk(
         self,
@@ -252,13 +252,13 @@ class AsyncSandboxEnv(Protocol):
         batch_id: str | None = None,
     ) -> CancelChunkResult: ...
 
-    async def observe(
+    async def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult: ...
+    ) -> GetObsResult: ...
 
     async def score(
         self,

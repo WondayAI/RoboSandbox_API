@@ -760,7 +760,7 @@ class RoboDojoEnv(BaseEnv):
             "supports_auto_reset": False,
             "supports_partial_score": True,
             "supports_action_chunk": True,
-            "supports_observe": True,
+            "supports_get_obs": True,
             "supports_cancel_chunk": True,
             "supports_depth": True,
             "supports_camera_meta": True,
@@ -1005,7 +1005,7 @@ class RoboDojoEnv(BaseEnv):
         self._prev_progress[idx] = progress
         return delta
 
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         if self._native_env is None:
@@ -1066,7 +1066,7 @@ class RoboDojoEnv(BaseEnv):
             "dones": list(self._dones),
         }
 
-    def _on_step_chunk(
+    def _on_take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
@@ -1100,14 +1100,14 @@ class RoboDojoEnv(BaseEnv):
                     for i in range(self._num_envs)
                 ):
                     break
-                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id)
             finally:
                 self._clear_cancel_boundary()
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
         last_res["cancelled"] = cancelled
         return last_res
 
-    def _on_observe(
+    def _on_get_obs(
         self,
         session_id: str,
         *,
@@ -1116,7 +1116,7 @@ class RoboDojoEnv(BaseEnv):
     ) -> dict[str, Any]:
         with self._obs_lock:
             if self._obs_snapshot is None:
-                raise SandboxError(ErrorCode.STALE_EPISODE, "reset() must be called before observe()")
+                raise SandboxError(ErrorCode.STALE_EPISODE, "reset() must be called before get_obs()")
             snap_obs, snap_counts, snap_dones = self._obs_snapshot
             ids = list(range(len(snap_obs))) if env_ids is None else [int(i) for i in env_ids]
             obs = [snap_obs[i] for i in ids]

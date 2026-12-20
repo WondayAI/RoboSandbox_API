@@ -333,13 +333,13 @@ class AsyncPodPool:
                 steps_run = 0
 
                 for _ in range(max_steps):
-                    obs = (await env.observe())["observations"][0]
+                    obs = (await env.get_obs())["observations"][0]
                     action = (
                         await _maybe_await(policy_fn(obs, spec))
                         if policy_fn is not None
                         else _default_action(spec, obs)
                     )
-                    step_res = await env.step([action])
+                    step_res = await env.take_action([action])
                     steps_run += int(step_res["executed"][0])
                     if step_res["dones"][0]:
                         break

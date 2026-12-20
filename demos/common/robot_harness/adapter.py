@@ -36,7 +36,7 @@ def build_context(
 
 
 class RoboSandboxAdapter(RobotHarnessTools):
-    """Translate describe_robot, observe and act. Inherited finish stops only the agent."""
+    """Translate describe_robot, get_obs and act. Inherited finish stops only the agent."""
 
     def __init__(
         self,
@@ -56,12 +56,15 @@ class RoboSandboxAdapter(RobotHarnessTools):
 
         # A link supplies its own filtered input. Never import the examiner's reset data.
         if isinstance(env, SessionLink):
-            observations = env.get_obs()
+            # The constructor may run on an event-loop thread. Use the link's
+            # already-authorized initial snapshot here and defer live RPC reads
+            # to tool calls, which run in a worker thread.
+            observations = env.initial_obs()
             task_names, instructions = env.task_names, env.instructions
             counts = env.step_counts
             self.env_done = slot_idx not in env.active_env_ids
         else:
-            snapshot = env.observe()
+            snapshot = env.get_obs()
             observations = snapshot["observations"]
             task_names, instructions = (), ()
             counts = snapshot["step_counts"]
@@ -90,12 +93,12 @@ class RoboSandboxAdapter(RobotHarnessTools):
 
     def _read_observation(self) -> dict[str, Any]:
         try:
-            result = self._env.observe(env_ids=[self.slot_idx])
+            result = self._env.get_obs(env_ids=[self.slot_idx])
         except SandboxError as exc:
             if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
                 raise
             if isinstance(self._env, SessionLink):
-                self._observations[self.slot_idx] = self._env.get_obs([self.slot_idx])[0]
+                self._observations[self.slot_idx] = self._env.initial_obs(env_ids=[self.slot_idx])[0]
         else:
             self._observations[self.slot_idx] = result["observations"][0]
             self.step_count = result["step_counts"][0]
@@ -105,19 +108,19 @@ class RoboSandboxAdapter(RobotHarnessTools):
     def _refresh_after_step(self) -> None:
         """Refresh all cached slots after a control call.
 
-        ``step()`` and ``step_chunk()`` intentionally return execution status only.
+        ``take_action()`` and ``take_action_chunk()`` intentionally return execution status only.
         The next action still needs a current observation, especially when this
         adapter is holding the other slots at their measured positions.
         """
-        result = self._env.observe()
+        result = self._env.get_obs()
         observations = result["observations"]
         if len(observations) != len(self._observations):
-            raise ValueError("observe() returned a different number of slots after step()")
+            raise ValueError("get_obs() returned a different number of slots after take_action()")
         self._observations = list(observations)
         counts = result["step_counts"]
         dones = result["dones"]
         if len(counts) <= self.slot_idx or len(dones) <= self.slot_idx:
-            raise ValueError("observe() returned incomplete slot status after step()")
+            raise ValueError("get_obs() returned incomplete slot status after take_action()")
         self.step_count = int(counts[self.slot_idx])
         self.env_done = bool(dones[self.slot_idx])
 
@@ -132,15 +135,15 @@ class RoboSandboxAdapter(RobotHarnessTools):
             for idx, obs in enumerate(self._observations)
         ]
         if steps == 1:
-            return self._env.step(actions)
+            return self._env.take_action(actions)
         try:
-            return self._env.step_chunk([[action] * steps for action in actions])
+            return self._env.take_action_chunk([[action] * steps for action in actions])
         except SandboxError as exc:
             if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
                 raise
         counts = [0] * len(actions)
         for _ in range(steps):
-            result = self._env.step(actions)
+            result = self._env.take_action(actions)
             for i, executed in enumerate(result["executed"]):
                 counts[i] += int(executed)
             if result["dones"][self.slot_idx]:
@@ -181,7 +184,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
-    def observe(self, *, cameras: Sequence[str] | None = None) -> ToolOutput:
+    def get_obs(self, *, cameras: Sequence[str] | None = None) -> ToolOutput:
         t0 = time.perf_counter()
         obs = self._read_observation()
         vision = obs.get("vision") or {}
@@ -217,7 +220,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             "state": _round_state(obs.get("state") or {}),
         }
         return ToolOutput(
-            tool_name="observe",
+            tool_name="get_obs",
             ok=True,
             data=data,
             images=images,
@@ -263,7 +266,7 @@ class RoboSandboxAdapter(RobotHarnessTools):
             return ToolOutput(
                 tool_name="act",
                 ok=False,
-                data={"error": f"Env step failed ({err.code.value}): {err.message}"},
+                data={"error": f"Env action failed ({err.code.value}): {err.message}"},
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
@@ -359,7 +362,7 @@ def _observation_signature(obs: Mapping[str, Any], state_spec: Mapping[str, Any]
                 for name, value in values.items()
                 if value is not None and name != "timestamp_ns"
             )
-    return "observe() -> {" + ", ".join(fields) + "}"
+    return "get_obs() -> {" + ", ".join(fields) + "}"
 
 
 def _select_cameras(

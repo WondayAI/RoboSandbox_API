@@ -2,7 +2,7 @@
 
 As an **Environment Provider**, you write one adapter that translates the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) into calls to your simulator or robot. Policy, evaluation and training code can all use that adapter.
 
-For example, implement `_on_step` once. A local Python client and a remote RPC client can both call `env.step(actions)` to run it. `BaseEnv` checks the session and batch before passing the actions to your adapter.
+For example, implement `_on_take_action` once. A local Python client and a remote RPC client can both call `env.take_action(actions)` to run it. `BaseEnv` checks the session and batch before passing the actions to your adapter.
 
 [Run the example](#run-a-one-button-environment) · [Session lifecycle](#session-lifecycle) · [Inputs and outputs](#inputs-and-outputs) · [Optional methods](#optional-methods) · [Full BaseEnv API reference](base-env-api.md)
 
@@ -16,7 +16,7 @@ Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capa
 | `env.describe_task(...)` | `describe_task` | Tell the consumer what to do and which actions the robot accepts. |
 | `env.create_session(...)` | `_on_create_session` | Check the requested settings and allocate the simulator resources. |
 | `env.reset(...)` | `_on_reset` | Initialize the slots and supply the first frames to the internal snapshot. |
-| `env.step(actions)` | `_on_step` | Apply one action per environment and return the result. |
+| `env.take_action(actions)` | `_on_take_action` | Apply one action per environment and return the result. |
 | `env.score()` or `env.finish()` | `_on_score` | Report progress and whether the goal was reached. By default, `finish()` calls this hook with `final_check=True`. |
 
 ## Run a one-button environment
@@ -45,7 +45,7 @@ PLUNGER = {"unit": "m", "names": ["plunger"], "description": "Plunger travel: 0 
 
 class ButtonEnv(BaseEnv):
     def capabilities(self):
-        return {"api_version": PROTOCOL_VERSION, "task_ids": ["button"], "max_slots": 1, "supports_observe": True}
+        return {"api_version": PROTOCOL_VERSION, "task_ids": ["button"], "max_slots": 1, "supports_get_obs": True}
 
     def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
         if task_name != "button":
@@ -95,7 +95,7 @@ class ButtonEnv(BaseEnv):
         self.steps = 0
         return {"observations": [self._observation()]}
 
-    def _on_step(self, session_id, actions, *, batch_id=None):
+    def _on_take_action(self, session_id, actions, *, batch_id=None):
         if self.steps:
             raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
         if not isinstance(actions, list) or len(actions) != 1:
@@ -127,9 +127,9 @@ if __name__ == "__main__":
         env.create_session(tasks="button", terminate_on_success=True)
         try:
             env.reset()
-            print("Before", env.observe()["observations"][0]["state"]["arm"]["joint_state"][0])
-            result = env.step([{"arm": {"joint_state": [PRESS_M]}}])
-            print("After", env.observe()["observations"][0]["state"]["arm"]["joint_state"][0])
+            print("Before", env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0])
+            result = env.take_action([{"arm": {"joint_state": [PRESS_M]}}])
+            print("After", env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0])
             print("Done", result["dones"][0])
             report = env.finish()
             print("Success", report["goal_success"][0])
@@ -148,9 +148,9 @@ Success True
 Score 1.0
 ```
 
-Change the consumer's action to `env.step([{"arm": {"joint_state": [0.0]}}])` and run it again. You get `Done True`, `Success False` and `Score 0.0`. **Done** means the attempt ended. **Success** means the robot achieved the goal.
+Change the consumer's action to `env.take_action([{"arm": {"joint_state": [0.0]}}])` and run it again. You get `Done True`, `Success False` and `Score 0.0`. **Done** means the attempt ended. **Success** means the robot achieved the goal.
 
-To connect a real simulator, replace the assignments in `_on_reset` and `_on_step` with calls to your simulator. Read the resulting state from its sensors and compute the score from that state. The [slider example](../demos/provider/reach_target.py) shows a task that takes several moves.
+To connect a real simulator, replace the assignments in `_on_reset` and `_on_take_action` with calls to your simulator. Read the resulting state from its sensors and compute the score from that state. The [slider example](../demos/provider/reach_target.py) shows a task that takes several moves.
 
 ## Session lifecycle
 
@@ -158,15 +158,15 @@ A **session** reserves one or more copies of the environment. Each copy is a **s
 
 ```text
 create_session()
-    reset() → step() → score() → finish()
-    reset() → step() → abort()
+    reset() → take_action() → score() → finish()
+    reset() → take_action() → abort()
 close_session()
 ```
 
 1. **Discover the task.** Consumers can call `capabilities()` and `describe_task()` before allocating a simulator.
 2. **Create a session.** `BaseEnv` supplies a `session_id` if you omit it. A second request while the session is active raises `SLOT_BUSY` by default.
-3. **Reset before acting.** A full reset starts a batch. Read the first observations with `observe()`. `BaseEnv` supplies a `batch_id` if you omit it and generates a fresh `episode_id` on each reset. Consumers can omit IDs when acting on the active batch.
-4. **Act and measure.** `step()` advances the simulation. `score()` reads progress without ending the batch. Even when every slot reports `done`, the consumer can still call `finish()` to get the final report.
+3. **Reset before acting.** A full reset starts a batch. Read the first observations with `get_obs()`. `BaseEnv` supplies a `batch_id` if you omit it and generates a fresh `episode_id` on each reset. Consumers can omit IDs when acting on the active batch.
+4. **Act and measure.** `take_action()` advances the simulation. `score()` reads progress without ending the batch. Even when every slot reports `done`, the consumer can still call `finish()` to get the final report.
 5. **End the batch.** `finish()` returns scores. `abort()` discards the attempt. Either leaves the session open. Call `reset()` again to reuse it. Stepping or scoring without an active batch raises `STALE_EPISODE`.
 6. **Release resources.** `close_session()` frees the session so the consumer can choose a different task. Leaving `with open_source(...)` calls `close()`, which closes any remaining session and then the environment.
 
@@ -207,19 +207,19 @@ Low-level RPC handlers should explicitly report `terminate_on_success` and the c
 
 If you allocate resources per session, handle replacement too. With `force=True`, `BaseEnv` can call `_on_create_session` again without calling `_on_close_session` first.
 
-### Reset and step
+### Reset and take action
 
 **`_on_reset(self, session_id, params)`** sets the initial state. Read `seeds` and `layout_ids` as lists when supplied. Honor a supported `max_steps` override for this attempt. The flags `hard_reset` and `record_video` default to `False`. Clear previous scores, step counts and success flags. Return a hook dictionary with one initial frame in `observations` per reset slot and the actual `seeds` if used. Include `max_steps_per_env` for a per-attempt override. For a partial reset, include `is_partial=True` and `env_ids` in the same order as the frames.
 
-`BaseEnv` saves those frames for `observe()` and session links. The public [`ResetResult`](base-env-api.md#reset) contains only `episode_id`, `is_partial`, `max_steps_per_env` and `seeds`.
+`BaseEnv` saves those frames for `get_obs()` and session links. The public [`ResetResult`](base-env-api.md#reset) contains only `episode_id`, `is_partial`, `max_steps_per_env` and `seeds`.
 
 An observation describes one slot. Set `data_format_version` and `time/timestamp_ns`. Put robot readings under `state/{part}/{field}` as declared in `state_spec` and camera frames under `vision/{cam}`. For example, `obs["vision"]["cam_head"]["color"]` holds a raw RGB array with shape `(height, width, 3)` and dtype `uint8`, or JPEG bytes when requested. Put simulation truth under `privileged_info` and other Provider data under `extensions`. See the [observation format](base-env-api.md#observation) for every field.
 
-**`_on_step(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Return these lists in the same slot order as `actions`. The public [`StepResult`](base-env-api.md#step) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `observe()` and new session links.
+**`_on_take_action(self, session_id, actions, *, batch_id=None)`** advances the simulation by one control step. Return these lists in the same slot order as `actions`. The public [`TakeActionResult`](base-env-api.md#take_action) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `get_obs()` and new session links.
 
 | Hook field | One value per slot |
 | --- | --- |
-| `observations` | Optional frames for the internal snapshot. Omitting them or returning an empty list keeps the last frames. Supply fresh frames here if you rely on the default `observe()`. |
+| `observations` | Optional frames for the internal snapshot. Omitting them or returning an empty list keeps the last frames. Supply fresh frames here if you rely on the default `get_obs()`. |
 | `step_counts` | An integer counting steps since reset. |
 | `dones` | Whether the slot has stopped. |
 | `executed` | Whether the slot executed this action, including the last action before stopping. |
@@ -241,8 +241,8 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 | Hook | Default | When you override it |
 | --- | --- | --- |
 | `_on_health()` | Reports ready until the environment closes. | Return `ok`, `ready` and `status` to reflect simulator startup or failure. |
-| `_on_observe(session_id, *, batch_id=None, env_ids=None)` | Returns `None` to use the latest committed snapshot. | Return `observations`, `step_counts` and `dones` as three lists in the requested slot order without stepping. Use session order when `env_ids` is `None`. |
-| `_on_step_chunk(session_id, action_chunks, *, batch_id=None)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return `step_counts`, `dones` and the actual `executed_steps` per slot, plus one `cancelled` flag for the chunk. |
+| `_on_get_obs(session_id, *, batch_id=None, env_ids=None)` | Returns `None` to use the latest committed snapshot. | Return `observations`, `step_counts` and `dones` as three lists in the requested slot order without stepping. Use session order when `env_ids` is `None`. |
+| `_on_take_action_chunk(session_id, action_chunks, *, batch_id=None)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return `step_counts`, `dones` and the actual `executed_steps` per slot, plus one `cancelled` flag for the chunk. |
 | `_on_finish(session_id, *, batch_id=None)` | Calls `_on_score` with `final_check=True`. | Return the final score fields and any extra `artifacts` or `video_paths`. |
 | `_on_abort(session_id, *, batch_id=None, reason="")` | Acknowledges the abort and echoes the reason. | Stop work for this batch and return `ok`, `aborted_batch_id`, `terminal_reason` and `reason`. |
 | `_on_close_session(session_id)` | Returns `ok=True` and the session ID. | Release resources owned by this session. Keep the environment available for another session. |
@@ -253,8 +253,8 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 ### Advertise optional features in `capabilities()`
 
 - **Partial resets.** Advertise `supports_independent_reset`. If `params["env_ids"]` is `[2, 0]`, reset only those slots. Return `is_partial=True`, `env_ids=[2, 0]` and the two observations in that order. `BaseEnv` preserves the active batch ID if you omit it.
-- **Reading during a step.** By default, `observe()` reads the cached frames. A custom hook can run concurrently with `_on_step`. Return a consistent snapshot of the latest completed step.
-- **Action sequences.** Advertise `supports_action_chunk` for `step_chunk()`. To support cancellation, check `self.is_cancel_requested(slot)` between steps, skip selected slots while the other slots continue, and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk(env_ids=None)`.
+- **Reading during an action.** By default, `get_obs()` reads the cached frames. A custom hook can run concurrently with `_on_take_action`. Return a consistent snapshot of the latest completed step.
+- **Action sequences.** Advertise `supports_action_chunk` for `take_action_chunk()`. To support cancellation, check `self.is_cancel_requested(slot)` between steps, skip selected slots while the other slots continue, and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk(env_ids=None)`.
 
 ## Try your own simulator
 

@@ -48,7 +48,7 @@ class ReActModel(Protocol):
 
 
 class MockReActModel:
-    """Zero-GPU scripted ReAct policy: describe_robot -> observe -> act (xN) -> finish.
+    """Zero-GPU scripted ReAct policy: describe_robot -> get_obs -> act (xN) -> finish.
 
     Emits valid ChatML XML ``<think>...</think><tool_call>...</tool_call>`` turns
     and monotonically extending synthetic token IDs + logprobs so both the Infer
@@ -75,7 +75,7 @@ class MockReActModel:
         if turn_idx == 1:
             return (
                 "<think>Now capture the latest camera views and robot state.</think>\n"
-                "<tool_call>\n<function=observe>\n</function>\n</tool_call>"
+                "<tool_call>\n<function=get_obs>\n</function>\n</tool_call>"
             )
         if turn_idx < 2 + self.action_turns:
             # Use the first action path from the turn-0 describe_robot response.

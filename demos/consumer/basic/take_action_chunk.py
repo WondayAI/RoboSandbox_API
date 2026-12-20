@@ -13,10 +13,10 @@ if __name__ == "__main__":
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
         try:
             env.reset(seeds=[42])
-            obs = env.observe()["observations"][0]
+            obs = env.get_obs()["observations"][0]
             hold = hold_action(obs, env.action_spec)
             # Outer list indexes slots, inner list indexes time.
-            result = env.step_chunk([[hold, hold, hold]])
+            result = env.take_action_chunk([[hold, hold, hold]])
             print("Executed steps", result["executed_steps"])
             print("Current steps", result["step_counts"])
             print("Scores", env.finish()["scores"])

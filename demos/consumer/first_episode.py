@@ -22,14 +22,14 @@ def main(*, hold=False):
         try:
             target_m = env.task_specs[0]["extensions"]["target_m"]
             env.reset()
-            position_m = env.observe()["observations"][0]["state"]["arm"]["joint_state"][0]
+            position_m = env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0]
             print(f"Start {position_m * 100:.0f} cm, target {target_m * 100:.0f} cm")
 
             while True:
                 move = 0 if hold else policy(position_m, target_m)
                 # The outer list holds one action per robot. Each action maps parts to fields.
-                result = env.step([{"arm": {"joint_state": [move / 100]}}])
-                position_m = env.observe()["observations"][0]["state"]["arm"]["joint_state"][0]
+                result = env.take_action([{"arm": {"joint_state": [move / 100]}}])
+                position_m = env.get_obs()["observations"][0]["state"]["arm"]["joint_state"][0]
                 print(f"Move {move:+d} cm -> position {position_m * 100:.0f} cm")
                 if result["dones"][0]:
                     break

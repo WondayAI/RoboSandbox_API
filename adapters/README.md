@@ -6,8 +6,8 @@ The adapters below use optional Git submodules in `third_party/`. Each simulator
 
 | Adapter | Simulator | Tasks and parallelism | Features |
 | --- | --- | --- | --- |
-| [RoboTwin](robotwin/env.py) | SAPIEN | One task and one slot per instance | Joint (`joint`) and end-effector (`ee`) control, `step_chunk`, `observe` and JPEG images |
-| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | `progress_delta`, `progress` and `sparse` rewards, `step_chunk`, `observe` and JPEG images |
+| [RoboTwin](robotwin/env.py) | SAPIEN | One task and one slot per instance | Joint (`joint`) and end-effector (`ee`) control, `take_action_chunk`, `get_obs` and JPEG images |
+| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | `progress_delta`, `progress` and `sparse` rewards, `take_action_chunk`, `get_obs` and JPEG images |
 
 ## Prepare the simulator
 
@@ -41,7 +41,7 @@ from robosandbox_api import open_source
 with open_source(RoboTwinEnv, task_config="demo_clean") as env:
     env.create_session(tasks="beat_block_hammer", action_type="joint")
     env.reset(seeds=[0])
-    obs = env.observe()["observations"]
+    obs = env.get_obs()["observations"]
     # Run your policy here.
     report = env.finish()
 ```
@@ -57,9 +57,9 @@ from robosandbox_api import hold_action
 with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     env.create_session(tasks="align_blocks", env_cfg_type="arx_x5", num_envs=4, terminate_on_success=True)
     env.reset(seeds=[0, 1, 2, 3])
-    obs = env.observe()["observations"]
+    obs = env.get_obs()["observations"]
     actions = [hold_action(slot, env.action_spec) for slot in obs]
-    res = env.step(actions)
+    res = env.take_action(actions)
     summary = env.finish()
 ```
 

@@ -75,7 +75,7 @@ class Capabilities(TypedDict, total=False):
     supports_auto_reset: bool
     supports_partial_score: bool
     supports_action_chunk: bool
-    supports_observe: bool
+    supports_get_obs: bool
     supports_cancel_chunk: bool
     supports_depth: bool
     supports_camera_meta: bool
@@ -121,13 +121,13 @@ class ResetResult(TypedDict):
     seeds: list[int]
 
 
-class StepResult(TypedDict):
+class TakeActionResult(TypedDict):
     step_counts: list[int]
     dones: list[bool]
     executed: list[bool]
 
 
-class StepChunkResult(TypedDict):
+class TakeActionChunkResult(TypedDict):
     step_counts: list[int]
     dones: list[bool]
     executed_steps: list[int]
@@ -138,7 +138,7 @@ class CancelChunkResult(TypedDict):
     ok: bool
 
 
-class ObserveResult(TypedDict):
+class GetObsResult(TypedDict):
     observations: list[Observation]
     step_counts: list[int]
     dones: list[bool]

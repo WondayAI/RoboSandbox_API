@@ -19,7 +19,7 @@ class ReachTargetEnv(BaseEnv):
     target_cm = 3
 
     def capabilities(self):
-        return {"api_version": PROTOCOL_VERSION, "task_ids": ["reach_target"], "max_slots": 1, "supports_observe": True}
+        return {"api_version": PROTOCOL_VERSION, "task_ids": ["reach_target"], "max_slots": 1, "supports_get_obs": True}
 
     def describe_task(self, task_name, env_cfg_type=None, *, action_type=None):
         if task_name != "reach_target":
@@ -82,7 +82,7 @@ class ReachTargetEnv(BaseEnv):
         self.done = False
         return {"observations": [self._observation()], "max_steps_per_env": [self.max_steps]}
 
-    def _on_step(self, session_id, actions, *, batch_id=None):
+    def _on_take_action(self, session_id, actions, *, batch_id=None):
         if self.done:
             raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
         if not isinstance(actions, list) or len(actions) != 1:

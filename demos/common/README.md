@@ -5,7 +5,7 @@ To **run a demo**, start with the [consumer guide](../consumer/README.md). Read 
 Follow [tool_calling.py](../consumer/inference/tool_calling.py) first. A scripted model asks which actions are available, reads the latest observation, acts twice and stops.
 
 ```text
-describe_robot -> observe -> act -> act -> finish
+describe_robot -> get_obs -> act -> act -> finish
 ```
 
 The code that runs this loop lives in `robot_harness/`. The [inference](../consumer/inference/run_inference.py) and [Slime training](../consumer/rl/train_slime.py) examples share it. The [deployment examples](../consumer/README.md#connect-to-an-environment) use [episode_loops.py](episode_loops.py) for short rollouts and evaluations.
@@ -39,7 +39,7 @@ async def evaluate(env):
     return trajectory, env.finish()
 
 async def rollout(env):
-    # The trainer has created the session. The harness reads the first frame with observe().
+    # The trainer has created the session. The harness reads the first frame with get_obs().
     env.reset()
     ctx = build_context(env)
     trajectory = await harness.run_turn(ctx)
@@ -49,8 +49,8 @@ async def rollout(env):
 | Model tool | What happens when the model calls it |
 | --- | --- |
 | `describe_robot` | Reads `task_specs[slot_idx]` and the visible observation to describe the actions, observation fields and cameras. |
-| `observe` | Calls `observe(env_ids=[slot_idx])` for images and robot state. Falls back to the latest snapshot if live observations are unavailable. |
-| `act` | Fills in missing action fields and calls `step` or `step_chunk`. Other slots advance while holding their current pose. The tool reports an error if it lacks the state needed to hold a pose. |
+| `get_obs` | Calls `get_obs(env_ids=[slot_idx])` for images and robot state. Falls back to the latest snapshot if live observations are unavailable. |
+| `act` | Fills in missing action fields and calls `take_action` or `take_action_chunk`. Other slots advance while holding their current pose. The tool reports an error if it lacks the state needed to hold a pose. |
 | `finish` | Records the policy's final response and stops the model loop. The caller scores and finishes the episode. |
 
 `Harness` stores the model, system prompt, sampling settings and turn limit. `build_context` reads the task name and instruction for the selected slot and binds the tools. `harness.run_turn(ctx)` keeps a separate conversation for each task and sends tool results, including images, back to the model. Inspect `turns`, `tool_trace` and `stop_reason` in the returned trajectory.

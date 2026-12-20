@@ -34,7 +34,7 @@ def run_rl_rollout(
 ) -> dict[str, Any]:
     """RL training consumer (control connection): step, action chunk and partial reset."""
     caps = env.capabilities()
-    print(f"[RL] capabilities: tasks={caps.get('task_ids')}, observe={caps.get('supports_observe')}")
+    print(f"[RL] capabilities: tasks={caps.get('task_ids')}, get_obs={caps.get('supports_get_obs')}")
 
     sess = env.create_session(
         tasks=tasks,
@@ -51,19 +51,19 @@ def run_rl_rollout(
     print(f"[RL] session={sess['session_id']} num_envs={n} tasks={names}")
 
     env.reset(seeds=[100 + i for i in range(n)])
-    obs_list = env.observe()["observations"]
+    obs_list = env.get_obs()["observations"]
 
     # 1) Single-step rollout
     actions = hold_all(env, obs_list)
-    step_res = env.step(actions)
+    step_res = env.take_action(actions)
     print(f"[RL] step 1: step_counts={step_res['step_counts']} executed={step_res['executed']}")
 
     # 2) Action-chunk rollout (when supported by backend)
     if caps.get("supports_action_chunk"):
         chunks = [[action, action] for action in actions]
-        chunk_res = env.step_chunk(chunks)
+        chunk_res = env.take_action_chunk(chunks)
         print(
-            f"[RL] step_chunk(2): step_counts={chunk_res['step_counts']} "
+            f"[RL] take_action_chunk(2): step_counts={chunk_res['step_counts']} "
             f"executed_steps={chunk_res['executed_steps']} cancelled={chunk_res['cancelled']}"
         )
 
@@ -80,17 +80,17 @@ def run_rl_rollout(
 
 def run_policy_with_isolated_view(policy_env: SessionLink) -> None:
     """Run a policy with the observation and action methods of a SessionLink."""
-    obs_list = policy_env.get_obs()
+    obs_list = policy_env.get_obs()["observations"]
     print(
         f"[Policy] SessionLink num_envs={policy_env.num_envs} "
         f"tasks={policy_env.task_names} initial_obs={len(obs_list)}"
     )
 
     while not policy_env.is_done:
-        res = policy_env.step(hold_all(policy_env, obs_list))
+        res = policy_env.take_action(hold_all(policy_env, obs_list))
         assert "rewards" not in res, "exam links must never leak rewards"
         assert "reward_breakdown" not in res, "exam links must never leak reward_breakdown"
-        obs_list = policy_env.observe()["observations"]
+        obs_list = policy_env.get_obs()["observations"]
 
     print(f"[Policy] finished episode loop, final step_counts={policy_env.step_counts}")
 

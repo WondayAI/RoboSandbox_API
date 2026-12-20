@@ -53,7 +53,7 @@ class DemoSourceRobotEnv(BaseEnv):
             "supports_independent_reset": True,
             "supports_action_chunk": True,
             "supports_cancel_chunk": True,
-            "supports_observe": True,
+            "supports_get_obs": True,
             "supported_reward_modes": ["progress_delta", "progress", "sparse"],
             "supported_image_encodings": ["raw", "jpeg"],
         }
@@ -200,7 +200,7 @@ class DemoSourceRobotEnv(BaseEnv):
             "observations": subset,
         }
 
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         n = len(self._task_names)
@@ -222,7 +222,7 @@ class DemoSourceRobotEnv(BaseEnv):
             "dones": list(self._dones),
         }
 
-    def _on_step_chunk(
+    def _on_take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
@@ -253,14 +253,14 @@ class DemoSourceRobotEnv(BaseEnv):
                     for i in range(n)
                 ):
                     break
-                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id)
             finally:
                 self._clear_cancel_boundary()
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
         last_res["cancelled"] = cancelled
         return last_res
 
-    def _on_observe(
+    def _on_get_obs(
         self,
         session_id: str,
         *,

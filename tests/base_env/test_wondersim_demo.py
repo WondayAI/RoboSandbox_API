@@ -65,7 +65,7 @@ async def test_check_and_run_on_authenticated_service(tmp_path, monkeypatch, cap
             with (
                 patch.object(env, "_on_create_session", wraps=env._on_create_session) as create,
                 patch.object(env, "_on_reset", wraps=env._on_reset) as reset,
-                patch.object(env, "_on_step", wraps=env._on_step) as step,
+                patch.object(env, "_on_take_action", wraps=env._on_take_action) as take_action,
             ):
                 monkeypatch.setattr(sys, "argv", ["wondersim.py"])
                 await asyncio.to_thread(wondersim.main)
@@ -77,7 +77,7 @@ async def test_check_and_run_on_authenticated_service(tmp_path, monkeypatch, cap
                 assert params["num_envs"] == 1
                 assert params["env_cfg_type"] == "pi_x5_mobile"
                 assert reset.call_args.args[1]["seeds"] == [42]
-                sent = [call.args[1][0] for call in step.call_args_list]
+                sent = [call.args[1][0] for call in take_action.call_args_list]
                 assert len(sent) == len(TRACE["actions"])
                 for action, recorded in zip(sent, TRACE["actions"]):
                     _assert_replayed(action, recorded)
@@ -169,8 +169,8 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
         env.capabilities.return_value = {"task_ids": [TRACE["task_name"]]}
         env.describe_task.return_value = SAMPLE_SPEC
         env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
-        env.observe.return_value = {"observations": [{"state": HOLD_STATE}]}
-        env.step.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
+        env.get_obs.return_value = {"observations": [{"state": HOLD_STATE}]}
+        env.take_action.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
         env.finish.return_value = {"scores": [0.25], "goal_success": [False], "step_counts": [1]}
         with pytest.raises(SystemExit) as result:
             wondersim.main()
@@ -181,8 +181,8 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
     assert robot == env.create_session.call_args.kwargs["env_cfg_type"] == "pi_x5_mobile"
     assert cfg.volumes[str(tmp_path)] == "/opt/wondersim/builtin_shared_assets/Robots:ro"
     assert cfg.tmpfs_size == "8g"
-    env.step.assert_called_once()
-    (sent,) = env.step.call_args.args[0]
+    env.take_action.assert_called_once()
+    (sent,) = env.take_action.call_args.args[0]
     _assert_replayed(sent, TRACE["actions"][0])
     env.close_session.assert_called_once()
 
@@ -195,12 +195,12 @@ def test_cleanup_only_after_session_creation():
     env.close_session.assert_not_called()
 
     env.create_session.side_effect = None
-    env.observe.return_value = {"observations": [{"state": "initial"}]}
-    env.step.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
+    env.get_obs.return_value = {"observations": [{"state": "initial"}]}
+    env.take_action.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
     policy = Mock(return_value={"right_ee": {"joint_state": [1.0]}})
     with pytest.raises(SandboxError, match="simulation timeout"):
         wondersim.run_episode(env, TRACE, policy=policy)
     policy.assert_called_once_with({"state": "initial"})
-    env.step.assert_called_once_with([policy.return_value])
+    env.take_action.assert_called_once_with([policy.return_value])
     env.finish.assert_not_called()
     env.close_session.assert_called_once()

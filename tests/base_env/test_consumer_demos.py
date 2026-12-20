@@ -78,8 +78,8 @@ def test_robot_harness_tools_over_exam_view() -> None:
         assert "depth" not in desc.data["observation_signature"]
         assert "segmentation" not in desc.data["observation_signature"]
 
-        # 2) observe (produces lossless BMP RGB frames, no rewards)
-        obs = tools.execute("observe")
+        # 2) get_obs (produces lossless BMP RGB frames, no rewards)
+        obs = tools.execute("get_obs")
         assert obs.ok is True
         assert len(obs.images) == 1
         assert obs.images[0][:2] == b"BM"
@@ -135,7 +135,7 @@ async def test_run_turn_runs_the_whole_agent_loop_using_only_link_input() -> Non
             assert ctx.task_name == "cover_blocks"
             assert ctx.instruction == view.instructions[1] == "Execute cover_blocks"
             assert [spec.name for spec in ctx.tools.declarations()] == [
-                "describe_robot", "observe", "act", "finish",
+                "describe_robot", "get_obs", "act", "finish",
             ]
             result = await harness.run_turn(ctx)
             assert [t.turn_idx for t in result.turns] == [0, 1, 2, 3]
@@ -143,10 +143,10 @@ async def test_run_turn_runs_the_whole_agent_loop_using_only_link_input() -> Non
             assert ctx.instruction in prompts[0][1].text
             assert prompts[1][-2].sampled_token_ids == result.turns[0].generation.output_token_ids
             assert prompts[1][-1].tool_name == "describe_robot"
-            assert prompts[2][-1].tool_name == "observe" and prompts[2][-1].images
+            assert prompts[2][-1].tool_name == "get_obs" and prompts[2][-1].images
             assert prompts[3][-1].tool_name == "act"
             assert [call["tool"] for call in result.tool_trace] == [
-                "describe_robot", "observe", "act", "finish",
+                "describe_robot", "get_obs", "act", "finish",
             ]
             assert result.stop_reason == "agent_finish"
             assert result.step_rewards == []
@@ -174,7 +174,7 @@ async def test_harness_reuses_model_with_independent_task_histories():
                 result = await harness.run_turn(ctx)
             assert result.task_name == task
             assert [entry["tool"] for entry in result.tool_trace] == [
-                "describe_robot", "observe", "act", "finish",
+                "describe_robot", "get_obs", "act", "finish",
             ]
             assert env.finish()["step_counts"] == [1]
             env.close_session()
@@ -187,7 +187,7 @@ async def test_run_turn_handles_a_missing_call_and_stops_dispatch_at_finish():
                 return "Inspect the scene."
             assert turn_idx == 1 and "No <tool_call>" in messages[-1].text
             return (
-                '<tool_call>{"name": "observe", "arguments": {}}</tool_call>'
+                '<tool_call>{"name": "get_obs", "arguments": {}}</tool_call>'
                 '<tool_call>{"name": "finish", "arguments": {"status": "failed"}}</tool_call>'
                 '<tool_call>{"name": "act", "arguments": {}}</tool_call>'
             )
@@ -200,7 +200,7 @@ async def test_run_turn_handles_a_missing_call_and_stops_dispatch_at_finish():
             result = await harness.run_turn(build_context(view))
             assert len(result.turns) == 2
             assert result.turns[0].tool_outputs == ()
-            assert [event["tool"] for event in result.tool_trace] == ["observe", "finish"]
+            assert [event["tool"] for event in result.tool_trace] == ["get_obs", "finish"]
             assert result.finish_status == "failed"
         assert env.finish()["step_counts"] == [0]
 
@@ -212,7 +212,7 @@ async def test_run_turn_stops_at_turn_or_environment_limit(limit, reason, steps)
         env.reset()
         harness = Harness(MockReActModel(), max_turns=limit)
         ctx = build_context(env)
-        assert ctx.instruction == env.observe()["observations"][0]["instruction"]
+        assert ctx.instruction == env.get_obs()["observations"][0]["instruction"]
         result = await harness.run_turn(ctx)
         assert result.stop_reason == reason
         assert not result.agent_finished
@@ -258,13 +258,13 @@ def test_infer_demo_closed_book_eval_end_to_end() -> None:
                 max_turns=6,
             )
         )
-        assert report["isolation_verified"]["observe_reward_free"] is True
+        assert report["isolation_verified"]["get_obs_reward_free"] is True
         assert "score" in report["isolation_verified"]["blocked_apis"]
         assert "finish" in report["isolation_verified"]["blocked_apis"]
         assert report["harness"]["agent_finished"] is True
         assert report["harness"]["stop_reason"] == "agent_finish"
         tool_names = [t["tool"] for t in report["harness"]["tool_trace"]]
-        assert tool_names == ["describe_robot", "observe", "act", "act", "finish"]
+        assert tool_names == ["describe_robot", "get_obs", "act", "act", "finish"]
         assert report["harness"]["step_count"] == 2
         assert "score" in report["examiner_evaluation"]
 
@@ -370,7 +370,7 @@ def test_wire_builtin_numpy_codec_roundtrip_and_blocks_pickle_object() -> None:
     non_contig = rgb[:, ::-1, :]
     scalar = np.float32(3.25)
     frame = RpcFrame(
-        message_type="step_result",
+        message_type="take_action_result",
         request_id="req-1",
         payload={
             "rgb": rgb,
@@ -391,7 +391,7 @@ def test_wire_builtin_numpy_codec_roundtrip_and_blocks_pickle_object() -> None:
     # Crafted object-dtype wire payload (msgpack_numpy pickle path) must be rejected.
     malicious = msgpack.packb(
         {
-            "message_type": "step",
+            "message_type": "take_action",
             "message_id": "req-bad",
             "payload": {
                 "evil": {
@@ -441,9 +441,9 @@ def test_robot_harness_act_empty_args_marks_noop_hold() -> None:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True, max_steps=5, force=True)
         env.reset(seeds=[7])
         tools = RoboSandboxAdapter(env)
-        with patch.object(env, "observe", wraps=env.observe) as observe:
+        with patch.object(env, "get_obs", wraps=env.get_obs) as get_obs:
             out = tools.act()
-            observe.assert_called_once_with()
+            get_obs.assert_called_once_with()
         assert out.ok is True
         assert out.data.get("noop_hold") is True
         assert "held its current pose" in out.data.get("note", "")
@@ -529,15 +529,15 @@ def test_replay_uses_same_robot_for_docker_and_session(
     with patch("robosandbox_api.open_docker") as launch:
         env = launch.return_value.__enter__.return_value
         env.action_spec = sample["metadata"]["action_spec"]
-        env.observe.return_value = {"observations": [{"state": state}]}
+        env.get_obs.return_value = {"observations": [{"state": state}]}
         env.score.side_effect = [
             {"scores": [0.0], "goal_success": [False]},
             {"scores": [1.0], "goal_success": [True]},
         ]
-        env.step.return_value = {"step_counts": [1], "executed": [True], "dones": [True]}
+        env.take_action.return_value = {"step_counts": [1], "executed": [True], "dones": [True]}
         env.finish.return_value = {"scores": [1.0], "goal_success": [True], "step_counts": [1]}
         replay.main()
-        env.observe.assert_called_once_with()
+        env.get_obs.assert_called_once_with()
 
     startup_args = launch.call_args.args[0].extra_args
     assert startup_args[startup_args.index("--env_cfg_type") + 1] == expected

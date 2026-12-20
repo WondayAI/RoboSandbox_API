@@ -57,17 +57,17 @@ def verify_closed_book_isolation(policy_view: SessionLink) -> dict[str, Any]:
             hidden_attrs.append(internal)
 
     try:
-        snap = policy_view.observe(env_ids=[0])
+        snap = policy_view.get_obs(env_ids=[0])
     except SandboxError as exc:
         if exc.code != ErrorCode.UNSUPPORTED_OPERATION:
             raise
         snap = None
     if snap is not None and ("rewards" in snap or "reward_breakdown" in snap):
-        raise AssertionError("SessionLink.observe() leaked reward fields!")
+        raise AssertionError("SessionLink.get_obs() leaked reward fields!")
     return {
         "blocked_apis": blocked_apis,
         "hidden_attrs": hidden_attrs,
-        "observe_reward_free": True if snap is not None else None,
+        "get_obs_reward_free": True if snap is not None else None,
     }
 
 

@@ -40,7 +40,7 @@ from ..data_format import (
     iter_fields,
 )
 
-OPERATIONS = frozenset({"observe", "step", "step_chunk", "cancel_chunk"})
+OPERATIONS = frozenset({"get_obs", "take_action", "take_action_chunk", "cancel_chunk"})
 
 _FRAME_KEYS = frozenset({"data_format_version", "instruction"})
 _CAMERA_FIELDS = CAMERA_FIELDS - DEPTH_FIELDS - CALIBRATION_FIELDS

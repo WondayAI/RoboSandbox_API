@@ -45,7 +45,7 @@ class RobotHarnessTools(ABC):
     def describe_robot(self) -> ToolOutput: ...
 
     @abstractmethod
-    def observe(self, *, cameras: Sequence[str] | None = None) -> ToolOutput: ...
+    def get_obs(self, *, cameras: Sequence[str] | None = None) -> ToolOutput: ...
 
     @abstractmethod
     def act(
@@ -76,7 +76,7 @@ class RobotHarnessTools(ABC):
                 },
             ),
             ToolSpec(
-                name="observe",
+                name="get_obs",
                 description=(
                     "Capture the latest RGB camera views and proprioceptive robot state from "
                     "the environment."
@@ -170,8 +170,8 @@ class RobotHarnessTools(ABC):
         args = dict(arguments or {})
         if name == "describe_robot":
             out = self.describe_robot()
-        elif name == "observe":
-            out = self.observe(cameras=args.get("cameras"))
+        elif name == "get_obs":
+            out = self.get_obs(cameras=args.get("cameras"))
         elif name == "act":
             out = self.act(
                 action=args.get("action"),
@@ -190,7 +190,7 @@ class RobotHarnessTools(ABC):
                 data={
                     "error": (
                         f"Unknown tool {name!r}. Available tools: "
-                        "describe_robot, observe, act, finish."
+                        "describe_robot, get_obs, act, finish."
                     )
                 },
             )

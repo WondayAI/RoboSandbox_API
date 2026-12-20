@@ -17,8 +17,8 @@ if __name__ == "__main__":
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=1)
         try:
             env.reset(seeds=[42])
-            obs = env.observe()["observations"][0]
-            env.step([hold_action(obs, env.action_spec)])
+            obs = env.get_obs()["observations"][0]
+            env.take_action([hold_action(obs, env.action_spec)])
             print("Scores", env.finish()["scores"])
         finally:
             env.close_session()

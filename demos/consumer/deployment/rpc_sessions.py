@@ -49,8 +49,8 @@ async def run_async_rl_sample(
             force=True,
         )
         await env.reset(seeds=[201, 202])
-        initial = await env.observe()
-        res = await env.step(hold_all(env, initial["observations"]))
+        initial = await env.get_obs()
+        res = await env.take_action(hold_all(env, initial["observations"]))
         cam_name, cam = next(iter((initial["observations"][0].get("vision") or {}).items()))
         img = cam["color"]
         print(

@@ -13,9 +13,9 @@ The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines
 | [`get_doc()`](#get_doc) | `_on_get_doc` | `str` |
 | [`create_session()`](#create_session) | **Required** · `_on_create_session` | `CreateSessionResult` |
 | [`reset()`](#reset) | **Required** · `_on_reset` | `ResetResult` |
-| [`step()`](#step) | **Required** · `_on_step` | `StepResult` |
-| [`step_chunk()`](#step_chunk) | `_on_step_chunk` | `StepChunkResult` |
-| [`observe()`](#observe) | `_on_observe` | `ObserveResult` |
+| [`take_action()`](#take_action) | **Required** · `_on_take_action` | `TakeActionResult` |
+| [`take_action_chunk()`](#take_action_chunk) | `_on_take_action_chunk` | `TakeActionChunkResult` |
+| [`get_obs()`](#get_obs) | `_on_get_obs` | `GetObsResult` |
 | [`cancel_chunk()`](#cancel_chunk) | Built in · check [`is_cancel_requested()`](#is_cancel_requested) | `CancelChunkResult` |
 | [`score()`](#score) | **Required** · `_on_score` | `ScoreResult` |
 | [`finish()`](#finish) | `_on_finish` delegates to `_on_score` by default | `FinishResult` |
@@ -32,9 +32,9 @@ health() / capabilities() / describe_task()      inspect before reserving slots
 get_doc() / get_robot_description()              read the formats, calls and robot
 create_session()                                 reserve slots
     reset()                                      start a batch
-    observe()                                    read the initial frames
-        step() / step_chunk()                    advance the robots
-        observe() / score()                      inspect without advancing
+    get_obs()                                    read the initial frames
+        take_action() / take_action_chunk()                    advance the robots
+        get_obs() / score()                      inspect without advancing
     finish() or abort()                          end the batch
     reset() …                                    optionally reuse the session
 close_session()                                  release the slots
@@ -49,7 +49,7 @@ A **session** reserves slots. A **slot** runs one copy of a task. An **episode**
 | `batch_id: str` | `score()` or the RPC client’s `batch_id` | Pass it to guard against acting on a different batch. Omit it to use the current batch. A partial reset can reuse it. |
 | `episode_id: str` | `reset()` | Identifies this reset, even when the batch ID is reused. Every reset invalidates previous session links. Public `BaseEnv` methods take no `episode_id` argument. |
 
-**Reading the signatures.** The signatures omit `self`. Parameters after `*` are keyword-only. In hooks, `session_id` is the resolved string and `batch_id` is a string when a batch is active. Hooks return ordinary dictionaries unless specified otherwise. The [Python result types](../src/robosandbox_api/base_env/types.py) use `TypedDict`. Every field of `CreateSessionResult`, `ResetResult`, `ObserveResult`, `StepResult`, `StepChunkResult` and `ScoreResult` is required. The tables distinguish Provider fields from values supplied by `BaseEnv`. Check optional keys with `.get()`.
+**Reading the signatures.** The signatures omit `self`. Parameters after `*` are keyword-only. In hooks, `session_id` is the resolved string and `batch_id` is a string when a batch is active. Hooks return ordinary dictionaries unless specified otherwise. The [Python result types](../src/robosandbox_api/base_env/types.py) use `TypedDict`. Every field of `CreateSessionResult`, `ResetResult`, `GetObsResult`, `TakeActionResult`, `TakeActionChunkResult` and `ScoreResult` is required. The tables distinguish Provider fields from values supplied by `BaseEnv`. Check optional keys with `.get()`.
 
 This reference describes the full environment. [Candidate access](#candidate-access) exposes a smaller set of operations and fields. The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) also defines the client interface for RPC and Docker. Hook behavior here refers to local `BaseEnv`.
 
@@ -59,10 +59,10 @@ Let `N` be the number of slots, `M` the number selected by a reset or observatio
 
 | Value | Indexing | Example |
 | --- | --- | --- |
-| `step(actions)` | `actions[slot]` | `[a, b]` sends one action to each of two slots. |
-| `step_chunk(action_chunks)` | `action_chunks[slot][time]` | `[[a0, a1, a2], [b0, b1, b2]]` sends three steps to each slot. |
+| `take_action(actions)` | `actions[slot]` | `[a, b]` sends one action to each of two slots. |
+| `take_action_chunk(action_chunks)` | `action_chunks[slot][time]` | `[[a0, a1, a2], [b0, b1, b2]]` sends three steps to each slot. |
 | `reset(env_ids=[2, 0])` | `max_steps_per_env[position]`, `seeds[position]` when available | Slot 2 followed by slot 0. |
-| `observe(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `step` still uses all `N` slots in session order. |
+| `get_obs(env_ids=[2, 0])` | `observations[position]` | The first entry is slot 2 and the second is slot 0. A subsequent `take_action` still uses all `N` slots in session order. |
 
 Even with one slot, keep the outer list. In `[{"arm": {"joint_state": [0.01]}}]` the outer list selects the slot, the dictionary maps the part `arm` to its field `joint_state` and the inner list holds that field's values. See the [two-slot example](#two-slot-example) for a partial reset.
 
@@ -93,7 +93,7 @@ Takes no arguments. The default hook reports the local environment's state. An a
 capabilities() -> Capabilities
 ```
 
-Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "3.0", "task_ids": ["reach_target"], "max_slots": 1, "supports_observe": True}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_action_chunk", False)` to check a feature.
+Takes no arguments. Implement this method directly. The [slider](../demos/provider/reach_target.py) returns `{"api_version": "3.0", "task_ids": ["reach_target"], "max_slots": 1, "supports_get_obs": True}`. Advertise only features the adapter can honor. Consumers can use `caps.get("supports_action_chunk", False)` to check a feature.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ Takes no arguments. Implement this method directly. The [slider](../demos/provid
 | `reset_mode` | `str` | Provider description of reset behavior. |
 | `supports_heterogeneous_tasks`, `supports_independent_reset`, `supports_auto_reset` | `bool` each | Mix tasks, reset selected slots or start a new attempt automatically. |
 | `supports_partial_score` | `bool` | The benchmark can report partial credit. |
-| `supports_action_chunk`, `supports_cancel_chunk`, `supports_observe` | `bool` each | Execute sequences, interrupt them or read a live snapshot. |
+| `supports_action_chunk`, `supports_cancel_chunk`, `supports_get_obs` | `bool` each | Execute sequences, interrupt them or read a live snapshot. |
 | `supports_depth`, `supports_camera_meta` | `bool` each | Support for depth and camera calibration capture. |
 | `supports_video_recording`, `supports_seed_layout` | `bool` each | Recording and seed/layout selection at reset. |
 | `supported_reward_modes` | `list[str]` | Supported subset of `"progress_delta"`, `"progress"` and `"sparse"`, in default preference order. |
@@ -163,7 +163,7 @@ Observations, actions and specs follow **Robot Data Format v2.0** (`DATA_FORMAT_
 
 ### Observation
 
-`observe()` returns `observations: list[Observation]`. One slider observation after its first move is `{"data_format_version": "v2.0", "time": {"timestamp_ns": …}, "state": {"arm": {"joint_state": [0.01]}}}`.
+`get_obs()` returns `observations: list[Observation]`. One slider observation after its first move is `{"data_format_version": "v2.0", "time": {"timestamp_ns": …}, "state": {"arm": {"joint_state": [0.01]}}}`.
 
 | `Observation` field | Type | Meaning |
 | --- | --- | --- |
@@ -227,7 +227,7 @@ The slider takes one `arm/joint_state` value in meters (`mode="delta"`), such as
 
 ### Candidate access
 
-The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` copies the initial frames. Use `observe()` for a current snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
+The tables on this page describe the full environment controlled by the examiner. A candidate joins an existing fixed-length episode through [`exam_view` or `link_session`](session-access.md). On the link, `get_obs()` reads the current visible snapshot. `get_doc()` and `get_robot_description(slot=0)` describe what the link can see.
 
 - **Providers** declare `robot_spec.is_mobile` and each state field's `frame` and `source`. A slot that does not declare `is_mobile` counts as mobile once its specs or frames contain a `base` part. Mark readings derived from simulation truth with `source="ground_truth"` or `privileged=True`, and put simulator-only data under `privileged_info` or `extensions`.
 - **Examiners** select cameras through the benchmark configuration. Depth and calibration must be available on the robot, collected by the session and granted to the candidate.
@@ -363,22 +363,22 @@ All four fields are required. For a partial reset, lists follow the order of the
 | `max_steps_per_env` | `list[int]` | Effective limits for the reset slots. A Provider override applies to this attempt. Otherwise the session limits apply. |
 | `seeds` | `list[int]` | Seeds reported by the Provider in slot order, or an empty list when no seeds are reported. |
 
-The Provider supplies the initial frames to the internal snapshot. Read them with `observe()`. For example, the slider starts at zero.
+The Provider supplies the initial frames to the internal snapshot. Read them with `get_obs()`. For example, the slider starts at zero.
 
 ```python
 result = env.reset(max_steps=3)
 assert result["max_steps_per_env"] == [3]
-obs = env.observe()["observations"][0]
+obs = env.get_obs()["observations"][0]
 assert obs["state"]["arm"]["joint_state"] == [0.0]
 ```
 
-### `step()`
+### `take_action()`
 
 ```text
-step(actions: Any, *, session_id: str | None = None,
-     batch_id: str | None = None) -> StepResult
+take_action(actions: Any, *, session_id: str | None = None,
+     batch_id: str | None = None) -> TakeActionResult
 
-_on_step(session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]
+_on_take_action(session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]
 ```
 
 Requires an active batch. Pass a list of `N` [actions](#actions), one per slot. `BaseEnv` forwards `actions` unchanged. Each action maps parts to fields, as declared by that slot's `action_spec`. RoboTwin expects a one-element outer list.
@@ -386,9 +386,9 @@ Requires an active batch. Pass a list of `N` [actions](#actions), one per slot. 
 After a reset, the first slider move returns three required lists in session slot order.
 
 ```python
-result = env.step([{"arm": {"joint_state": [0.01]}}])
+result = env.take_action([{"arm": {"joint_state": [0.01]}}])
 assert result == {"step_counts": [1], "dones": [False], "executed": [True]}
-obs = env.observe()["observations"][0]
+obs = env.get_obs()["observations"][0]
 ```
 
 | Field | Type | Meaning |
@@ -397,21 +397,21 @@ obs = env.observe()["observations"][0]
 | `dones` | `list[bool]` | Whether the slot has stopped after this call. |
 | `executed` | `list[bool]` | Whether the slot ran its action on this call, including a hold command. |
 
-An action that ends the episode has `executed=True` and `done=True`. A previously stopped slot skipped by the adapter has `executed=False` and `done=True`. Invalid actions can raise `SandboxError`. Read fresh frames with `observe()` and episode scores with `score()` or `finish()`.
+An action that ends the episode has `executed=True` and `done=True`. A previously stopped slot skipped by the adapter has `executed=False` and `done=True`. Invalid actions can raise `SandboxError`. Read fresh frames with `get_obs()` and episode scores with `score()` or `finish()`.
 
-The [Provider hook](provider-guide.md#reset-and-step) can supply frames for the internal snapshot. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
+The [Provider hook](provider-guide.md#reset-and-take-action) can supply frames for the internal snapshot. Validate the slot count, then each active slot's action with `check_action` and your bounds before moving the robot. For a finished slot, follow the adapter's rules for placeholders such as `None`.
 
-### `step_chunk()`
+### `take_action_chunk()`
 
 ```text
-step_chunk(action_chunks: Any, *, session_id: str | None = None,
-           batch_id: str | None = None) -> StepChunkResult
+take_action_chunk(action_chunks: Any, *, session_id: str | None = None,
+           batch_id: str | None = None) -> TakeActionChunkResult
 
-_on_step_chunk(session_id: str, action_chunks: Any, *,
+_on_take_action_chunk(session_id: str, action_chunks: Any, *,
                batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.step_chunk([[a, b, c]])`.
+Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`.
 
 All four fields are required. The lists follow session slot order.
 
@@ -422,15 +422,15 @@ All four fields are required. The lists follow session slot order.
 | `executed_steps` | `list[int]` | Actions each slot ran during this call. A slot that was already done runs zero actions. |
 | `cancelled` | `bool` | `True` if a cancellation request stopped the chunk. Finishing early on its own leaves this `False`. |
 
-Read current frames with `observe()`. The Provider hook can supply the last frames for the internal snapshot. If the hook omits `cancelled`, `BaseEnv` supplies `False`.
+Read current frames with `get_obs()`. The Provider hook can supply the last frames for the internal snapshot. If the hook omits `cancelled`, `BaseEnv` supplies `False`.
 
-### `observe()`
+### `get_obs()`
 
 ```text
-observe(*, env_ids: Sequence[int] | None = None, session_id: str | None = None,
-        batch_id: str | None = None) -> ObserveResult
+get_obs(*, env_ids: Sequence[int] | None = None, session_id: str | None = None,
+        batch_id: str | None = None) -> GetObsResult
 
-_on_observe(session_id: str, *, batch_id: str | None = None,
+_on_get_obs(session_id: str, *, batch_id: str | None = None,
             env_ids: list[int] | None = None) -> dict[str, Any] | None
 ```
 
@@ -444,7 +444,7 @@ Local environments, RPC clients and session links return exactly three required 
 | `step_counts` | `list[int]` | Control steps since each slot's last reset. |
 | `dones` | `list[bool]` | Whether each slot has stopped as of the same snapshot. |
 
-`observe()` can run during `step()` or `step_chunk()`. Providers should publish a consistent snapshot of the latest completed step. `BaseEnv` checks the episode again after the read and raises `STALE_EPISODE` if it changed.
+`get_obs()` can run during `take_action()` or `take_action_chunk()`. Providers should publish a consistent snapshot of the latest completed step. `BaseEnv` checks the episode again after the read and raises `STALE_EPISODE` if it changed.
 
 ### `cancel_chunk()`
 
@@ -456,7 +456,7 @@ cancel_chunk(*, env_ids: Sequence[int] | None = None,
 
 From another thread, request that the selected slots stop at the next step boundary. Omit `env_ids` to cancel every slot in the active chunk. Requires an active batch. Check `supports_cancel_chunk` for cooperative cancellation. This operation keeps the batch open and has no Provider hook.
 
-The return value contains only the `ok` flag. It acknowledges that the cancellation signal was accepted. Check the original `step_chunk()` result for `executed_steps` and `cancelled` to learn what actually ran.
+The return value contains only the `ok` flag. It acknowledges that the cancellation signal was accepted. Check the original `take_action_chunk()` result for `executed_steps` and `cancelled` to learn what actually ran.
 
 ### `is_cancel_requested()`
 
@@ -464,7 +464,7 @@ The return value contains only the `ok` flag. It acknowledges that the cancellat
 is_cancel_requested(env_id: int | None = None) -> bool
 ```
 
-**Provider helper.** Call `self.is_cancel_requested(slot)` for each slot between steps. A request with no `env_ids` applies to every slot. Skip selected slots while allowing other slots to continue, stop when no runnable slots remain, set `cancelled=True`, and return the actual counts and done flags. `BaseEnv` clears the signal on entry to and exit from `step_chunk`. Calling `cancel_chunk()` before a future chunk cannot pre-cancel it.
+**Provider helper.** Call `self.is_cancel_requested(slot)` for each slot between steps. A request with no `env_ids` applies to every slot. Skip selected slots while allowing other slots to continue, stop when no runnable slots remain, set `cancelled=True`, and return the actual counts and done flags. `BaseEnv` clears the signal on entry to and exit from `take_action_chunk`. Calling `cancel_chunk()` before a future chunk cannot pre-cancel it.
 
 ### Two-slot example
 
@@ -480,10 +480,10 @@ with open_source(DemoSourceRobotEnv) as env:
         start = env.reset()
         holds = [
             hold_action(obs, spec["metadata"]["action_spec"])
-            for spec, obs in zip(env.task_specs, env.observe()["observations"])
+            for spec, obs in zip(env.task_specs, env.get_obs()["observations"])
         ]
 
-        result = env.step_chunk([[a, a, a] for a in holds])
+        result = env.take_action_chunk([[a, a, a] for a in holds])
         assert result == {
             "step_counts": [3, 3],
             "dones": [False, False],
@@ -494,7 +494,7 @@ with open_source(DemoSourceRobotEnv) as env:
         partial = env.reset(env_ids=[1])
         assert partial["is_partial"] and partial["max_steps_per_env"] == [4]
         assert partial["episode_id"] != start["episode_id"]
-        assert env.observe(env_ids=[1, 0])["step_counts"] == [0, 3]
+        assert env.get_obs(env_ids=[1, 0])["step_counts"] == [0, 3]
         print(env.finish()["scores"])  # [0.75, 0.0] in session order
     finally:
         env.close_session()
@@ -776,7 +776,7 @@ Cameras are named `cam_head`, `cam_chest`, `cam_top`, `cam_third_view` and `cam_
 
 ### Choose a robot type
 
-The outer list in [`step([action])`](#step) selects slots. Each action holds the fields of the slot's `action_spec`.
+The outer list in [`take_action([action])`](#take_action) selects slots. Each action holds the fields of the slot's `action_spec`.
 
 | Robot | Typical state | Typical actions |
 | --- | --- | --- |
@@ -830,7 +830,7 @@ metadata = {
 assert action_dim(metadata["action_spec"]) == 7
 ```
 
-Return this dictionary as `metadata` from [`describe_task()`](#describe_task) for `action_type="joint"`. In `_on_step`, call `check_action(actions[i], action_spec)` and expand the opening into two calibrated finger targets. The format describes the action. The Provider implements the conversion.
+Return this dictionary as `metadata` from [`describe_task()`](#describe_task) for `action_type="joint"`. In `_on_take_action`, call `check_action(actions[i], action_spec)` and expand the opening into two calibrated finger targets. The format describes the action. The Provider implements the conversion.
 
 ### Dual-arm replay example
 
@@ -853,7 +853,7 @@ with open_source(DemoSourceRobotEnv) as env:
             part: {"joint_state": openings.get(part) or [targets[n] for n in fields["joint_state"]["names"]]}
             for part, fields in env.action_spec.items()
         }
-        result = env.step([action])
+        result = env.take_action([action])
         print(result["step_counts"])  # [1]
         env.finish()
     finally:

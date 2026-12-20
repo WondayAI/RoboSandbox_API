@@ -43,7 +43,7 @@ python demos/consumer/first_episode.py --hold
 
 ## Consumers
 
-**You choose the action.** Open [first_episode.py](consumer/first_episode.py) and look at `policy(state)`. It reads the current position and the target. The loop sends the move with `env.step()` and reads the next position.
+**You choose the action.** Open [first_episode.py](consumer/first_episode.py) and look at `policy(state)`. It reads the current position and the target. The loop sends the move with `env.take_action()` and reads the next position.
 
 | I want to… | Start here |
 | --- | --- |
@@ -57,7 +57,7 @@ python demos/consumer/first_episode.py --hold
 
 ## Providers
 
-**You decide what the action does and how to score it.** Open [reach_target.py](provider/reach_target.py) beside the consumer script. `_on_step` moves the slider and `_on_score` reports whether it reached the target.
+**You decide what the action does and how to score it.** Open [reach_target.py](provider/reach_target.py) beside the consumer script. `_on_take_action` moves the slider and `_on_score` reports whether it reached the target.
 
 | I want to… | Start here |
 | --- | --- |

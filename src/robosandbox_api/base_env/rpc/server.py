@@ -84,7 +84,7 @@ _PRE_AUTH_METHODS = frozenset(
 class SimEnvHandler(Protocol):
     """Low-level backend handler contract for multi-session simulator servers.
 
-    ``observe``, ``cancel_chunk``, ``get_doc(task_name, env_cfg_type,
+    ``get_obs``, ``cancel_chunk``, ``get_doc(task_name, env_cfg_type,
     action_type)`` and ``get_robot_description(env_cfg_type)`` are optional.
     Without the last two, the server derives both from ``describe_task``.
     """
@@ -101,8 +101,8 @@ class SimEnvHandler(Protocol):
     def create_session(self, params: dict[str, Any]) -> dict[str, Any]: ...
     def close_session(self, session_id: str) -> dict[str, Any]: ...
     def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]: ...
-    def step(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]: ...
-    def step_chunk(
+    def take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]: ...
+    def take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
@@ -191,28 +191,28 @@ class _SandboxEnvHandlerAdapter:
         kwargs = {k: v for k, v in params.items() if k in known}
         return self._env.reset(session_id=session_id, **kwargs)
 
-    def step(
+    def take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
-        return self._env.step(actions, session_id=session_id, batch_id=batch_id)
+        return self._env.take_action(actions, session_id=session_id, batch_id=batch_id)
 
-    def step_chunk(
+    def take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
         *,
         batch_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._env.step_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
+        return self._env.take_action_chunk(action_chunks, session_id=session_id, batch_id=batch_id)
 
-    def observe(
+    def get_obs(
         self,
         session_id: str,
         *,
         batch_id: str | None = None,
         env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        return self._env.observe(
+        return self._env.get_obs(
             env_ids=env_ids, session_id=session_id, batch_id=batch_id
         )
 
@@ -925,7 +925,7 @@ class RpcEnvServer:
         return normalize_task_spec(spec) if self._source_state is None else dict(spec)
 
     def _format_frames(self, res: dict[str, Any]) -> dict[str, Any]:
-        """A handler's reset, step or observe result with its frames in the format."""
+        """A handler's reset, take_action or get_obs result with its frames in the format."""
         return normalize_frames(res) if self._source_state is None else res
 
     async def _handler_session_result(
@@ -1037,7 +1037,7 @@ class RpcEnvServer:
             caps = dict(self._handler.get_capabilities() or {})
             caps.setdefault("protocol_version", PROTOCOL_VERSION)
             caps.setdefault("server_instance_id", self.instance_id)
-            caps["supports_observe"] = True
+            caps["supports_get_obs"] = True
             caps.setdefault(
                 "supports_cancel_chunk", callable(getattr(self._handler, "cancel_chunk", None))
             )
@@ -1122,48 +1122,48 @@ class RpcEnvServer:
             reply.batch_id = state.require(res["episode_id"]).batch_id
             return reply
 
-        if mtype == MessageType.STEP.value:
+        if mtype == MessageType.TAKE_ACTION.value:
             sid = self._require_session_id(frame)
             if "actions" not in frame.payload:
-                raise SandboxError(ErrorCode.INVALID_ACTION, "step payload missing 'actions'")
+                raise SandboxError(ErrorCode.INVALID_ACTION, "take_action payload missing 'actions'")
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             episode = self._state(sid).require()
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             res = await self._call_sim(
-                self._handler.step, sid, frame.payload["actions"], batch_id=bid, session_id=sid
+                self._handler.take_action, sid, frame.payload["actions"], batch_id=bid, session_id=sid
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.step(self._format_frames(dict(res)))
-            reply = self._reply(frame, MessageType.STEP_RESULT.value, res)
+                res = episode.take_action(self._format_frames(dict(res)))
+            reply = self._reply(frame, MessageType.TAKE_ACTION_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
             return reply
 
-        if mtype == MessageType.STEP_CHUNK.value:
+        if mtype == MessageType.TAKE_ACTION_CHUNK.value:
             sid = self._require_session_id(frame)
             if "action_chunks" not in frame.payload:
-                raise SandboxError(ErrorCode.INVALID_ACTION, "step_chunk payload missing 'action_chunks'")
+                raise SandboxError(ErrorCode.INVALID_ACTION, "take_action_chunk payload missing 'action_chunks'")
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             episode = self._state(sid).require()
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             res = await self._call_sim(
-                self._handler.step_chunk, sid, frame.payload["action_chunks"], batch_id=bid, session_id=sid
+                self._handler.take_action_chunk, sid, frame.payload["action_chunks"], batch_id=bid, session_id=sid
             )
             self._touch_session(sid)
             if self._source_state is None:
-                res = episode.step_chunk(self._format_frames(dict(res)))
-            reply = self._reply(frame, MessageType.STEP_CHUNK_RESULT.value, res)
+                res = episode.take_action_chunk(self._format_frames(dict(res)))
+            reply = self._reply(frame, MessageType.TAKE_ACTION_CHUNK_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
             return reply
 
-        if mtype == MessageType.OBSERVE.value:
-            observe_fn = getattr(self._handler, "observe", None)
+        if mtype == MessageType.GET_OBS.value:
+            get_obs_fn = getattr(self._handler, "get_obs", None)
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
@@ -1174,17 +1174,17 @@ class RpcEnvServer:
             if bid is not None and bid != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             res = None
-            if callable(observe_fn):
-                if inspect.iscoroutinefunction(observe_fn):
-                    raw = await observe_fn(sid, batch_id=bid, env_ids=env_ids)
+            if callable(get_obs_fn):
+                if inspect.iscoroutinefunction(get_obs_fn):
+                    raw = await get_obs_fn(sid, batch_id=bid, env_ids=env_ids)
                 else:
-                    raw = await asyncio.to_thread(observe_fn, sid, batch_id=bid, env_ids=env_ids)
+                    raw = await asyncio.to_thread(get_obs_fn, sid, batch_id=bid, env_ids=env_ids)
                 res = self._format_frames(dict(raw))
             state.require(episode.generation)
             if res is None or self._source_state is None:
-                res = episode.observe(env_ids, res)
+                res = episode.get_obs(env_ids, res)
             self._touch_session(sid)
-            reply = self._reply(frame, MessageType.OBSERVE_RESULT.value, res)
+            reply = self._reply(frame, MessageType.GET_OBS_RESULT.value, res)
             reply.session_id = sid
             reply.batch_id = episode.batch_id
             return reply
@@ -1262,7 +1262,7 @@ class RpcEnvServer:
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             reason = str(frame.payload.get("reason", ""))
-            # Signal any in-flight step_chunk to stop at the next step boundary
+            # Signal any in-flight take_action_chunk to stop at the next step boundary
             # before waiting on _sim_lock for the abort mutation itself.
             cancel_fn = getattr(self._handler, "cancel_chunk", None)
             if callable(cancel_fn):
@@ -1385,8 +1385,8 @@ class RpcEnvServer:
                 check_token = self._pending_check.set(gate.check if gate else None)
                 try:
                     reply = await self._dispatch_frame(frame, connection=connection)
-                    if gate and reply is not None and frame.message_type != MessageType.HEALTH:
-                        ids = frame.payload.get("env_ids") if frame.message_type == MessageType.OBSERVE else None
+                    if gate and reply is not None and frame.message_type != MessageType.HEALTH.value:
+                        ids = frame.payload.get("env_ids") if frame.message_type == MessageType.GET_OBS.value else None
                         reply.payload = gate.project(reply.payload, env_ids=ids)
                 finally:
                     expected_episode.reset(token)

@@ -6,7 +6,12 @@ import threading
 
 from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.types import ObserveResult, StepChunkResult, StepResult, clone_data
+from ..base_env.types import (
+    GetObsResult,
+    TakeActionChunkResult,
+    TakeActionResult,
+    clone_data,
+)
 from ..data_format import robot_description
 from .grants import SessionAuth
 from .local import Local
@@ -69,7 +74,7 @@ class _Snapshot:
         with self._lock:
             return [i for i, done in enumerate(self._data["dones"]) if not done]
 
-    def get_obs(self, env_ids=None):
+    def initial_obs(self, env_ids=None):
         """Copy the initial frames without an RPC."""
         self._check_open()
         with self._lock:
@@ -112,14 +117,14 @@ class SessionLink(_Snapshot):
         self._check_open()
         return self._transport.call(method, payload)
 
-    def observe(self, env_ids=None) -> ObserveResult:
-        return self._call("observe", env_ids=env_ids)
+    def get_obs(self, env_ids=None) -> GetObsResult:
+        return self._call("get_obs", env_ids=env_ids)
 
-    def step(self, actions) -> StepResult:
-        return self._update(self._call("step", actions=actions))
+    def take_action(self, actions) -> TakeActionResult:
+        return self._update(self._call("take_action", actions=actions))
 
-    def step_chunk(self, action_chunks) -> StepChunkResult:
-        return self._update(self._call("step_chunk", action_chunks=action_chunks))
+    def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
+        return self._update(self._call("take_action_chunk", action_chunks=action_chunks))
 
     def cancel_chunk(self, env_ids=None):
         return self._call("cancel_chunk", env_ids=env_ids)
@@ -142,14 +147,14 @@ class AsyncSessionLink(_Snapshot):
         self._check_open()
         return await self._transport.call_async(method, payload)
 
-    async def observe(self, env_ids=None) -> ObserveResult:
-        return await self._call("observe", env_ids=env_ids)
+    async def get_obs(self, env_ids=None) -> GetObsResult:
+        return await self._call("get_obs", env_ids=env_ids)
 
-    async def step(self, actions) -> StepResult:
-        return self._update(await self._call("step", actions=actions))
+    async def take_action(self, actions) -> TakeActionResult:
+        return self._update(await self._call("take_action", actions=actions))
 
-    async def step_chunk(self, action_chunks) -> StepChunkResult:
-        return self._update(await self._call("step_chunk", action_chunks=action_chunks))
+    async def take_action_chunk(self, action_chunks) -> TakeActionChunkResult:
+        return self._update(await self._call("take_action_chunk", action_chunks=action_chunks))
 
     async def cancel_chunk(self, env_ids=None):
         return await self._call("cancel_chunk", env_ids=env_ids)

@@ -16,13 +16,13 @@ with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
     try:
         env.reset(seeds=[42])
-        obs = env.observe()["observations"][0]
+        obs = env.get_obs()["observations"][0]
         while True:
             action = hold_action(obs, env.action_spec)
-            result = env.step([action])
+            result = env.take_action([action])
             if all(result["dones"]):
                 break
-            obs = env.observe()["observations"][0]
+            obs = env.get_obs()["observations"][0]
         print(env.finish()["scores"])
     finally:
         env.close_session()
@@ -41,7 +41,7 @@ RPC and Docker clients accept responses of up to **1 GiB** by default. This limi
 - `create_session(..., terminate_on_success=False)` records success and continues to the step limit by default. Set it to `True` to stop on success.
 - Select a `reward_mode` supported by the adapter. A control connection can read all available data.
 - Pass `sensors=SensorConfig(depth=True, calibration=True)` to collect depth and camera calibration data. Check `capabilities()` for sensor support first.
-- Call `observe()` during a long action to read the latest snapshot. Use `cancel_chunk(env_ids=None)` to request a stop at the next step boundary, optionally for selected slots.
+- Call `get_obs()` during a long action to read the latest snapshot. Use `cancel_chunk(env_ids=None)` to request a stop at the next step boundary, optionally for selected slots.
 - `score()` reads the current score and lets you keep acting. `finish()` closes out the episode and `abort()` discards it. Call `reset()` before sending more actions.
 
 ## Inspect actions and observations

@@ -65,7 +65,7 @@ class FakeRobotEnv(BaseEnv):
             "supports_independent_reset": True,
             "supports_auto_reset": False,
             "supports_action_chunk": True,
-            "supports_observe": True,
+            "supports_get_obs": True,
             "supports_cancel_chunk": True,
             "supports_depth": True,
             "supports_camera_meta": True,
@@ -205,7 +205,7 @@ class FakeRobotEnv(BaseEnv):
             "observations": obs_subset,
         }
 
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         self.step_call_count += 1
@@ -238,7 +238,7 @@ class FakeRobotEnv(BaseEnv):
             "dones": list(self._dones),
         }
 
-    def _on_step_chunk(
+    def _on_take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
@@ -269,14 +269,14 @@ class FakeRobotEnv(BaseEnv):
                     for i in range(n)
                 ):
                     break
-                last_res = self._on_step(session_id, list(actions), batch_id=batch_id)
+                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id)
             finally:
                 self._clear_cancel_boundary()
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
         last_res["cancelled"] = cancelled
         return last_res
 
-    def _on_observe(
+    def _on_get_obs(
         self,
         session_id: str,
         *,

@@ -20,13 +20,13 @@ def main():
         env.create_session(tasks="align_blocks", action_type="joint", num_envs=1, max_steps=4)
         try:
             env.reset(seeds=[42])
-            obs = env.observe()["observations"][0]
+            obs = env.get_obs()["observations"][0]
             print(obs["instruction"])
             while True:
-                result = env.step([policy(obs, env.action_spec)])
+                result = env.take_action([policy(obs, env.action_spec)])
                 if result["dones"][0]:
                     break
-                obs = env.observe()["observations"][0]
+                obs = env.get_obs()["observations"][0]
             print("Scores", env.finish()["scores"])
         finally:
             env.close_session()

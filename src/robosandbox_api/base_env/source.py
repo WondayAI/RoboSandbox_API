@@ -32,12 +32,12 @@ from robosandbox_api.base_env.types import (
     FinishResult,
     HealthStatus,
     ImageEncoding,
-    ObserveResult,
+    GetObsResult,
     ResetResult,
     RewardMode,
     ScoreResult,
-    StepChunkResult,
-    StepResult,
+    TakeActionChunkResult,
+    TakeActionResult,
     TaskSpec,
     clone_data,
 )
@@ -157,8 +157,8 @@ class BaseEnv(ABC):
     """Base class for direct source-code environment adapters.
 
     Lifecycle state machine:
-        ``create_session()`` -> ``reset()`` -> (``step()`` / ``step_chunk()`` /
-        ``observe()`` / ``score()``)* -> ``finish()`` | ``abort()`` ->
+        ``create_session()`` -> ``reset()`` -> (``take_action()`` / ``take_action_chunk()`` /
+        ``get_obs()`` / ``score()``)* -> ``finish()`` | ``abort()`` ->
         ``reset()`` (reuse session with fresh ``batch_id``) | ``close_session()``.
     """
 
@@ -251,12 +251,12 @@ class BaseEnv(ABC):
         """Reset all slots or a subset specified by ``params['env_ids']``."""
 
     @abstractmethod
-    def _on_step(
+    def _on_take_action(
         self, session_id: str, actions: Any, *, batch_id: str | None = None
     ) -> dict[str, Any]:
         """Advance simulation by one control step."""
 
-    def _on_step_chunk(
+    def _on_take_action_chunk(
         self,
         session_id: str,
         action_chunks: Any,
@@ -265,17 +265,17 @@ class BaseEnv(ABC):
     ) -> dict[str, Any]:
         raise SandboxError(
             ErrorCode.UNSUPPORTED_OPERATION,
-            f"{type(self).__name__} does not implement step_chunk()",
+            f"{type(self).__name__} does not implement take_action_chunk()",
         )
 
-    def _on_observe(
+    def _on_get_obs(
         self,
         session_id: str,
         *,
         batch_id: str | None = None,
         env_ids: list[int] | None = None,
     ) -> dict[str, Any] | None:
-        """Override for a live snapshot. By default observe() reads the committed frames."""
+        """Override for a live snapshot. By default get_obs() reads the committed frames."""
         return None
 
     @abstractmethod
@@ -485,7 +485,7 @@ class BaseEnv(ABC):
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> ResetResult:
-        """Start a new attempt. Read the initial frames with observe()."""
+        """Start a new attempt. Read the initial frames with get_obs()."""
         with self._write_lock:
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
@@ -513,27 +513,27 @@ class BaseEnv(ABC):
             self._cancel_event = episode.cancel
             return result
 
-    def step(
+    def take_action(
         self,
         actions: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepResult:
+    ) -> TakeActionResult:
         with self._write_lock:
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
             bid = self._resolve_batch_id(batch_id)
-            res = self._on_step(sid, actions, batch_id=bid)
-            return self._session.require().step(res)
+            res = self._on_take_action(sid, actions, batch_id=bid)
+            return self._session.require().take_action(res)
 
-    def step_chunk(
+    def take_action_chunk(
         self,
         action_chunks: Any,
         *,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> StepChunkResult:
+    ) -> TakeActionChunkResult:
         with self._write_lock:
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
@@ -544,13 +544,13 @@ class BaseEnv(ABC):
             self._chunk_active = True
             self._cancel_boundary_ids = None
             try:
-                res = self._on_step_chunk(sid, action_chunks, batch_id=bid)
+                res = self._on_take_action_chunk(sid, action_chunks, batch_id=bid)
             finally:
                 self._cancel_boundary_ids = None
                 self._chunk_active = False
                 episode.clear_cancel()
                 self._cancel_event.clear()
-            return self._session.require().step_chunk(res)
+            return self._session.require().take_action_chunk(res)
 
     def cancel_chunk(
         self,
@@ -578,15 +578,15 @@ class BaseEnv(ABC):
         episode.request_cancel(ids)
         return {"ok": True}
 
-    def observe(
+    def get_obs(
         self,
         *,
         env_ids: Sequence[int] | None = None,
         session_id: str | None = None,
         batch_id: str | None = None,
-    ) -> ObserveResult:
+    ) -> GetObsResult:
         # Intentionally does NOT acquire _write_lock so concurrent read tools can
-        # run while step / step_chunk is executing on another thread.
+        # run while take_action / take_action_chunk is executing on another thread.
         episode = self._session.require()
         closed = self._closed
         active_sid = self._active_session_id
@@ -601,7 +601,7 @@ class BaseEnv(ABC):
             )
         if active_bid is None:
             raise SandboxError(
-                ErrorCode.STALE_EPISODE, "reset() must be called before observe()"
+                ErrorCode.STALE_EPISODE, "reset() must be called before get_obs()"
             )
         if batch_id is not None and str(batch_id) != active_bid:
             raise SandboxError(
@@ -609,9 +609,9 @@ class BaseEnv(ABC):
                 f"batch_id {batch_id!r} does not match active batch {active_bid!r}",
             )
         resolved_ids = [int(i) for i in env_ids] if env_ids is not None else None
-        res = self._on_observe(sid, batch_id=active_bid, env_ids=resolved_ids)
+        res = self._on_get_obs(sid, batch_id=active_bid, env_ids=resolved_ids)
         self._session.require(episode.generation)
-        return clone_data(episode.observe(resolved_ids, res))
+        return clone_data(episode.get_obs(resolved_ids, res))
 
     def score(
         self,
@@ -654,7 +654,7 @@ class BaseEnv(ABC):
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> AbortResult:
-        # Signal any in-flight step_chunk lock-free before acquiring _write_lock
+        # Signal any in-flight take_action_chunk lock-free before acquiring _write_lock
         # so abort cuts off long chunks at the next step boundary immediately.
         episode = self._session.current
         if episode and session_id in (None, episode.session_id):

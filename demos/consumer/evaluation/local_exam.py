@@ -13,7 +13,7 @@ from demos.provider.mock_robot import DemoSourceRobotEnv
 def candidate(view):
     print("Task", view.instructions[0])
     while not view.is_done:
-        view.step([hold_action(view.get_obs()[0], view.action_spec)])
+        view.take_action([hold_action(view.get_obs()["observations"][0], view.action_spec)])
 
 
 if __name__ == "__main__":

@@ -15,12 +15,12 @@ from .tools import RobotHarnessTools, ToolOutput
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an embodied robot manipulation agent operating via a ReAct loop.\n"
-    "You have 4 tools: `describe_robot`, `observe`, `act`, and `finish`.\n"
+    "You have 4 tools: `describe_robot`, `get_obs`, `act`, and `finish`.\n"
     "Recommended workflow:\n"
     "1. Call `describe_robot` first to learn the robot's cameras, action mode, and action keys.\n"
-    "2. Call `observe` to inspect RGB camera images and current robot state.\n"
+    "2. Call `get_obs` to inspect RGB camera images and current robot state.\n"
     "3. Call `act` with small, safe `delta` (or `action`) commands to progress the task.\n"
-    "4. Repeat `observe` / `act` as needed, then call `finish` when done.\n"
+    "4. Repeat `get_obs` / `act` as needed, then call `finish` when done.\n"
     "Always emit one <tool_call> per turn."
 )
 
@@ -119,7 +119,7 @@ class Harness:
                 messages.append(
                     ChatMessage(
                         role="user",
-                        text="No <tool_call> detected. Please call describe_robot, observe, act or finish.",
+                        text="No <tool_call> detected. Please call describe_robot, get_obs, act or finish.",
                     )
                 )
             for call in decoded.tool_calls:
