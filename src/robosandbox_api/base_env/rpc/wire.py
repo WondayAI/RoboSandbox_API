@@ -153,6 +153,8 @@ class RpcFrame:
     step: int = 0
     sent_at: str = field(default_factory=utc_now_iso)
     payload: dict[str, Any] = field(default_factory=dict)
+    session_generation: str | None = None
+    replay_only: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.message_type, Enum):
@@ -172,6 +174,10 @@ class RpcFrame:
         }
         if self.session_id is not None:
             wire["session_id"] = self.session_id
+        if self.session_generation is not None:
+            wire["session_generation"] = self.session_generation
+        if self.replay_only:
+            wire["replay_only"] = True
         if self.batch_id is not None:
             wire["batch_id"] = self.batch_id
         return wire
@@ -202,6 +208,8 @@ class RpcFrame:
             message_type=str(msg_type),
             request_id=str(message_id),
             session_id=str(sid) if sid is not None else None,
+            session_generation=data.get("session_generation"),
+            replay_only=data.get("replay_only") is True,
             batch_id=str(bid) if bid is not None else None,
             step=step,
             sent_at=str(data.get("sent_at") or utc_now_iso()),

@@ -17,7 +17,7 @@ import numpy as np
 from ..base_env.errors import ErrorCode, SandboxError
 from .specs import field_shape, field_size, iter_fields, spec_paths
 from .types import Action, ActionSpec
-from .vocabulary import POSE_DIM, POSE_FIELDS, is_action_field, part_kind
+from .vocabulary import ACTION_MODES, POSE_DIM, POSE_FIELDS, is_action_field, part_kind
 
 # Alternative control representations for the same part; at most one may be sent.
 _EXCLUSIVE_ACTION_FIELDS = frozenset({"joint_state", "ee_pose", "tcp_pose", "pose", "twist"})
@@ -59,6 +59,13 @@ def _default_action_fields(
             yield part, name, field
 
 
+def _action_mode(field: Mapping[str, Any]) -> str:
+    mode = field.get("mode", "absolute")
+    if mode not in ACTION_MODES:
+        raise ValueError(f"Invalid action mode: {mode!r}")
+    return mode
+
+
 def check_action_spec(action_spec: Any) -> None:
     """Raise ``ValueError`` unless ``action_spec`` maps format action paths to field specs.
 
@@ -72,11 +79,11 @@ def check_action_spec(action_spec: Any) -> None:
         if part_kind(str(part)) is None or not isinstance(fields, Mapping):
             invalid.append(str(part))
             continue
-        invalid.extend(
-            f"{part}/{name}"
-            for name, field in fields.items()
-            if not (is_action_field(str(part), str(name)) and isinstance(field, Mapping))
-        )
+        for name, field in fields.items():
+            if not (is_action_field(str(part), str(name)) and isinstance(field, Mapping)):
+                invalid.append(f"{part}/{name}")
+            else:
+                _action_mode(field)
     if invalid:
         raise ValueError(f"action_spec declares paths outside Robot Data Format v2.0: {invalid}")
 
@@ -208,7 +215,7 @@ def hold_action(
     action: Action = {}
     for part, name, field in _default_action_fields(action_spec, state):
         shape, size = field_shape(field), field_size(field)
-        absolute = field.get("mode", "absolute") == "absolute"
+        absolute = _action_mode(field) == "absolute"
         reading = (state.get(part) or {}).get(name)
         if absolute and reading is not None and np.size(reading) == size:
             value = np.asarray(reading, dtype=np.float64).reshape(shape).copy()

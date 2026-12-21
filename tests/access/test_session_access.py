@@ -885,6 +885,127 @@ async def test_episode_grant_expires_when_idle_session_is_reclaimed():
         backend.close()
 
 
+async def test_cancelled_async_caller_does_not_lose_executed_step():
+    with RichEnv(step_delay_s=0.1) as backend:
+        backend.create_session(tasks="align_blocks", max_steps=1)
+        backend.reset()
+        async with await link_session_async(env=backend) as view:
+            step = asyncio.create_task(view.take_action([{}]))
+            for _ in range(100):
+                if backend.step_call_count:
+                    break
+                await asyncio.sleep(0.005)
+            assert backend.step_call_count
+            step.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await step
+            for _ in range(100):
+                if view.is_done:
+                    break
+                await asyncio.sleep(0.005)
+            assert backend.control_status()["dones"] == [True]
+            assert view.is_done and view.step_counts == [1] and not view.active_env_ids
+
+
+@pytest.mark.parametrize("transport", ["local", "rpc"])
+@pytest.mark.parametrize("method", ["take_action", "take_action_chunk"])
+async def test_cancelled_queued_async_action_does_not_execute(transport, method, monkeypatch):
+    payload = [{}] if method == "take_action" else [[{}, {}, {}]]
+    if transport == "local":
+        backend = RichEnv()
+        backend.create_session(tasks="align_blocks", max_steps=5)
+        backend.reset()
+        queued = asyncio.Event()
+        release = asyncio.Event()
+        original = getattr(backend, method)
+
+        async def gated(*args, **kwargs):
+            queued.set()
+            await release.wait()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(backend, method, gated)
+        try:
+            async with await link_session_async(env=backend) as view:
+                op = asyncio.create_task(getattr(view, method)(payload))
+                await asyncio.wait_for(queued.wait(), timeout=2)
+                op.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await op
+                release.set()
+                await asyncio.sleep(0.05)
+                assert backend.step_call_count == 0
+                assert view.step_counts == [0]
+        finally:
+            release.set()
+            backend.close()
+    else:
+        backend = RichEnv()
+        async with serving(backend) as (_, env):
+            await env.create_session(tasks="align_blocks", max_steps=5)
+            await env.reset()
+            auth = await issue_token_async(env)
+            async with await link_session_async(auth=auth) as view:
+                # Hold the RPC client's send lock so the action waits queued before transmission.
+                async with view._transport.client._send_lock:
+                    with pytest.raises(asyncio.TimeoutError):
+                        await asyncio.wait_for(getattr(view, method)(payload), timeout=0.05)
+                await asyncio.sleep(0.05)
+                assert backend.step_call_count == 0
+                assert view.step_counts == [0]
+
+
+async def test_cancelled_inflight_rpc_action_commits_late_reply():
+    backend = RichEnv(step_delay_s=0.12)
+    async with serving(backend) as (_, env):
+        await env.create_session(tasks="align_blocks", max_steps=1)
+        await env.reset()
+        auth = await issue_token_async(env)
+        async with await link_session_async(auth=auth) as view:
+            step = asyncio.create_task(view.take_action([{}]))
+            for _ in range(100):
+                if backend.step_call_count:
+                    break
+                await asyncio.sleep(0.005)
+            assert backend.step_call_count == 1
+            step.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await step
+            for _ in range(100):
+                if view.is_done:
+                    break
+                await asyncio.sleep(0.01)
+            assert view.is_done and view.step_counts == [1] and not view.active_env_ids
+
+
+@pytest.mark.parametrize("last_count", [1, 2])
+async def test_delayed_action_reply_cannot_rewind_link(monkeypatch, last_count):
+    with RichEnv() as backend:
+        backend.create_session(tasks="align_blocks", max_steps=2)
+        backend.reset()
+        first, release = asyncio.Event(), asyncio.Event()
+        take = backend.take_action
+
+        async def delayed(**kwargs):
+            if first.is_set() and last_count == 1:
+                # A slot can stop without another control tick.
+                return {"step_counts": [1], "dones": [True], "executed": [False]}
+            result = take(**kwargs)
+            if result["step_counts"] == [1]:
+                first.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(backend, "take_action", delayed)
+        async with await link_session_async(env=backend) as view:
+            earlier = asyncio.create_task(view.take_action([{}]))
+            await asyncio.wait_for(first.wait(), 1)
+            await view.take_action([{}])
+            release.set()
+            assert (await earlier)["step_counts"] == [1]
+            assert view.step_counts == [last_count] and view.is_done
+
+
 async def test_async_exam_cancel_and_get_obs_do_not_wait_for_chunk():
     backend = RichEnv(step_delay_s=0.09)
     async with serving(backend) as (_, env):

@@ -297,7 +297,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
                 await env.take_action(["hang"])
             assert timeout_exc.value.code is ErrorCode.ENV_TIMEOUT
             assert timeout_exc.value.fault_owner == "sim"
-            assert timeout_exc.value.retryable is True
+            assert timeout_exc.value.retryable is False
             assert timeout_exc.value.has_valid_reward is False
             assert cancel_seen.is_set()
 
@@ -312,6 +312,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
             with pytest.raises(SandboxError) as fast_fail:
                 await env.take_action([{"a": 1}])
             assert fast_fail.value.code is ErrorCode.ENV_TIMEOUT
+            assert fast_fail.value.retryable is True
 
             # Release the blocked sim thread -> health and sim calls recover cleanly!
             unblock.set()
@@ -444,7 +445,7 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
                 await env.take_action(["hang"])
             assert exc.value.code is ErrorCode.ENV_TIMEOUT
             assert exc.value.fault_owner == "sim"
-            assert exc.value.retryable is True
+            assert exc.value.retryable is False
             unblock.set()
             await asyncio.sleep(0.15)
             ok = await env.take_action([{"a": 1}])

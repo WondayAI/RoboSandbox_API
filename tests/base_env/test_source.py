@@ -196,13 +196,20 @@ def test_step_uses_provider_execution_flags_and_rejects_malformed_flags():
         env.executed = [False, True]
         assert env.take_action([{}, {}])["executed"] == [False, True]
         for invalid in ([True], [True, "secret"]):
+            env.reset()
             env.executed = invalid
             with pytest.raises(SandboxError) as error:
                 env.take_action([{}, {}])
             assert error.value.code is ErrorCode.INVALID_FRAME
+            with pytest.raises(SandboxError) as stale:
+                env.finish()
+            assert stale.value.code is ErrorCode.STALE_EPISODE
 
 
-@pytest.mark.parametrize("invalid", [{"env_ids": [0, 1]}, {"step_counts": [0]}, {"dones": None}])
+@pytest.mark.parametrize("invalid", [
+    {"env_ids": [0, 1]}, {"step_counts": [0]}, {"dones": None},
+    {"step_counts": [False, 0]}, {"dones": [0, False]},
+])
 def test_get_obs_rejects_misaligned_provider_results(invalid):
     class MisalignedEnv(FakeRobotEnv):
         def _on_get_obs(self, *args, **kwargs):

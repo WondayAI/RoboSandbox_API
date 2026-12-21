@@ -23,7 +23,8 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -39,12 +40,11 @@ from websockets.http11 import Request, Response
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
     ErrorCode,
-    FaultOwner,
     SandboxEnv,
     SandboxError,
-    classify_error_code,
 )
 from robosandbox_api.base_env.rpc.wire import (
+    REQUEST_RESPONSE_PAIRS,
     MessageType,
     RpcFrame,
     decode_frame,
@@ -56,12 +56,16 @@ from robosandbox_api.base_env.source import _normalize_finish_result, _normalize
 from robosandbox_api.base_env.types import CreateSessionResult
 from robosandbox_api.data_format import robot_description
 from ..session import (
+    Episode,
     SessionState,
+    accepts_env_ids,
     action_env_ids,
     build_session_result,
     expected_episode,
     select_env_ids,
     session_task_specs,
+    slot_ids,
+    validate_reset,
 )
 from .auth import authenticates, resolve_server_auth_token
 
@@ -70,6 +74,16 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 _RequestKey = tuple[str | None, str]
 _STOP_SENTINEL = object()
+
+
+@dataclass
+class _Creation:
+    """All transports awaiting the same idempotent create request."""
+
+    waiters: int = 0
+    config: dict[str, Any] | None = None
+    response: bytes | None = None
+
 
 _HTTP_REASONS = {
     200: "OK",
@@ -436,7 +450,7 @@ class RpcEnvServer:
         self._reaped_sessions_count: int = 0
         self._last_reaped_session_id: str | None = None
         # Sim-call timeout watchdog tracking
-        self._hung_sim_future: concurrent.futures.Future[Any] | None = None
+        self._hung_sim_future: concurrent.futures.Future[Any] | asyncio.Task[None] | None = None
         self._hung_sim_op: str | None = None
         self._sim_timeout_count: int = 0
         # The service owns accepted requests. Socket loss must not discard the
@@ -446,6 +460,7 @@ class RpcEnvServer:
         self._response_cache: OrderedDict[_RequestKey, tuple[tuple[Any, ...], bytes]] = OrderedDict()
         self._cache_bytes: int = 0
         self._inflight: dict[_RequestKey, tuple[tuple[Any, ...], asyncio.Future[bytes]]] = {}
+        self._creations: dict[str, _Creation] = {}
 
     @property
     def url(self) -> str:
@@ -476,6 +491,19 @@ class RpcEnvServer:
         if state is None or state.config.get("session_id") != sid:
             raise SandboxError(ErrorCode.STALE_EPISODE, "unknown session")
         return state
+
+    def _check_session(self, frame: RpcFrame) -> None:
+        # A provider may recycle its ID during force replacement.
+        if frame.session_generation is not None:
+            state = self._source_state or self._states.get(frame.session_id or "")
+            if state is None or state.generation != frame.session_generation:
+                raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "session was replaced", retryable=False)
+
+    def _episode(self, sid: str, bid: str | None) -> Episode:
+        episode = self._state(sid).require()
+        if bid is not None and bid != episode.batch_id:
+            raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+        return episode
 
     def _authorize_frame(self, frame: RpcFrame, ws: ServerConnection) -> Any:
         method = frame.message_type
@@ -595,31 +623,48 @@ class RpcEnvServer:
             )
         return self._sim_executor
 
+    @staticmethod
+    async def _call_unlocked(fn: Callable[..., Any], sid: str, **kwargs: Any) -> Any:
+        """Run observation and cancellation calls without waiting for the simulator lock."""
+        if inspect.iscoroutinefunction(fn):
+            return await fn(sid, **kwargs)
+        return await asyncio.to_thread(fn, sid, **kwargs)
+
     async def _best_effort_cancel_chunk(
-        self, session_id: str | None, *, batch_id: str | None = None
+        self,
+        session_id: str | None,
+        *,
+        batch_id: str | None = None,
+        generation: str | None = None,
     ) -> None:
         if not session_id:
             return
         cancel_fn = getattr(self._handler, "cancel_chunk", None)
         if not callable(cancel_fn):
             return
-        try:
-            if inspect.iscoroutinefunction(cancel_fn):
-                await cancel_fn(session_id, batch_id=batch_id)
-            else:
-                await asyncio.to_thread(cancel_fn, session_id, batch_id=batch_id)
-        except Exception:
-            pass
+        with suppress(Exception):
+            timeout = min(1.0, self.config.sim_call_timeout_s or 1.0)
+            token = expected_episode.set(generation) if generation is not None else None
+            try:
+                if inspect.iscoroutinefunction(cancel_fn):
+                    if generation is not None:
+                        self._state(session_id).require(generation)
+                    coro = cancel_fn(session_id, batch_id=batch_id)
+                else:
+                    def _invoke() -> Any:
+                        if generation is not None:
+                            self._state(session_id).require(generation)
+                        return cancel_fn(session_id, batch_id=batch_id)
 
-    async def _run_on_sim_thread(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        timeout_s: float | None = None,
-        session_id: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a handler call on the simulator thread (caller must hold ``_sim_lock``)."""
+                    coro = asyncio.to_thread(_invoke)
+                # A blocked cancellation hook must not consume another full
+                # simulator timeout before the client receives ENV_TIMEOUT.
+                await asyncio.wait_for(coro, timeout=timeout)
+            finally:
+                if token is not None:
+                    expected_episode.reset(token)
+
+    def _check_sim_ready(self) -> None:
         hung = self._hung_sim_future
         if hung is not None:
             if not hung.done():
@@ -631,6 +676,18 @@ class RpcEnvServer:
             self._hung_sim_future = None
             self._hung_sim_op = None
 
+    async def _run_on_sim_thread(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout_s: float | None = None,
+        action_episode: Episode | None = None,
+        creating_session: bool = False,
+        replaced: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a handler call on the simulator thread (caller must hold ``_sim_lock``)."""
+        self._check_sim_ready()
         op_name = getattr(fn, "__name__", type(fn).__name__)
         check = self._pending_check.get()
         if check and not inspect.iscoroutinefunction(fn):
@@ -641,6 +698,23 @@ class RpcEnvServer:
                 return original(*params, **options)
 
             fn = guarded
+
+        async def _on_timeout(exc: asyncio.TimeoutError) -> SandboxError:
+            self._sim_timeout_count += 1
+            if action_episode is not None:
+                await self._best_effort_cancel_chunk(
+                    action_episode.session_id,
+                    batch_id=action_episode.batch_id,
+                    generation=action_episode.generation,
+                )
+            return SandboxError(
+                ErrorCode.ENV_TIMEOUT,
+                f"simulator call {op_name!r} timed out after {timeout_s}s",
+                details={"timeout_s": timeout_s, "operation": op_name},
+                # A dispatched action may already have moved the robot.
+                retryable=action_episode is None,
+            )
+
         if self.dispatcher is not None:
             raw_fut: concurrent.futures.Future[Any] = self.dispatcher.submit(contextvars.copy_context().run, fn, *args, **kwargs)
             awaitable: asyncio.Future[Any] = asyncio.wrap_future(raw_fut)
@@ -650,13 +724,7 @@ class RpcEnvServer:
                 try:
                     return await asyncio.wait_for(coro, timeout=timeout_s)
                 except asyncio.TimeoutError as exc:
-                    self._sim_timeout_count += 1
-                    await self._best_effort_cancel_chunk(session_id)
-                    raise SandboxError(
-                        ErrorCode.ENV_TIMEOUT,
-                        f"simulator call {op_name!r} timed out after {timeout_s}s",
-                        details={"timeout_s": timeout_s, "operation": op_name},
-                    ) from exc
+                    raise await _on_timeout(exc) from exc
             return await coro
         else:
             raw_fut = self._get_sim_executor().submit(contextvars.copy_context().run, fn, *args, **kwargs)
@@ -668,7 +736,6 @@ class RpcEnvServer:
             try:
                 result = await asyncio.wait_for(asyncio.shield(awaitable), timeout=timeout_s)
             except asyncio.TimeoutError as exc:
-                self._sim_timeout_count += 1
                 self._hung_sim_future = raw_fut
                 self._hung_sim_op = op_name
                 loop = asyncio.get_running_loop()
@@ -700,35 +767,27 @@ class RpcEnvServer:
                         pass
 
                 raw_fut.add_done_callback(_on_hung_done)
-                await self._best_effort_cancel_chunk(session_id)
-                raise SandboxError(
-                    ErrorCode.ENV_TIMEOUT,
-                    f"simulator call {op_name!r} timed out after {timeout_s}s",
-                    details={"timeout_s": timeout_s, "operation": op_name},
-                ) from exc
+                if creating_session:
+                    # A timed-out synchronous allocator can still return an ID.
+                    # Keep the watchdog active until that allocation is retired.
+                    cleanup = asyncio.create_task(self._discard_late_creation(awaitable, replaced))
+                    self._requests.add(cleanup)
+                    cleanup.add_done_callback(self._requests.discard)
+                    self._hung_sim_future = cleanup
+                raise await _on_timeout(exc) from exc
 
         if inspect.isawaitable(result):
             if timeout_s is not None:
                 try:
                     return await asyncio.wait_for(result, timeout=timeout_s)
                 except asyncio.TimeoutError as exc:
-                    self._sim_timeout_count += 1
-                    await self._best_effort_cancel_chunk(session_id)
-                    raise SandboxError(
-                        ErrorCode.ENV_TIMEOUT,
-                        f"simulator call {op_name!r} timed out after {timeout_s}s",
-                        details={"timeout_s": timeout_s, "operation": op_name},
-                    ) from exc
+                    raise await _on_timeout(exc) from exc
             return await result
         return result
 
-    async def _call_sim(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        session_id: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
+    @asynccontextmanager
+    async def _sim_guard(self) -> AsyncIterator[None]:
+        """Serialize simulator mutations with the corresponding session transitions."""
         timeout_s = self.config.sim_call_timeout_s
         lock = self._get_sim_lock()
         self._sim_inflight_count += 1
@@ -749,16 +808,33 @@ class RpcEnvServer:
                 check = self._pending_check.get()
                 if check is not None:
                     check()
-                return await self._run_on_sim_thread(
-                    fn, *args, timeout_s=timeout_s, session_id=session_id, **kwargs
-                )
+                # Check the watchdog before retiring any session or episode.
+                self._check_sim_ready()
+                yield
             finally:
                 lock.release()
         finally:
             self._sim_inflight_count = max(0, self._sim_inflight_count - 1)
 
+    async def _call_sim(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        episode: Episode | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        async with self._sim_guard():
+            if episode is not None:
+                # A reset may have reused the batch ID while this call was queued.
+                self._state(episode.session_id).require(episode.generation)
+            return await self._run_on_sim_thread(
+                fn, *args, timeout_s=self.config.sim_call_timeout_s, **kwargs
+            )
+
     def _touch_session(self, session_id: str) -> None:
-        if session_id:
+        if session_id in self._states or (
+            self._source_state is not None and self._source_state.config.get("session_id") == session_id
+        ):
             self._active_sessions[session_id] = time.monotonic()
 
     def _forget_session(self, session_id: str) -> None:
@@ -766,6 +842,61 @@ class RpcEnvServer:
         state = self._states.pop(session_id, None)
         if state is not None:
             state.end()
+
+    async def _close_on_sim_thread(self, sid: str) -> dict[str, Any]:
+        return await self._run_on_sim_thread(
+            self._handler.close_session, sid,
+            timeout_s=self.config.sim_call_timeout_s,
+        )
+
+    async def _release_unclaimed(self, sid: str, *, idle: bool = False) -> bool:
+        """Forget only confirmed releases. The caller holds the simulator lock."""
+        self._active_sessions.setdefault(sid, time.monotonic())
+        try:
+            # The reaper retries on its next sweep. An undelivered session has
+            # no owner to retry, so give a rejected close one more attempt.
+            for _ in range(1 if idle else 2):
+                if (await self._close_on_sim_thread(sid)).get("ok", True) is True:
+                    self._forget_session(sid)
+                    return True
+            logger.warning("Provider did not confirm close_session(%s)", sid)
+        except SandboxError as exc:
+            if exc.code is ErrorCode.SESSION_NOT_FOUND:
+                self._forget_session(sid)
+            else:
+                logger.warning("Automatic close_session(%s) failed: %s", sid, exc)
+        except Exception:
+            logger.exception("Automatic close_session(%s) failed", sid)
+        return False
+
+    async def _discard_late_creation(self, future: asyncio.Future[Any], replaced: str | None) -> None:
+        """Retire both sides of a timed-out replacement once the simulator is free."""
+        try:
+            result = await future
+        except Exception:
+            result = None
+        sid = result.get("session_id") if isinstance(result, Mapping) else None
+        async with self._get_sim_lock():
+            if self._hung_sim_future is not asyncio.current_task():
+                return
+            self._hung_sim_future = self._hung_sim_op = None
+            if replaced is not None and replaced != sid:
+                await self._release_unclaimed(replaced)
+            if not isinstance(sid, str) or not sid or sid in self._states:
+                return
+            if self._source_state is not None and self._source_state.config.get("session_id") != sid:
+                return
+            await self._release_unclaimed(sid)
+
+    async def _discard_creation(self, config: dict[str, Any]) -> None:
+        """An owner that never received its session ID cannot release it."""
+        sid = config["session_id"]
+        async with self._get_sim_lock():
+            state = self._source_state or self._states.get(sid)
+            if state is None or state.config is not config:
+                # Another request may already have replaced even the same ID.
+                return
+            await self._release_unclaimed(sid)
 
     async def _reap_idle_session(self, session_id: str, timeout_s: float) -> None:
         lock = self._get_sim_lock()
@@ -781,7 +912,11 @@ class RpcEnvServer:
             idle_s = time.monotonic() - last_seen
             if idle_s < timeout_s:
                 return
-            await self._best_effort_cancel_chunk(session_id)
+            state = self._source_state or self._states.get(session_id)
+            if state is not None and state.current is not None and state.config.get("session_id") == session_id:
+                await self._best_effort_cancel_chunk(
+                    session_id, batch_id=state.current.batch_id, generation=state.current.generation,
+                )
             try:
                 await self._run_on_sim_thread(
                     self._handler.abort,
@@ -789,7 +924,6 @@ class RpcEnvServer:
                     batch_id=None,
                     reason="session_idle_timeout",
                     timeout_s=self.config.sim_call_timeout_s,
-                    session_id=session_id,
                 )
             except SandboxError as exc:
                 if exc.code is ErrorCode.SESSION_NOT_FOUND:
@@ -804,29 +938,9 @@ class RpcEnvServer:
             except Exception:
                 logger.exception("Idle-reaper abort(%s) raised unexpected error", session_id)
 
-            try:
-                await self._run_on_sim_thread(
-                    self._handler.close_session,
-                    session_id,
-                    timeout_s=self.config.sim_call_timeout_s,
-                    session_id=session_id,
-                )
-            except SandboxError as exc:
-                if exc.code is ErrorCode.SESSION_NOT_FOUND:
-                    self._forget_session(session_id)
-                    return
-                logger.warning(
-                    "Idle-reaper close_session(%s) failed with %s: %s",
-                    session_id,
-                    exc.code.value,
-                    exc.message,
-                )
-                return
-            except Exception:
-                logger.exception("Idle-reaper close_session(%s) raised unexpected error", session_id)
+            if not await self._release_unclaimed(session_id, idle=True):
                 return
 
-            self._forget_session(session_id)
             self._reaped_sessions_count += 1
             self._last_reaped_session_id = session_id
             logger.warning(
@@ -861,47 +975,68 @@ class RpcEnvServer:
             return
 
     @staticmethod
-    def _reply(frame: RpcFrame, message_type: str, payload: dict[str, Any]) -> RpcFrame:
+    def _reply(
+        frame: RpcFrame,
+        payload: dict[str, Any] | SandboxError,
+        *,
+        session_id: str | None = None,
+        batch_id: str | None = None,
+        session_generation: str | None = None,
+    ) -> RpcFrame:
+        if isinstance(payload, SandboxError):
+            message_type = MessageType.ERROR.value
+            payload = payload.to_error_payload()
+        else:
+            message_type = REQUEST_RESPONSE_PAIRS[frame.message_type]
         return RpcFrame(
             message_type=message_type,
             request_id=frame.request_id,
-            session_id=frame.session_id,
-            batch_id=frame.batch_id,
+            session_id=frame.session_id if session_id is None else session_id,
+            batch_id=frame.batch_id if batch_id is None else batch_id,
+            session_generation=session_generation,
             step=frame.step,
             payload=payload,
         )
 
-    @staticmethod
-    def _error_reply(
-        frame: RpcFrame,
-        code: ErrorCode,
-        message: str,
-        details: dict[str, Any] | None = None,
-        *,
-        fault_owner: FaultOwner | None = None,
-        retryable: bool | None = None,
-        has_valid_reward: bool | None = None,
-    ) -> RpcFrame:
-        default_cls = classify_error_code(code)
-        return RpcFrame(
-            message_type=MessageType.ERROR.value,
-            request_id=frame.request_id,
-            session_id=frame.session_id,
-            batch_id=frame.batch_id,
-            step=frame.step,
-            payload={
-                "code": code.value,
-                "message": message,
-                "details": details or {},
-                "fault_owner": fault_owner if fault_owner is not None else default_cls.fault_owner,
-                "retryable": retryable if retryable is not None else default_cls.retryable,
-                "has_valid_reward": (
-                    has_valid_reward
-                    if has_valid_reward is not None
-                    else default_cls.has_valid_reward
-                ),
-            },
-        )
+    async def _encode_reply(
+        self, frame: RpcFrame, reply: RpcFrame | None, *, invalidated: str | None = None,
+    ) -> bytes:
+        if reply is None:
+            return b""
+        if invalidated and reply.message_type == MessageType.ERROR:
+            reply.payload["invalidated"] = invalidated
+        creation = None
+        if reply.message_type == MessageType.CREATE_SESSION_RESULT:
+            creation = self._creations.get(frame.request_id)
+            if creation is not None:
+                creation.config = self._state(reply.session_id).config
+        try:
+            data = encode_frame(reply)
+            if creation is not None:
+                # ws.send completing cannot tell us that the peer accepted the
+                # frame. Enforce its receive limit before handing off the ID.
+                limit = frame.payload.get("_max_reply_bytes")
+                if limit is not None and len(data) > limit:
+                    raise SandboxError(ErrorCode.CAPACITY_EXCEEDED, f"RPC response exceeds max_message_bytes={limit}")
+                creation.response = data
+            return data
+        except SandboxError as exc:
+            if creation is not None and creation.config is not None:
+                await self._discard_creation(creation.config)
+                creation.config = None
+            # The operation may already have mutated the simulator. Cache a
+            # non-retryable response without any provider data or error details.
+            if exc.code == ErrorCode.CAPACITY_EXCEEDED:
+                failure = SandboxError(exc.code, exc.message)
+            else:
+                failure = SandboxError(
+                    ErrorCode.INVALID_FRAME, "operation failed",
+                    fault_owner="sim", retryable=False, has_valid_reward=False,
+                )
+            error = self._reply(frame, failure)
+            if invalidated:
+                error.payload["invalidated"] = invalidated
+            return encode_frame(error)
 
     def _session_specs(self, session_id: str | None) -> list[dict[str, Any]]:
         state = self._source_state or self._states.get(session_id or "")
@@ -917,7 +1052,7 @@ class RpcEnvServer:
         except Exception:
             sid = res.get("session_id")
             if isinstance(sid, str) and sid:
-                await self._call_sim(self._handler.close_session, sid, session_id=sid)
+                await self._release_unclaimed(sid)
             raise
 
     def _derived_doc(self, session_id: str | None) -> str:
@@ -962,12 +1097,13 @@ class RpcEnvServer:
         if mtype == MessageType.HELLO.value:
             return self._reply(
                 frame,
-                MessageType.HELLO_ACK.value,
                 {
                     "ok": True,
                     "server": self.config.server_name,
                     "protocol_version": PROTOCOL_VERSION,
                     "supports_take_action_env_ids": True,
+                    "supports_replay_only": True,
+                    "supports_creation_ack": True,
                     "server_instance_id": self.instance_id,
                     **({"linked": connection.snapshot()} if connection != "full" else {}),
                 },
@@ -981,28 +1117,27 @@ class RpcEnvServer:
             episode = state.require(frame.payload.get("episode_id"))
             if frame.batch_id != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-            return self._reply(frame, MessageType.SESSION_SNAPSHOT_RESULT.value, episode.snapshot)
+            return self._reply(frame, episode.snapshot)
         if mtype in (MessageType.ISSUE_TOKEN, MessageType.REVOKE_TOKEN):
             if connection != "full" or self.config.auth_token is None:
                 raise SandboxError(ErrorCode.UNAUTHORIZED, "authenticated service required")
             if mtype == MessageType.REVOKE_TOKEN:
                 self._grants.revoke(frame.payload.get("grant_id"))
-                return self._reply(frame, MessageType.REVOKE_TOKEN_RESULT.value, {"ok": True})
+                return self._reply(frame, {"ok": True})
             state = self._state(self._require_session_id(frame))
             if state.require().batch_id != frame.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             data = self._grants.issue(state, frame.payload.get("episode_id"),
                                       frame.payload.get("ttl_s"), frame.payload.get("sensors"))
-            return self._reply(frame, MessageType.ISSUE_TOKEN_RESULT.value, data)
+            return self._reply(frame, data)
         if mtype == MessageType.HEARTBEAT.value:
             hb_sid = frame.payload.get("session_id") or frame.session_id
             if connection is not None and isinstance(hb_sid, str) and hb_sid in self._active_sessions:
                 self._touch_session(hb_sid)
-            return self._reply(frame, MessageType.HEARTBEAT_ACK.value, {"ok": True})
+            return self._reply(frame, {"ok": True})
         if mtype == MessageType.HEALTH.value:
             return self._reply(
                 frame,
-                MessageType.HEALTH_RESULT.value,
                 self._build_health_payload(detailed=connection == "full"),
             )
         if mtype == MessageType.CAPABILITIES.value:
@@ -1013,7 +1148,7 @@ class RpcEnvServer:
             caps.setdefault(
                 "supports_cancel_chunk", callable(getattr(self._handler, "cancel_chunk", None))
             )
-            return self._reply(frame, MessageType.CAPABILITIES_RESULT.value, caps)
+            return self._reply(frame, caps)
 
         if mtype == MessageType.GET_DOC.value:
             get_doc = getattr(self._handler, "get_doc", None)
@@ -1021,7 +1156,7 @@ class RpcEnvServer:
                 text = await asyncio.to_thread(get_doc)
             else:
                 text = await asyncio.to_thread(self._derived_doc, frame.session_id)
-            return self._reply(frame, MessageType.GET_DOC_RESULT.value, {"text": str(text)})
+            return self._reply(frame, {"text": str(text)})
 
         if mtype == MessageType.GET_META_INFO.value:
             specs = self._session_specs(frame.session_id)
@@ -1043,7 +1178,6 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INTERNAL, "get_meta_info entries must be mappings")
             return self._reply(
                 frame,
-                MessageType.GET_META_INFO_RESULT.value,
                 {"meta_infos": [dict(info) for info in metadata]},
             )
 
@@ -1070,129 +1204,136 @@ class RpcEnvServer:
                 raise SandboxError(ErrorCode.INTERNAL, "get_robot_description entries must be mappings")
             return self._reply(
                 frame,
-                MessageType.GET_ROBOT_DESCRIPTION_RESULT.value,
                 {"robot_descriptions": [dict(description) for description in descriptions]},
             )
 
         if mtype == MessageType.CREATE_SESSION.value:
             params = dict(frame.payload)
-            res = dict(await self._call_sim(self._handler.create_session, params))
-            if self._source_state is None:
-                if params.get("force"):
-                    # The handler has replaced every earlier session.
-                    for old in list(self._states):
-                        self._forget_session(old)
-                result = await self._handler_session_result(res, params)
-                self._states.setdefault(result["session_id"], SessionState()).create(result)
-                res = dict(result)
+            limit = params.pop("_max_reply_bytes", None)
+            params.pop("_confirm_delivery", None)
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise SandboxError(ErrorCode.INVALID_FRAME, "invalid response byte limit")
+            async with self._sim_guard():
+                self._check_session(frame)
+                # A low-level handler can own several live sessions. Only the
+                # explicitly replaced session can be retired by this request.
+                replaced = frame.session_id if self._source_state is None and params.get("force") else None
+                if replaced is not None:
+                    self._state(replaced)
+                    self._forget_session(replaced)
+                try:
+                    res = dict(await self._run_on_sim_thread(
+                        self._handler.create_session, params, timeout_s=self.config.sim_call_timeout_s,
+                        creating_session=True, replaced=replaced,
+                    ))
+                except Exception:
+                    if replaced is not None and self._hung_sim_future is None:
+                        await self._release_unclaimed(replaced)
+                    raise
+                if self._source_state is None:
+                    # Retire the old ID even if the new result is malformed or
+                    # collides with another session. Preserve in-place replacements.
+                    if replaced is not None and replaced != res.get("session_id"):
+                        await self._release_unclaimed(replaced)
+                    if res.get("session_id") in self._states:
+                        raise SandboxError(ErrorCode.SLOT_BUSY, "handler returned an active session ID")
+                    result = await self._handler_session_result(res, params)
+                    self._states.setdefault(result["session_id"], SessionState()).create(result)
+                    res = dict(result)
             sid = res["session_id"]
             self._touch_session(sid)
             res["sensors"] = asdict(res["sensors"])
-            reply = self._reply(frame, MessageType.CREATE_SESSION_RESULT.value, res)
-            reply.session_id = sid
-            return reply
+            return self._reply(frame, res, session_id=sid, session_generation=self._state(sid).generation)
 
         if mtype == MessageType.CLOSE_SESSION.value:
             sid = self._require_session_id(frame)
-            res = dict(await self._call_sim(self._handler.close_session, sid, session_id=sid))
-            self._forget_session(sid)
-            reply = self._reply(frame, MessageType.CLOSE_SESSION_RESULT.value, res)
-            reply.session_id = sid
-            return reply
+            async with self._sim_guard():
+                self._check_session(frame)
+                res = dict(await self._close_on_sim_thread(sid))
+                if res.get("ok", True) is True:
+                    self._forget_session(sid)
+            return self._reply(frame, res, session_id=sid)
 
         if mtype == MessageType.RESET.value:
             sid = self._require_session_id(frame)
-            self._touch_session(sid)
             params = {k: v for k, v in frame.payload.items() if k != "session_id"}
-            res = await self._call_sim(self._handler.reset, sid, params, session_id=sid)
+            async with self._sim_guard():
+                self._check_session(frame)
+                state = self._state(sid)
+                if self._source_state is None:
+                    previous = state.current
+                    ids = validate_reset(
+                        params, state.config["num_envs"], has_episode=previous is not None,
+                    )
+                    state.end()
+                res = await self._run_on_sim_thread(
+                    self._handler.reset, sid, params,
+                    timeout_s=self.config.sim_call_timeout_s,
+                )
+                if self._source_state is None:
+                    res = state.reset(
+                        dict(res), previous=previous, requested_ids=ids,
+                    )
             self._touch_session(sid)
-            state = self._state(sid)
-            if self._source_state is None:
-                res = state.reset(dict(res))
-            reply = self._reply(frame, MessageType.RESET_RESULT.value, res)
-            reply.session_id = sid
-            reply.batch_id = state.require(res["episode_id"]).batch_id
-            return reply
+            batch_id = state.require(res["episode_id"]).batch_id
+            return self._reply(frame, res, session_id=sid, batch_id=batch_id)
 
-        if mtype == MessageType.TAKE_ACTION.value:
+        if mtype in (MessageType.TAKE_ACTION, MessageType.TAKE_ACTION_CHUNK):
             sid = self._require_session_id(frame)
-            if "actions" not in frame.payload:
-                raise SandboxError(ErrorCode.INVALID_ACTION, "take_action payload missing 'actions'")
+            chunk = mtype == MessageType.TAKE_ACTION_CHUNK
+            key = "action_chunks" if chunk else "actions"
+            if key not in frame.payload:
+                raise SandboxError(ErrorCode.INVALID_ACTION, f"{mtype} payload missing '{key}'")
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            episode = self._state(sid).require()
-            if bid is not None and bid != episode.batch_id:
-                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-            actions = frame.payload["actions"]
+            episode = self._episode(sid, bid)
+            actions = frame.payload[key]
             ids = action_env_ids(actions, frame.payload.get("env_ids"), episode.num_envs)
-            options = {"env_ids": ids} if ids is not None else {}
-            res = await self._call_sim(
-                self._handler.take_action, sid, actions, batch_id=bid, session_id=sid, **options
-            )
+            handler = self._handler.take_action_chunk if chunk else self._handler.take_action
+            async with self._sim_guard():
+                state = self._state(sid)
+                state.require(episode.generation)
+                if self._source_state is None:
+                    actions, options, steps = episode.action_args(
+                        actions, ids, ids is None or accepts_env_ids(handler), chunk=chunk,
+                    )
+                else:
+                    options = {"env_ids": ids} if ids is not None else {}
+                try:
+                    res = await self._run_on_sim_thread(
+                        handler, sid, actions, batch_id=bid, action_episode=episode,
+                        timeout_s=self.config.sim_call_timeout_s, **options
+                    )
+                    if self._source_state is None:
+                        raw = dict(res)
+                        if chunk:
+                            res = episode.take_action_chunk(raw, env_ids=ids, steps=steps)
+                        else:
+                            res = episode.take_action(raw, env_ids=ids)
+                except BaseException:
+                    if self._source_state is None:
+                        # A low-level handler may have already moved the robot.
+                        state.retire_for_abort(episode)
+                    raise
             self._touch_session(sid)
-            if self._source_state is None:
-                res = episode.take_action(dict(res), env_ids=ids)
-            reply = self._reply(frame, MessageType.TAKE_ACTION_RESULT.value, res)
-            reply.session_id = sid
-            reply.batch_id = episode.batch_id
-            return reply
-
-        if mtype == MessageType.TAKE_ACTION_CHUNK.value:
-            sid = self._require_session_id(frame)
-            if "action_chunks" not in frame.payload:
-                raise SandboxError(ErrorCode.INVALID_ACTION, "take_action_chunk payload missing 'action_chunks'")
-            self._touch_session(sid)
-            bid = self._optional_batch_id(frame)
-            episode = self._state(sid).require()
-            if bid is not None and bid != episode.batch_id:
-                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-            chunks = frame.payload["action_chunks"]
-            ids = action_env_ids(chunks, frame.payload.get("env_ids"), episode.num_envs)
-            options = {"env_ids": ids} if ids is not None else {}
-            res = await self._call_sim(
-                self._handler.take_action_chunk, sid, chunks, batch_id=bid, session_id=sid, **options
-            )
-            self._touch_session(sid)
-            if self._source_state is None:
-                res = episode.take_action_chunk(dict(res), env_ids=ids)
-            reply = self._reply(frame, MessageType.TAKE_ACTION_CHUNK_RESULT.value, res)
-            reply.session_id = sid
-            reply.batch_id = episode.batch_id
-            return reply
+            return self._reply(frame, res, session_id=sid, batch_id=episode.batch_id)
 
         if mtype == MessageType.GET_OBS.value:
             get_obs_fn = getattr(self._handler, "get_obs", None)
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            state = self._state(sid)
-            episode = state.require()
-            if bid is not None and bid != episode.batch_id:
-                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-            raw_ids = frame.payload.get("env_ids")
-            if raw_ids is None:
-                env_ids = None
-            elif isinstance(raw_ids, list) and not any(
-                type(i) is not int or i < 0 or i >= episode.num_envs for i in raw_ids
-            ):
-                env_ids = list(raw_ids)
-            else:
-                raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
+            episode = self._episode(sid, bid)
+            env_ids = slot_ids(frame.payload.get("env_ids"), episode.num_envs)
             res = None
             if callable(get_obs_fn):
-                if inspect.iscoroutinefunction(get_obs_fn):
-                    raw = await get_obs_fn(sid, batch_id=bid, env_ids=env_ids)
-                else:
-                    raw = await asyncio.to_thread(get_obs_fn, sid, batch_id=bid, env_ids=env_ids)
+                raw = await self._call_unlocked(get_obs_fn, sid, batch_id=bid, env_ids=env_ids)
                 res = dict(raw)
-            state.require(episode.generation)
+            self._state(sid).require(episode.generation)
             if res is None or self._source_state is None:
                 res = episode.get_obs(env_ids, res)
             self._touch_session(sid)
-            reply = self._reply(frame, MessageType.GET_OBS_RESULT.value, res)
-            reply.session_id = sid
-            reply.batch_id = episode.batch_id
-            return reply
+            return self._reply(frame, res, session_id=sid, batch_id=episode.batch_id)
 
         if mtype == MessageType.CANCEL_CHUNK.value:
             cancel_fn = getattr(self._handler, "cancel_chunk", None)
@@ -1204,30 +1345,14 @@ class RpcEnvServer:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            raw_ids = frame.payload.get("env_ids")
-            if raw_ids is None:
-                env_ids = None
-            elif (
-                not isinstance(raw_ids, list)
-                or any(type(i) is not int for i in raw_ids)
-            ):
-                raise SandboxError(ErrorCode.INVALID_FRAME, "env_ids must be a list of integers")
-            else:
-                env_ids = list(raw_ids)
-            kwargs: dict[str, Any] = {"batch_id": bid, "env_ids": env_ids}
-            if inspect.iscoroutinefunction(cancel_fn):
-                raw = await cancel_fn(sid, **kwargs)
-            else:
-                raw = await asyncio.to_thread(cancel_fn, sid, **kwargs)
+            episode = self._episode(sid, bid)
+            env_ids = slot_ids(frame.payload.get("env_ids"), episode.num_envs)
+            raw = await self._call_unlocked(cancel_fn, sid, batch_id=bid, env_ids=env_ids)
             res = dict(raw)
             if not isinstance(res.get("ok"), bool):
                 raise SandboxError(ErrorCode.INVALID_FRAME, "cancel_chunk must return a boolean ok")
-            reply = self._reply(
-                frame, MessageType.CANCEL_CHUNK_RESULT.value, {"ok": res["ok"]}
-            )
-            reply.session_id = sid
-            reply.batch_id = bid if bid is not None else self._state(sid).require().batch_id
-            return reply
+            batch_id = self._state(sid).require(episode.generation).batch_id
+            return self._reply(frame, {"ok": res["ok"]}, session_id=sid, batch_id=batch_id)
 
         if mtype == MessageType.SCORE.value:
             sid = self._require_session_id(frame)
@@ -1235,7 +1360,8 @@ class RpcEnvServer:
             bid = self._optional_batch_id(frame)
             final_check = bool(frame.payload.get("final_check", False))
             raw_ids = frame.payload.get("env_ids")
-            num_envs = self._state(sid).require().num_envs
+            episode = self._episode(sid, bid)
+            num_envs = episode.num_envs
             ids = select_env_ids(raw_ids, num_envs)
             options = {"env_ids": ids} if (ids is not None and self._source_state is not None) else {}
             raw = await self._call_sim(
@@ -1243,7 +1369,7 @@ class RpcEnvServer:
                 sid,
                 batch_id=bid,
                 final_check=final_check,
-                session_id=sid,
+                episode=episode,
                 **options,
             )
             # Source providers select slots themselves. Handler results are
@@ -1254,54 +1380,58 @@ class RpcEnvServer:
                 for key in ("scores", "goal_success", "dones", "step_counts", "reward_breakdown"):
                     res[key] = [res[key][i] for i in ids]
             self._touch_session(sid)
-            reply = self._reply(frame, MessageType.SCORE_RESULT.value, res)
-            reply.session_id = sid
-            return reply
+            return self._reply(frame, res, session_id=sid)
 
         if mtype == MessageType.FINISH.value:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
-            num_envs = self._state(sid).require().num_envs
+            episode = self._episode(sid, bid)
+            num_envs = episode.num_envs
             raw = await self._call_sim(
-                self._handler.finish, sid, batch_id=bid, session_id=sid
+                self._handler.finish, sid, batch_id=bid, episode=episode
             )
-            res = dict(_normalize_finish_result(raw, expected=num_envs))
+            res = dict(_normalize_finish_result(raw, expected=num_envs, snapshot=episode.snapshot))
             self._touch_session(sid)
             if sid in self._states:
                 self._states[sid].end()
-            reply = self._reply(frame, MessageType.FINISH_RESULT.value, res)
-            reply.session_id = sid
-            return reply
+            return self._reply(frame, res, session_id=sid)
 
         if mtype == MessageType.ABORT.value:
             sid = self._require_session_id(frame)
             self._touch_session(sid)
             bid = self._optional_batch_id(frame)
             reason = str(frame.payload.get("reason", ""))
+            state = self._state(sid)
+            generation, bid = state.abort_target(bid)
+            episode = state.current
             # Signal any in-flight take_action_chunk to stop at the next step boundary
             # before waiting on _sim_lock for the abort mutation itself.
             cancel_fn = getattr(self._handler, "cancel_chunk", None)
-            if callable(cancel_fn):
-                if inspect.iscoroutinefunction(cancel_fn):
-                    await cancel_fn(sid, batch_id=bid)
-                else:
-                    await asyncio.to_thread(cancel_fn, sid, batch_id=bid)
-            res = dict(
-                await self._call_sim(
+            if episode is not None and episode.generation == generation and callable(cancel_fn):
+                try:
+                    await self._call_unlocked(cancel_fn, sid, batch_id=bid)
+                except SandboxError as exc:
+                    # The chunk may have failed before the signal reached it.
+                    # Only the matching retired generation can still be aborted.
+                    if exc.code != ErrorCode.STALE_EPISODE or state.current is not None:
+                        raise
+            async with self._sim_guard():
+                if self._state(sid) is not state or state.abort_target(bid) != (generation, bid):
+                    raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+                if self._source_state is None and episode is not None:
+                    state.retire_for_abort(episode)
+                res = dict(await self._run_on_sim_thread(
                     self._handler.abort,
                     sid,
                     batch_id=bid,
                     reason=reason,
-                    session_id=sid,
-                )
-            )
+                    timeout_s=self.config.sim_call_timeout_s,
+                ))
+                if self._source_state is None:
+                    state.end()
             self._touch_session(sid)
-            if sid in self._states:
-                self._states[sid].end()
-            reply = self._reply(frame, MessageType.ABORT_RESULT.value, res)
-            reply.session_id = sid
-            return reply
+            return self._reply(frame, res, session_id=sid)
 
         raise SandboxError(
             ErrorCode.UNKNOWN_MESSAGE_TYPE, f"unsupported message_type: {mtype!r}"
@@ -1312,11 +1442,11 @@ class RpcEnvServer:
     # ------------------------------------------------------------------
 
     def _cache_put(self, req_id: _RequestKey, fp: tuple[Any, ...], data: bytes) -> None:
-        if len(data) > self.config.response_cache_max_bytes:
-            return
         old = self._response_cache.pop(req_id, None)
         if old is not None:
             self._cache_bytes -= len(old[1])
+        if len(data) > self.config.response_cache_max_bytes:
+            return
         self._response_cache[req_id] = (fp, data)
         self._cache_bytes += len(data)
         while (
@@ -1331,6 +1461,7 @@ class RpcEnvServer:
     ) -> bytes | None:
         try:
             connection = self._authorize_frame(frame, ws)
+            self._check_session(frame)
             selection = None
             if frame.payload.get("env_ids") is not None:
                 if frame.message_type == MessageType.TAKE_ACTION:
@@ -1343,17 +1474,7 @@ class RpcEnvServer:
                     ids = select_env_ids(frame.payload["env_ids"])
                     selection = None if ids is None else tuple(ids)
         except SandboxError as exc:
-            return encode_frame(
-                self._error_reply(
-                    frame,
-                    exc.code,
-                    exc.message,
-                    exc.details,
-                    fault_owner=exc.fault_owner,
-                    retryable=exc.retryable,
-                    has_valid_reward=exc.has_valid_reward,
-                )
-            )
+            return encode_frame(self._reply(frame, exc))
 
         if frame.message_type == MessageType.CLOSE.value:
             return None
@@ -1361,7 +1482,8 @@ class RpcEnvServer:
         gate = None if connection in ("full", None) else connection
         generation = gate.generation if gate else frame.payload.get("episode_id")
         key = (gate.grant_id if gate else connection, frame.request_id)
-        fp = (frame.message_type, frame.session_id, frame.batch_id, frame.step, generation, selection)
+        fp = (frame.message_type, frame.session_id, frame.session_generation, frame.batch_id,
+              frame.step, generation, selection)
         if frame.message_type in (
             MessageType.HELLO,
             MessageType.SESSION_SNAPSHOT,
@@ -1371,43 +1493,54 @@ class RpcEnvServer:
         ):
             # Never put credentials or an initial observation into a replay cache.
             try:
-                return encode_frame(await self._dispatch_frame(frame, connection=connection))
+                return await self._encode_reply(frame, await self._dispatch_frame(frame, connection=connection))
             except SandboxError as exc:
-                return encode_frame(self._error_reply(frame, exc.code, exc.message))
+                return encode_frame(self._reply(frame, SandboxError(exc.code, exc.message)))
 
         cached = self._response_cache.get(key)
-        if cached is not None:
-            cached_fp, cached_bytes = cached
-            if cached_fp != fp:
-                return encode_frame(
-                    self._error_reply(
-                        frame, ErrorCode.INVALID_FRAME, f"request_id {frame.request_id!r} reused with different call"
-                    )
-                )
-            self._response_cache.move_to_end(key)
-            return cached_bytes
-
         inflight = self._inflight.get(key)
+        existing = cached or inflight
+        if existing is not None and existing[0] != fp:
+            error = SandboxError(
+                ErrorCode.INVALID_FRAME, f"request_id {frame.request_id!r} reused with different call"
+            )
+            return encode_frame(self._reply(frame, error))
+        if cached is not None:
+            self._response_cache.move_to_end(key)
+            return cached[1]
         if inflight is not None:
-            in_fp, fut = inflight
-            if in_fp != fp:
-                return encode_frame(
-                    self._error_reply(
-                        frame, ErrorCode.INVALID_FRAME, f"request_id {frame.request_id!r} reused with different call"
-                    )
-                )
-            response = await asyncio.shield(fut)
+            response = await asyncio.shield(inflight[1])
             if gate:
                 try:
                     gate.check()
                 except SandboxError as exc:
-                    return encode_frame(self._error_reply(frame, exc.code, exc.message))
+                    return encode_frame(self._reply(frame, SandboxError(exc.code, exc.message)))
             return response
+
+        if frame.replay_only:
+            # The original action may have run even when its reply was evicted.
+            error = SandboxError(ErrorCode.STALE_EPISODE, "action result no longer available", retryable=False)
+            return encode_frame(self._reply(frame, error))
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bytes] = loop.create_future()
         self._inflight[key] = (fp, fut)
         try:
+            # Optional control-only error metadata distinguishes a provider
+            # mutation from a rejected request that left the old session live.
+            state = None
+            if connection == "full" and frame.session_id:
+                state = self._source_state or self._states.get(frame.session_id)
+                if state is not None and state.config.get("session_id") != frame.session_id:
+                    state = None
+            config = state.config if state else None
+            previous = state.current if state else None
+            if generation is None and previous is not None and frame.message_type in (
+                MessageType.ABORT, MessageType.CANCEL_CHUNK,
+            ):
+                # A lock-free cancel can reach the worker after reset has reused
+                # the batch ID. Carry the original generation into that worker.
+                generation = previous.generation
             try:
                 token = expected_episode.set(generation)
                 check_token = self._pending_check.set(gate.check if gate else None)
@@ -1420,25 +1553,24 @@ class RpcEnvServer:
                     expected_episode.reset(token)
                     self._pending_check.reset(check_token)
             except SandboxError as exc:
-                reply = self._error_reply(
-                    frame,
-                    exc.code,
-                    exc.message,
-                    exc.details,
-                    fault_owner=exc.fault_owner,
-                    retryable=exc.retryable,
-                    has_valid_reward=exc.has_valid_reward,
-                )
+                reply = self._reply(frame, exc)
             except Exception:
                 logger.exception("Unhandled error handling %s", frame.message_type)
-                reply = self._error_reply(
-                    frame,
-                    ErrorCode.INTERNAL,
-                    f"internal server error while handling {frame.message_type}",
-                )
+                error = SandboxError(ErrorCode.INTERNAL, f"internal server error while handling {frame.message_type}")
+                reply = self._reply(frame, error)
             if gate and reply is not None and reply.message_type == MessageType.ERROR:
-                reply = self._error_reply(frame, ErrorCode(reply.payload["code"]), "operation failed")
-            data = encode_frame(reply) if reply is not None else b""
+                reply = self._reply(frame, SandboxError(ErrorCode(reply.payload["code"]), "operation failed"))
+            invalidated = None
+            if state is not None and frame.session_id is not None:
+                if state.config is not config or (
+                    self._source_state is None and self._states.get(frame.session_id) is not state
+                ):
+                    invalidated = "session"
+                    if self._source_state and state.config.get("session_id") != frame.session_id:
+                        self._active_sessions.pop(frame.session_id, None)
+                elif state.current is not previous:
+                    invalidated = "episode"
+            data = await self._encode_reply(frame, reply, invalidated=invalidated)
             if data:
                 self._cache_put(key, fp, data)
             if not fut.done():
@@ -1449,50 +1581,70 @@ class RpcEnvServer:
             if not fut.done():
                 fut.cancel()
 
+    async def _creation_done(self, frame: RpcFrame, creation: _Creation) -> None:
+        creation.waiters -= 1
+        if creation.waiters:
+            return
+        self._creations.pop(frame.request_id, None)
+        if creation.config is None:
+            return
+        # A later replay must never receive a released session ID.
+        key = ("full", frame.request_id)
+        cached = self._response_cache.get(key)
+        if cached is not None and cached[1] is creation.response:
+            error = self._reply(frame, SandboxError(ErrorCode.SESSION_NOT_FOUND, "creation expired"))
+            self._cache_put(key, cached[0], encode_frame(error))
+        await self._discard_creation(creation.config)
+
     async def _handle_connection(self, ws: ServerConnection) -> None:
         send_lock = asyncio.Lock()
         sem = asyncio.Semaphore(self.config.max_concurrent_requests)
         tasks: set[asyncio.Task[None]] = set()
+        pending: dict[str, tuple[RpcFrame, _Creation]] = {}
 
         async def _send_locked(payload: bytes) -> None:
             async with send_lock:
                 await ws.send(payload)
 
         async def _process_and_reply(frame: RpcFrame) -> None:
+            creation = None
+            if frame.message_type == MessageType.CREATE_SESSION and self._connections.get(id(ws)) in (None, "full"):
+                creation = self._creations.setdefault(frame.request_id, _Creation())
+                creation.waiters += 1
             try:
                 response_bytes = await self._handle_decoded_frame(frame, ws)
-                if response_bytes:
-                    await _send_locked(response_bytes)
+                if not response_bytes:
+                    return
+                delivery = creation if creation and creation.response is response_bytes else None
+                if delivery and frame.payload.get("_confirm_delivery") is True:
+                    # A completed send can sit unread past the client deadline.
+                    # Keep one waiter per socket until receipt or EOF.
+                    if frame.request_id not in pending:
+                        pending[frame.request_id] = (frame, delivery)
+                        delivery.waiters += 1
+                    delivery = None
+                await _send_locked(response_bytes)
+                if delivery:
+                    delivery.config = None  # Legacy peer.
             except ConnectionClosed:
                 pass
             finally:
                 sem.release()
+                if creation is not None:
+                    await self._creation_done(frame, creation)
 
         try:
             async for raw in ws:
-                if not isinstance(raw, (bytes, bytearray, memoryview)):
-                    invalid_cls = classify_error_code(ErrorCode.INVALID_FRAME)
-                    err = RpcFrame(
-                        message_type=MessageType.ERROR.value,
-                        request_id=f"text-{uuid4().hex[:8]}",
-                        payload={
-                            "code": ErrorCode.INVALID_FRAME.value,
-                            "message": "binary frames required",
-                            "details": {},
-                            "fault_owner": invalid_cls.fault_owner,
-                            "retryable": invalid_cls.retryable,
-                            "has_valid_reward": invalid_cls.has_valid_reward,
-                        },
-                    )
-                    await _send_locked(encode_frame(err))
-                    continue
-
+                binary = isinstance(raw, (bytes, bytearray, memoryview))
                 try:
+                    if not binary:
+                        raise SandboxError(ErrorCode.INVALID_FRAME, "binary frames required")
                     frame = decode_frame(raw)
                 except SandboxError as exc:
+                    prefix = "invalid" if binary else "text"
                     err = RpcFrame(
                         message_type=MessageType.ERROR.value,
-                        request_id=f"invalid-{uuid4().hex[:8]}",
+                        request_id=f"{prefix}-{uuid4().hex[:8]}",
                         payload=exc.to_error_payload(),
                     )
                     await _send_locked(encode_frame(err))
@@ -1500,6 +1652,14 @@ class RpcEnvServer:
 
                 if frame.message_type == MessageType.CLOSE.value:
                     break
+
+                if pending and frame.message_type == MessageType.HEARTBEAT:
+                    ack = frame.payload.get("creation_ack")
+                    if isinstance(ack, str) and ack in pending:
+                        request, creation = pending.pop(ack)
+                        creation.config = None
+                        await self._creation_done(request, creation)
+                        continue
 
                 # Process HELLO inline so authentication completes before
                 # any concurrent requests on the same socket are dispatched.
@@ -1521,6 +1681,8 @@ class RpcEnvServer:
             # A reconnect can await the same in-flight result by request ID.
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            for request, creation in pending.values():
+                await self._creation_done(request, creation)
             self._connections.pop(id(ws), None)
 
     # ------------------------------------------------------------------
@@ -1577,17 +1739,19 @@ class RpcEnvServer:
         on_ready: Callable[[str], None] | None = None,
     ) -> None:
         self._bg_loop = asyncio.get_running_loop()
-        await self.start()
-        self._stop_event = asyncio.Event()
-        if self._stop_requested:
-            self._stop_event.set()
-        if on_ready is not None:
-            on_ready(self.url)
         try:
+            await self.start()
+            self._stop_event = asyncio.Event()
+            if self._stop_requested:
+                self._stop_event.set()
+            if on_ready is not None:
+                on_ready(self.url)
             await self._stop_event.wait()
         finally:
-            await self.stop()
-            self._bg_loop = None
+            try:
+                await self.stop()
+            finally:
+                self._bg_loop = None
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -1611,36 +1775,23 @@ class RpcEnvServer:
         ready_evt = threading.Event()
         bg_error: list[BaseException] = []
 
-        def _io_thread() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._bg_loop = loop
-            try:
-                async def _run() -> None:
-                    await self.start()
-                    self._stop_event = asyncio.Event()
-                    if self._stop_requested:
-                        self._stop_event.set()
-                    ready_evt.set()
-                    if on_ready is not None:
-                        on_ready(self.url)
-                    await self._stop_event.wait()
-                    await self.stop()
+        def _ready(url: str) -> None:
+            ready_evt.set()
+            if on_ready is not None:
+                on_ready(url)
 
-                loop.run_until_complete(_run())
+        def _io_thread() -> None:
+            try:
+                asyncio.run(self.serve_forever(on_ready=_ready))
             except BaseException as exc:
                 bg_error.append(exc)
-                ready_evt.set()
-                self.dispatcher.stop()
             finally:
-                loop.close()
-                self._bg_loop = None
+                self.dispatcher.stop()
+                ready_evt.set()
 
         thread = threading.Thread(target=_io_thread, name="robosandbox-ws-io", daemon=True)
         thread.start()
         ready_evt.wait()
-        if bg_error:
-            raise bg_error[0]
 
         prev_handlers: dict[int, Any] = {}
         if install_signal_handlers and threading.current_thread() is threading.main_thread():
@@ -1654,11 +1805,17 @@ class RpcEnvServer:
         try:
             self.dispatcher.run_forever()
         finally:
-            self.request_stop()
-            thread.join(timeout=5.0)
-            for sig, prev in prev_handlers.items():
-                signal.signal(sig, prev)
-            self._handler.shutdown()
+            try:
+                self.request_stop()
+                thread.join(timeout=5.0)
+                if thread.is_alive():
+                    raise TimeoutError("RPC server IO thread did not stop within 5s")
+                if bg_error:
+                    raise bg_error[0]
+            finally:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+                self._handler.shutdown()
 
 
 def _start_parent_watcher(

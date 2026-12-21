@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import weakref
 from uuid import uuid4
 
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.session import expected_episode
+from ..base_env.session import expected_episode, late_action_result
 from .gateway import SessionGateway
 
 
@@ -67,17 +68,38 @@ class Local:
         finally:
             expected_episode.reset(token)
 
-    async def call_async(self, method, payload):
+    async def call_async(self, method, payload, *, on_result=None):
         gate, fn, params = self._prepare(method, payload)
         if not inspect.iscoroutinefunction(fn):
-            return await asyncio.to_thread(self.call, method, payload)
+            cancelled = threading.Event()
+
+            def run():
+                if cancelled.is_set():
+                    return None
+                result = self.call(method, payload)
+                if on_result is not None:
+                    on_result(result)
+                return result
+
+            try:
+                return await asyncio.to_thread(run)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
         token = expected_episode.set(gate.generation)
+        ids = params.get("env_ids") if method == "get_obs" else None
+        late_token = None
+        if on_result is not None:
+            late_token = late_action_result.set(
+                lambda raw: on_result(gate.project(raw, env_ids=ids))
+            )
         try:
-            ids = params.get("env_ids") if method == "get_obs" else None
             return gate.project(await fn(**params), env_ids=ids)
         except SandboxError as exc:
             raise SandboxError(exc.code, "operation failed") from None
         finally:
+            if late_token is not None:
+                late_action_result.reset(late_token)
             expected_episode.reset(token)
 
     def close(self):

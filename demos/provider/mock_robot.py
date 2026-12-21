@@ -184,11 +184,13 @@ class DemoSourceRobotEnv(BaseEnv):
         raw_ids = params.get("env_ids")
         is_partial = raw_ids is not None
         env_ids = [int(i) for i in raw_ids] if is_partial else list(range(n))
-        for i in env_ids:
-            self._step_counts[i] = 0
-            self._dones[i] = False
         with self._lock:
-            self._latest_obs = [self._make_obs(i) for i in range(n)]
+            if len(self._latest_obs) != n:
+                self._latest_obs = [{} for _ in range(n)]
+            for i in env_ids:
+                self._step_counts[i] = 0
+                self._dones[i] = False
+                self._latest_obs[i] = self._make_obs(i)
             subset = [self._latest_obs[i] for i in env_ids]
         return {
             "is_partial": is_partial,
@@ -238,6 +240,11 @@ class DemoSourceRobotEnv(BaseEnv):
             for seq in action_chunks
         ):
             raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must be nonempty and equally long")
+        # Reject a bad later command before advancing the first control step.
+        for i, commands in zip(ids, action_chunks):
+            if not self._dones[i]:
+                for action in commands:
+                    check_action(action, self._action_specs[i])
         before = list(self._step_counts)
         last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False

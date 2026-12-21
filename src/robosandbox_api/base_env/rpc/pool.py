@@ -16,19 +16,25 @@ Kubernetes ``StatefulSet`` + Headless Service DNS endpoints produced by
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from robosandbox_api.base_env.errors import (
     ErrorClassification,
     ErrorCode,
     SandboxError,
+    ServerRestartedError,
     classify_exception,
+    raise_for_sim_crash,
 )
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
+from robosandbox_api.base_env.source import _normalize_finish_result
+from robosandbox_api.base_env.types import clone_data
 from robosandbox_api.data_format import hold_action
 
 
@@ -74,9 +80,23 @@ class PodSlot:
 
     url: str
     client: AsyncRpcEnv | None = None
-    session_key: tuple[str, str | None, str] | None = None
+    session_key: tuple[str, str | None, str, int] | None = None
     unhealthy_until: float = 0.0
     consecutive_failures: int = 0
+    _session_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
+    # SessionState.create publishes a fresh config even if a provider recycles
+    # the same session ID. A lease holder can also replace the session directly.
+    _session_config: Mapping[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    _pending_close: AsyncRpcEnv | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _detach(self) -> AsyncRpcEnv | None:
+        client = self.client or self._pending_close
+        self.client = self._pending_close = None
+        self.session_key = None
+        self._session_config = None
+        return client
 
 
 @dataclass
@@ -128,10 +148,29 @@ class AsyncPodPool:
         self._request_timeout_s = float(request_timeout_s)
         self._quarantine_s = float(quarantine_s)
         self._async_env_cls = async_env_cls
-        self._slots: list[PodSlot] = [PodSlot(url=u.strip()) for u in urls if u.strip()]
+        self._slots: list[PodSlot] = []
+        seen: set[tuple[str, str, int | None, str, str]] = set()
+        for raw_url in urls:
+            url = raw_url.strip()
+            if not url:
+                continue
+            parts = urlsplit(url)
+            key = (
+                parts.scheme.lower(),
+                (parts.hostname or "").lower(),
+                parts.port,
+                parts.path.rstrip("/"),
+                parts.query,
+            )
+            if key in seen:
+                raise ValueError(
+                    f"AsyncPodPool requires unique Pod URLs (duplicate: {url!r})"
+                )
+            seen.add(key)
+            self._slots.append(PodSlot(url=url))
         if not self._slots:
             raise ValueError("AsyncPodPool received no non-empty Pod URLs")
-        self._queue: asyncio.Queue[PodSlot] = asyncio.Queue()
+        self._queue: asyncio.Queue[PodSlot | None] = asyncio.Queue()
         self._pending_requeues: set[asyncio.TimerHandle] = set()
         self._closed = False
         for slot in self._slots:
@@ -177,14 +216,19 @@ class AsyncPodPool:
 
     async def acquire(self) -> PodSlot:
         """Borrow one healthy Pod lease exclusively (quarantined Pods wait off-queue)."""
-        while True:
+        while not self._closed:
             slot = await self._queue.get()
+            if slot is None or self._closed:
+                # Pass the shutdown signal on to other blocked borrowers.
+                self._queue.put_nowait(None)
+                break
             now = time.monotonic()
             if slot.unhealthy_until <= now:
                 return slot
             # Defensive fallback if a slot was placed early: defer until quarantine expires.
             delay = slot.unhealthy_until - now
             self._schedule_requeue(slot, delay)
+        raise RuntimeError("AsyncPodPool is closed")
 
     def _schedule_requeue(self, slot: PodSlot, delay_s: float) -> None:
         if self._closed:
@@ -192,17 +236,13 @@ class AsyncPodPool:
         if delay_s <= 0.0:
             self._queue.put_nowait(slot)
             return
-        loop = asyncio.get_running_loop()
-        handle_box: list[asyncio.TimerHandle] = []
 
         def _put_back() -> None:
-            if handle_box:
-                self._pending_requeues.discard(handle_box[0])
+            self._pending_requeues.discard(handle)
             if not self._closed:
                 self._queue.put_nowait(slot)
 
-        handle = loop.call_later(delay_s, _put_back)
-        handle_box.append(handle)
+        handle = asyncio.get_running_loop().call_later(delay_s, _put_back)
         self._pending_requeues.add(handle)
 
     async def release(
@@ -213,45 +253,34 @@ class AsyncPodPool:
         reset_client: bool = False,
     ) -> None:
         """Return a Pod lease to the pool, deferring quarantined Pods off-queue."""
-        if reset_client or mark_unhealthy:
-            if slot.client is not None:
-                try:
-                    await slot.client.close()
-                except Exception:
-                    pass
-                slot.client = None
-            slot.session_key = None
-        if mark_unhealthy:
-            slot.consecutive_failures += 1
-            backoff = min(self._quarantine_s * slot.consecutive_failures, 60.0)
-            slot.unhealthy_until = time.monotonic() + backoff
+        try:
+            if reset_client or mark_unhealthy or self._closed:
+                await _complete_before_cancel(_close_slot(slot))
+        finally:
+            if mark_unhealthy:
+                slot.consecutive_failures += 1
+                backoff = min(self._quarantine_s * slot.consecutive_failures, 60.0)
+                slot.unhealthy_until = time.monotonic() + backoff
+            else:
+                slot.consecutive_failures = 0
+                slot.unhealthy_until = 0.0
+                backoff = 0.0
             self._schedule_requeue(slot, backoff)
-        else:
-            slot.consecutive_failures = 0
-            slot.unhealthy_until = 0.0
-            if not self._closed:
-                self._queue.put_nowait(slot)
 
     @asynccontextmanager
     async def lease(self) -> AsyncIterator[PodSlot]:
         """Borrow a :class:`PodSlot` exclusively and automatically release / quarantine on error."""
         slot = await self.acquire()
         unhealthy = False
-        reset_client = False
+        completed = False
         try:
             yield slot
+            completed = True
         except Exception as exc:
-            err_cls = classify_exception(exc)
-            if err_cls.fault_owner != "policy":
-                reset_client = True
-                if (
-                    isinstance(exc, SandboxError)
-                    and exc.code in (ErrorCode.SIMULATOR_CRASHED, ErrorCode.ENV_TIMEOUT)
-                ) or err_cls.fault_owner == "infra":
-                    unhealthy = True
+            unhealthy = _needs_quarantine(classify_exception(exc))
             raise
         finally:
-            await self.release(slot, mark_unhealthy=unhealthy, reset_client=reset_client)
+            await self.release(slot, mark_unhealthy=unhealthy, reset_client=not completed)
 
     async def ensure_session(
         self,
@@ -263,36 +292,79 @@ class AsyncPodPool:
         max_steps: int = 20,
     ) -> AsyncRpcEnv:
         """Connect to ``slot.url`` and reuse its active train session when config matches."""
-        if slot.client is None:
-            slot.client = self._async_env_cls(
-                RpcConfig(
-                    url=slot.url,
-                    auth_token=self._auth_token,
-                    request_timeout_s=self._request_timeout_s,
-                    max_connect_attempts=2,
-                    connect_retry_delay_s=0.2,
-                )
-            )
-            await slot.client.connect()
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
+        async with slot._session_lock:
+            if self._closed:
+                raise RuntimeError("AsyncPodPool is closed")
+            desired_key = (task_name, env_cfg_type, image_encoding, max_steps)
+            if (
+                slot.client is not None and slot.client.session_id and slot.client.is_connected
+                and slot.session_key == desired_key
+                and slot._session_config is slot.client._session.config
+            ):
+                return slot.client
 
-        desired_key = (task_name, env_cfg_type, image_encoding)
-        if slot.session_key != desired_key or not slot.client.session_id:
-            if slot.client.session_id:
+            # A caller can catch errors inside lease(). Retire the old binding
+            # before the first await and publish only a verified replacement.
+            client = slot._detach()
+            if client is not None and client.session_id:
                 try:
-                    await slot.client.close_session()
-                except SandboxError:
-                    pass
-            await slot.client.create_session(
-                tasks=task_name,
-                env_cfg_type=env_cfg_type,
-                num_envs=1,
-                terminate_on_success=True,
-                image_encoding=image_encoding,
-                max_steps=max_steps,
-                force=True,
-            )
+                    reusable = await _complete_before_cancel(_release_session(client, attempts=2))
+                except BaseException:
+                    if client.session_id:
+                        slot._pending_close = client
+                    with suppress(Exception):
+                        await client.close()
+                    raise
+                if not reusable:
+                    await client.close()
+                    client = None
+            elif client is not None and not client.is_connected:
+                await client.close()
+                client = None
+            if client is None:
+                client = self._async_env_cls(
+                    RpcConfig(
+                        url=slot.url,
+                        auth_token=self._auth_token,
+                        request_timeout_s=self._request_timeout_s,
+                        max_connect_attempts=2,
+                        connect_retry_delay_s=0.2,
+                    )
+                )
+            try:
+                if not client.is_connected:
+                    await client.connect()
+                await _complete_before_cancel(
+                    client.create_session(
+                        tasks=task_name,
+                        env_cfg_type=env_cfg_type,
+                        num_envs=1,
+                        terminate_on_success=True,
+                        image_encoding=image_encoding,
+                        max_steps=max_steps,
+                    )
+                )
+                specs = client.task_specs
+                if len(specs) != 1 or specs[0].get("task_name") != task_name:
+                    raise _invalid_rollout(f"expected one slot for task {task_name!r}")
+                profile = specs[0].get("env_cfg_type")
+                if env_cfg_type is not None and profile is not None and (
+                    not isinstance(profile, str)
+                    or profile.casefold().replace("-", "_") != env_cfg_type.casefold().replace("-", "_")
+                ):
+                    raise _invalid_rollout(f"requested robot {env_cfg_type!r}, provider resolved {profile!r}")
+                if self._closed:
+                    raise RuntimeError("AsyncPodPool is closed")
+            except BaseException:
+                await _complete_before_cancel(_close_client(slot, client))
+                raise
+
+            slot.client = client
+            slot._session_config = client._session.config
             slot.session_key = desired_key
-        return slot.client
+            return client
 
     async def run_rollout(
         self,
@@ -311,15 +383,14 @@ class AsyncPodPool:
     ) -> RolloutOutcome:
         """Run one rollout with fault-classified retry & automatic Pod failover."""
         t0 = time.perf_counter()
-        last_cls: ErrorClassification | None = None
-        last_err: str | None = None
-        last_url = ""
 
+        infra_retries = sim_retries = 0
         for attempt in range(1, max(1, max_attempts) + 1):
             slot = await self.acquire()
-            last_url = slot.url
+            outcome = RolloutOutcome(
+                episode_idx=episode_idx, pod_url=slot.url, ok=False, has_valid_reward=False, attempts=attempt
+            )
             unhealthy = False
-            reset_client = False
             try:
                 env = await self.ensure_session(
                     slot,
@@ -328,114 +399,69 @@ class AsyncPodPool:
                     image_encoding=image_encoding,
                     max_steps=max_steps,
                 )
-                await env.reset(seeds=[seed])
-                spec = env.action_spec
-                steps_run = 0
-
-                for _ in range(max_steps):
-                    obs = (await env.get_obs())["observations"][0]
-                    action = (
-                        await _maybe_await(policy_fn(obs, spec))
-                        if policy_fn is not None
-                        else _default_action(spec, obs)
-                    )
-                    step_res = await env.take_action([action])
-                    steps_run += int(step_res["executed"][0])
-                    if step_res["dones"][0]:
-                        break
-
-                fin = await env.finish()
-                score = float((fin.get("scores") or [0.0])[0])
-                goal_success = bool((fin.get("goal_success") or [False])[0])
-                outcome = RolloutOutcome(
-                    episode_idx=episode_idx,
-                    pod_url=slot.url,
-                    ok=True,
-                    has_valid_reward=True,
-                    score=score,
-                    goal_success=goal_success,
-                    steps=steps_run,
-                    attempts=attempt,
-                    wall_s=round(time.perf_counter() - t0, 4),
+                outcome.score, outcome.goal_success, outcome.steps = await _run_episode(
+                    env, seed, max_steps, policy_fn
                 )
-                if stats is not None:
-                    stats.total_rollouts += 1
-                    stats.succeeded += 1
-                    stats.outcomes.append(outcome)
-                return outcome
-
+                outcome.ok = outcome.has_valid_reward = True
+                break
             except Exception as exc:
-                err_cls = classify_exception(exc)
-                last_cls = err_cls
-                last_err = str(exc)
-
-                if err_cls.fault_owner == "policy":
-                    if slot.client is not None and slot.client.session_id:
-                        try:
+                error = classify_exception(exc)
+                outcome.fault_owner = error.fault_owner
+                outcome.error_code = error.code.value if error.code is not None else None
+                outcome.error = str(exc)
+                if error.fault_owner == "policy":
+                    if slot.client is not None and slot.client.batch_id:
+                        with suppress(Exception):
                             await slot.client.abort(reason="policy_error")
-                        except Exception:
-                            reset_client = True
-                    if stats is not None:
-                        stats.policy_failures += 1
                     break
-
-                reset_client = True
-                if (
-                    isinstance(exc, SandboxError)
-                    and exc.code in (ErrorCode.SIMULATOR_CRASHED, ErrorCode.ENV_TIMEOUT)
-                ) or err_cls.fault_owner == "infra":
-                    unhealthy = True
-                if stats is not None:
-                    if err_cls.fault_owner == "infra":
-                        stats.infra_retries += 1
-                    else:
-                        stats.sim_retries += 1
-                if not err_cls.retryable or attempt >= max_attempts:
-                    break
-            finally:
-                await self.release(
-                    slot, mark_unhealthy=unhealthy, reset_client=reset_client
+                unhealthy = _needs_quarantine(error)
+                rollout_retryable = error.retryable or (
+                    error.code in (ErrorCode.TIMEOUT, ErrorCode.ENV_TIMEOUT)
                 )
+                if not rollout_retryable or attempt >= max_attempts:
+                    break
+                if error.fault_owner == "infra":
+                    infra_retries += 1
+                else:
+                    sim_retries += 1
+            finally:
+                try:
+                    await self.release(slot, mark_unhealthy=unhealthy, reset_client=not outcome.ok)
+                except (SandboxError, ConnectionError, OSError):
+                    # A hung or crashed Pod may refuse close_session() right now.
+                    # _close_client kept _pending_close and release() quarantined it;
+                    # allow failover to a healthy Pod rather than aborting the rollout.
+                    if outcome.ok:
+                        raise
 
-        outcome = RolloutOutcome(
-            episode_idx=episode_idx,
-            pod_url=last_url,
-            ok=False,
-            has_valid_reward=False,
-            attempts=max_attempts if (last_cls and last_cls.retryable) else 1,
-            fault_owner=last_cls.fault_owner if last_cls else "sim",
-            error_code=(
-                last_cls.code.value
-                if (last_cls and last_cls.code is not None)
-                else None
-            ),
-            error=last_err,
-            wall_s=round(time.perf_counter() - t0, 4),
-        )
+        # Reporting failures must never trigger another rollout.
+        outcome.wall_s = round(time.perf_counter() - t0, 4)
         if stats is not None:
-            stats.total_rollouts += 1
-            stats.dropped_invalid_reward += 1
             stats.outcomes.append(outcome)
+            stats.total_rollouts += 1
+            stats.infra_retries += infra_retries
+            stats.sim_retries += sim_retries
+            if outcome.ok:
+                stats.succeeded += 1
+            else:
+                stats.dropped_invalid_reward += 1
+                if outcome.fault_owner == "policy":
+                    stats.policy_failures += 1
         return outcome
 
     async def close(self) -> None:
-        self._closed = True
+        if not self._closed:
+            self._closed = True
+            self._queue.put_nowait(None)
         for handle in list(self._pending_requeues):
             handle.cancel()
         self._pending_requeues.clear()
-        for slot in self._slots:
-            if slot.client is not None:
-                try:
-                    if slot.client.session_id:
-                        await slot.client.close_session()
-                except Exception:
-                    pass
-                try:
-                    await slot.client.close()
-                except Exception:
-                    pass
-                slot.client = None
-            slot.session_key = None
+        results = await _complete_before_cancel(
+            asyncio.gather(*(_close_slot(slot) for slot in self._slots), return_exceptions=True)
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def __aenter__(self) -> AsyncPodPool:
         return self
@@ -444,19 +470,156 @@ class AsyncPodPool:
         await self.close()
 
 
-async def _maybe_await(val: Any) -> Any:
-    if asyncio.iscoroutine(val) or isinstance(val, asyncio.Future):
-        return await val
-    return val
+def _needs_quarantine(error: ErrorClassification) -> bool:
+    return error.fault_owner == "infra" or (
+        error.fault_owner == "sim" and error.code in (ErrorCode.SIMULATOR_CRASHED, ErrorCode.ENV_TIMEOUT)
+    )
 
 
-def _default_action(spec: dict[str, Any] | None, obs: dict[str, Any] | None = None) -> dict[str, Any]:
+def _invalid_rollout(message: str) -> SandboxError:
+    return SandboxError(ErrorCode.INVALID_FRAME, message, fault_owner="sim")
+
+
+async def _complete_before_cancel(operation: Awaitable[Any]) -> Any:
+    # Don't lose a newly allocated session ID or requeue a slot halfway through cleanup.
+    task = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await task
+        raise
+
+
+async def _close_slot(slot: PodSlot) -> None:
+    async with slot._session_lock:
+        client = slot._detach()
+        if client is not None:
+            await _close_client(slot, client)
+
+
+async def _release_session(client: AsyncRpcEnv, *, attempts: int = 1) -> bool:
+    """Close any previous reservation on ``client``. Return False if the server restarted."""
+    for attempt in range(attempts):
+        if not client.session_id:
+            return True
+        try:
+            if not client.is_connected:
+                await client.connect()
+            if (await client.close_session()).get("ok", True) is not True:
+                raise _invalid_rollout("provider did not confirm session close")
+            return True
+        except ServerRestartedError:
+            return False
+        except (SandboxError, ConnectionError, OSError) as exc:
+            if isinstance(exc, SandboxError) and exc.code == ErrorCode.SESSION_NOT_FOUND:
+                if client.session_id:
+                    client._clear_session()
+                return True
+            if attempt + 1 >= attempts:
+                raise
+    return True
+
+
+async def _close_client(slot: PodSlot, client: AsyncRpcEnv) -> None:
+    try:
+        # Retry only the original reservation. A recycled ID belongs to someone else.
+        await _release_session(client, attempts=2)
+    except BaseException:
+        # Retain the original session generation for cleanup, never for reuse.
+        if client.session_id:
+            slot._pending_close = client
+        raise
+    finally:
+        await client.close()
+
+
+def _single(result: Mapping[str, Any], key: str, kind: type) -> Any:
+    """Read one typed slot without treating boolean flags as step counts."""
+    values = result.get(key)
+    if not isinstance(values, list) or len(values) != 1 or type(values[0]) is not kind:
+        raise _invalid_rollout(f"expected one {kind.__name__} in {key}")
+    return values[0]
+
+
+async def _run_episode(
+    env: AsyncRpcEnv,
+    seed: int,
+    max_steps: int,
+    policy_fn: Callable[[dict[str, Any], dict[str, Any] | None], Any] | None,
+) -> tuple[float, bool, int]:
+    reset = await env.reset(seeds=[seed])
+    limit = _single(reset, "max_steps_per_env", int)
+    if limit < 1:
+        raise _invalid_rollout("reset must report one positive step limit")
+
+    # Either limit can stop the loop. Only a confirmed terminal step earns a reward.
+    for steps in range(1, min(max_steps, limit) + 1):
+        snapshot = await env.get_obs()
+        if _single(snapshot, "dones", bool) or _single(snapshot, "step_counts", int) != steps - 1:
+            raise _invalid_rollout("expected an active slot at the previous control step")
+        obs = snapshot["observations"][0]
+        if policy_fn is None:
+            state_spec = (env.task_specs[0].get("metadata") or {}).get("state_spec") if env.task_specs else None
+            action = _default_action(env.action_spec, obs, state_spec=state_spec)
+        else:
+            try:
+                action = policy_fn(obs, clone_data(env.action_spec))
+                if inspect.isawaitable(action):
+                    action = await action
+            except Exception as exc:
+                raise SandboxError(ErrorCode.INVALID_ACTION, f"policy failed: {exc}") from exc
+        step = await env.take_action([action])
+        if not _single(step, "executed", bool) or _single(step, "step_counts", int) != steps:
+            raise _invalid_rollout("expected one executed step and a matching step count")
+        if _single(step, "dones", bool):
+            break
+    else:
+        raise _invalid_rollout("step limit reached without a terminal state")
+
+    fin = _normalize_finish_result(await env.finish(), expected=1)
+    raise_for_sim_crash(fin)
+    summary = fin["summary"]
+    if (
+        fin["dones"] != [True]
+        or fin["step_counts"] != [steps]
+        or type(summary.get("valid_count", 1)) is not int
+        or summary.get("valid_count", 1) != 1
+        or summary.get("invalid_env_ids", []) != []
+    ):
+        raise _invalid_rollout("finish did not confirm a valid, completed rollout")
+    return fin["scores"][0], fin["goal_success"][0], steps
+
+
+def _default_action(
+    spec: dict[str, Any] | None,
+    obs: dict[str, Any] | None = None,
+    *,
+    state_spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Hold each absolute field at its reading, with zero targets where a reading is missing."""
     if not spec:
         raise SandboxError(
             ErrorCode.INVALID_ACTION, "the session declares no action_spec; pass policy_fn"
         )
-    return hold_action(obs or {}, spec, fill_missing=True)
+    action = hold_action(obs or {}, spec, fill_missing=True)
+    if isinstance(state_spec, Mapping):
+        for part, fields in action.items():
+            if "joint_state" not in fields:
+                continue
+            target = (spec.get(part) or {}).get("joint_state") or {}
+            names = ((state_spec.get(part) or {}).get("joint_state") or {}).get("names")
+            if (
+                target.get("mode", "absolute") == "absolute"
+                and names
+                and target.get("names")
+                and list(names) != list(target["names"])
+            ):
+                raise SandboxError(
+                    ErrorCode.INVALID_ACTION,
+                    f"inconsistent state and action joint order for {part}; pass policy_fn",
+                )
+    return action
 
 
 __all__ = [

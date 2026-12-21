@@ -7,6 +7,7 @@ Separates infrastructure, simulator, and caller/policy faults so RL trainers
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
@@ -174,6 +175,19 @@ class SandboxError(Exception):
             "retryable": self.retryable,
             "has_valid_reward": self.has_valid_reward,
         }
+
+
+def raise_for_sim_crash(result: Mapping[str, Any]) -> None:
+    """Do not aggregate a simulator failure as a policy outcome."""
+    crashed = [
+        i for i, entry in enumerate(result.get("reward_breakdown", ()))
+        if isinstance(entry, Mapping) and entry.get("terminal_reason") == "sim_crash"
+    ]
+    if crashed:
+        raise SandboxError(
+            ErrorCode.SIMULATOR_CRASHED, f"finish reported sim_crash in slots {crashed}",
+            details={"env_ids": crashed},
+        )
 
 
 class ServerRestartedError(ConnectionError):

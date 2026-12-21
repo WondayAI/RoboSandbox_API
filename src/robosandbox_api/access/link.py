@@ -6,7 +6,7 @@ import threading
 
 from ..base_env.doc import LINK_OPERATIONS, distinct_specs, render_doc
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.session import action_env_ids, select_env_ids
+from ..base_env.session import action_env_ids, select_env_ids, slot_ids
 from ..base_env.types import (
     GetObsResult,
     TakeActionChunkResult,
@@ -31,9 +31,12 @@ class _Snapshot:
 
     def _update(self, result):
         with self._lock:
-            for key in ("dones", "step_counts"):
-                if key in result:
-                    self._data[key] = clone_data(result[key])
+            # A fixed episode cannot lose steps or reactivate a finished slot.
+            for key in ("step_counts", "dones"):
+                if any(new < old for new, old in zip(result[key], self._data[key])):
+                    return result
+            self._data["step_counts"] = list(result["step_counts"])
+            self._data["dones"] = list(result["dones"])
         return result
 
     @property
@@ -74,10 +77,11 @@ class _Snapshot:
     def initial_obs(self, env_ids=None):
         """Copy the initial frames without an RPC."""
         self._check_open()
+        ids = slot_ids(env_ids, self.num_envs)
         with self._lock:
             observations = self._data["observations"]
             return clone_data(
-                observations if env_ids is None else [observations[i] for i in env_ids]
+                observations if ids is None else [observations[i] for i in ids]
             )
 
     def _action_payload(self, value, env_ids, *, key="actions"):
@@ -127,7 +131,7 @@ class SessionLink(_Snapshot):
         return self._transport.call(method, payload)
 
     def get_obs(self, env_ids=None) -> GetObsResult:
-        return self._call("get_obs", env_ids=env_ids)
+        return self._call("get_obs", env_ids=slot_ids(env_ids, self.num_envs))
 
     def take_action(self, actions, env_ids=None) -> TakeActionResult:
         return self._update(self._call("take_action", **self._action_payload(actions, env_ids)))
@@ -138,7 +142,7 @@ class SessionLink(_Snapshot):
         )
 
     def cancel_chunk(self, env_ids=None):
-        return self._call("cancel_chunk", env_ids=env_ids)
+        return self._call("cancel_chunk", env_ids=slot_ids(env_ids, self.num_envs))
 
     def close(self):
         if not self._closed:
@@ -154,23 +158,33 @@ class SessionLink(_Snapshot):
 
 
 class AsyncSessionLink(_Snapshot):
-    async def _call(self, method, **payload):
+    async def _call(self, method, *, on_result=None, **payload):
         self._check_open()
-        return await self._transport.call_async(method, payload)
+        if on_result is None:
+            return await self._transport.call_async(method, payload)
+        return await self._transport.call_async(method, payload, on_result=on_result)
 
     async def get_obs(self, env_ids=None) -> GetObsResult:
-        return await self._call("get_obs", env_ids=env_ids)
+        return await self._call("get_obs", env_ids=slot_ids(env_ids, self.num_envs))
 
     async def take_action(self, actions, env_ids=None) -> TakeActionResult:
-        return self._update(await self._call("take_action", **self._action_payload(actions, env_ids)))
+        return self._update(
+            await self._call(
+                "take_action", on_result=self._update, **self._action_payload(actions, env_ids)
+            )
+        )
 
     async def take_action_chunk(self, action_chunks, env_ids=None) -> TakeActionChunkResult:
         return self._update(
-            await self._call("take_action_chunk", **self._action_payload(action_chunks, env_ids, key="action_chunks"))
+            await self._call(
+                "take_action_chunk",
+                on_result=self._update,
+                **self._action_payload(action_chunks, env_ids, key="action_chunks"),
+            )
         )
 
     async def cancel_chunk(self, env_ids=None):
-        return await self._call("cancel_chunk", env_ids=env_ids)
+        return await self._call("cancel_chunk", env_ids=slot_ids(env_ids, self.num_envs))
 
     async def close(self):
         if not self._closed:

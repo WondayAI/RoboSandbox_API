@@ -243,3 +243,11 @@ def test_source_and_link_describe_only_what_each_caller_may_use():
             assert [row["path"] for row in robot["control_mapping"]] == [
                 "left_arm/joint_state", "left_arm/ee_pose", "right_arm/joint_state", "right_arm/ee_pose",
             ]
+
+
+def test_unknown_action_mode_never_becomes_a_zero_hold():
+    spec = {"arm": {"joint_state": {"shape": [1], "mode": "absolut"}}}
+    with pytest.raises(ValueError, match="mode"):
+        hold_action({"state": {"arm": {"joint_state": [0.5]}}}, spec)
+    with pytest.raises(ValueError, match="mode"):
+        check_action_spec(spec)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 import math
 from numbers import Integral, Real
 import threading
@@ -19,12 +20,18 @@ from uuid import uuid4
 import numpy as np
 
 from .session import (
+    Episode,
     SessionState,
+    accepts_env_ids,
     action_env_ids,
     build_session_result,
+    invalid_provider_result,
     select_env_ids,
     session_action_spec,
     session_task_specs,
+    slot_ids,
+    step_status,
+    validate_reset,
 )
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
@@ -90,8 +97,60 @@ def serialize_max_steps(
     )
 
 
-def _invalid_result(message: str) -> SandboxError:
-    return SandboxError(ErrorCode.INVALID_FRAME, message, fault_owner="sim")
+def _session_params(
+    *, sensors: dict[str, bool], image_encoding: ImageEncoding, jpeg_quality: int,
+    auto_reset: bool, terminate_on_success: bool, force: bool, reward_mode: RewardMode | None,
+    tasks: str | Sequence[str] | Mapping[str, int] | None, task_name: str | None,
+    env_cfg_type: str | None, num_envs: int | None,
+    max_steps: int | Sequence[int] | Mapping[str, int] | None, output_subdir: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "sensors": sensors,
+        "image_encoding": image_encoding,
+        "jpeg_quality": int(jpeg_quality),
+        "auto_reset": bool(auto_reset),
+        "terminate_on_success": bool(terminate_on_success),
+        "force": bool(force),
+    }
+    if reward_mode is not None:
+        payload["reward_mode"] = reward_mode
+    if tasks is not None:
+        payload["tasks"] = serialize_tasks(tasks)
+    if task_name is not None:
+        payload["task_name"] = str(task_name)
+    if env_cfg_type is not None:
+        payload["env_cfg_type"] = str(env_cfg_type)
+    if num_envs is not None:
+        payload["num_envs"] = int(num_envs)
+    if max_steps is not None:
+        payload["max_steps"] = serialize_max_steps(max_steps)
+    if output_subdir is not None:
+        payload["output_subdir"] = str(output_subdir)
+    return payload
+
+
+def _reset_params(
+    num_envs: int | None, *, env_ids: Sequence[int] | None, seeds: Sequence[int] | None,
+    layout_ids: Sequence[str | int | None] | None,
+    max_steps: int | Sequence[int] | Mapping[str, int] | None,
+    record_video: bool, hard_reset: bool, video_tag: str | None, batch_id: str | None,
+    has_episode: bool = True,
+) -> tuple[dict[str, Any], list[int] | None]:
+    ids = validate_reset(
+        dict(env_ids=env_ids, seeds=seeds, layout_ids=layout_ids, max_steps=max_steps),
+        num_envs, has_episode=has_episode,
+    )
+    payload: dict[str, Any] = {"record_video": bool(record_video), "hard_reset": bool(hard_reset)}
+    for key, values in (("env_ids", ids), ("seeds", seeds), ("layout_ids", layout_ids)):
+        if values is not None:
+            payload[key] = list(values)
+    if max_steps is not None:
+        payload["max_steps"] = serialize_max_steps(max_steps)
+    if video_tag is not None:
+        payload["video_tag"] = str(video_tag)
+    if batch_id is not None:
+        payload["batch_id"] = str(batch_id)
+    return payload, ids
 
 
 def _score_vector(values: Any, key: str, expected: int | None) -> list[Any]:
@@ -102,36 +161,36 @@ def _score_vector(values: Any, key: str, expected: int | None) -> list[Any]:
         or isinstance(values, (str, bytes, bytearray, memoryview))
         or (expected is not None and len(values) != expected)
     ):
-        raise _invalid_result(f"{key} must match the requested slots")
+        raise invalid_provider_result(f"{key} must match the requested slots")
     return list(values)
 
 
 def _normalize_score_result(raw: Mapping[str, Any], *, expected: int | None = None) -> ScoreResult:
     if not isinstance(raw, Mapping):
-        raise _invalid_result("score result must be a mapping")
+        raise invalid_provider_result("score result must be a mapping")
     values = _score_vector(raw.get("scores"), "scores", expected)
     message = "scores must contain finite real numbers"
     if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in values):
-        raise _invalid_result(message)
+        raise invalid_provider_result(message)
     try:
         scores = [float(v) for v in values]
     except (ValueError, OverflowError) as exc:
-        raise _invalid_result(message) from exc
+        raise invalid_provider_result(message) from exc
     if not all(math.isfinite(v) for v in scores):
-        raise _invalid_result(message)
+        raise invalid_provider_result(message)
     n = len(scores)
 
     def flags(key: str, default: list[bool]) -> list[bool]:
         items = _score_vector(raw.get(key, default), key, n)
         if any(not isinstance(v, (bool, np.bool_)) for v in items):
-            raise _invalid_result(f"{key} must contain booleans")
+            raise invalid_provider_result(f"{key} must contain booleans")
         return [bool(v) for v in items]
 
     goal_success = flags("goal_success", [s >= 1.0 for s in scores])
     dones = flags("dones", [False] * n)
     counts = _score_vector(raw.get("step_counts", [0] * n), "step_counts", n)
     if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Integral) or v < 0 for v in counts):
-        raise _invalid_result("step_counts must contain nonnegative integers")
+        raise invalid_provider_result("step_counts must contain nonnegative integers")
 
     raw_bd = raw.get("reward_breakdown")
     if not isinstance(raw_bd, Sequence) or isinstance(raw_bd, (str, bytes)) or len(raw_bd) != n:
@@ -154,7 +213,13 @@ def _normalize_score_result(raw: Mapping[str, Any], *, expected: int | None = No
     )
 
 
-def _normalize_finish_result(raw: Mapping[str, Any], *, expected: int | None = None) -> FinishResult:
+def _normalize_finish_result(
+    raw: Mapping[str, Any], *, expected: int | None = None, snapshot: Mapping[str, Any] | None = None,
+) -> FinishResult:
+    # A minimal score hook may omit execution data. Only backfill from the
+    # committed episode, before normalization loses the distinction from False/0.
+    if snapshot is not None and isinstance(raw, Mapping):
+        raw = {"dones": snapshot["dones"], "step_counts": snapshot["step_counts"], **raw}
     res: dict[str, Any] = dict(_normalize_score_result(raw, expected=expected))
     for key in ("artifacts", "video_paths"):
         if key in raw:
@@ -162,17 +227,23 @@ def _normalize_finish_result(raw: Mapping[str, Any], *, expected: int | None = N
     scores: list[float] = res["scores"]
     goal_success: list[bool] = res["goal_success"]
     n = len(scores)
-    if not isinstance(raw.get("summary", {}), Mapping):
-        raise _invalid_result("finish summary must be a mapping")
-    summary = dict(raw.get("summary", {}))
+    # score() tolerates missing details. At finish, a malformed supplied
+    # vector could silently discard a sim_crash entry during normalization.
+    breakdown = raw.get("reward_breakdown")
+    if breakdown is not None and (
+        not isinstance(breakdown, (list, tuple)) or len(breakdown) != n
+        or any(not isinstance(entry, Mapping) for entry in breakdown)
+    ):
+        raise invalid_provider_result("finish reward_breakdown must provide one mapping per slot")
+    summary = raw.get("summary", {})
+    if not isinstance(summary, Mapping):
+        raise invalid_provider_result("finish summary must be a mapping")
+    summary = dict(summary)
     count = summary.setdefault("num_envs", n)
     if type(count) is not int or count != n:
-        raise _invalid_result("summary.num_envs must match the session slots")
+        raise invalid_provider_result("summary.num_envs must match the session slots")
     summary.setdefault("mean_score", sum(scores) / n if n else 0.0)
-    summary.setdefault(
-        "success_rate",
-        sum(1 for g in goal_success if g) / n if n else 0.0,
-    )
+    summary.setdefault("success_rate", sum(goal_success) / n if n else 0.0)
     res["summary"] = summary
     return res  # type: ignore[return-value]
 
@@ -189,6 +260,8 @@ class BaseEnv(ABC):
     def __init__(self) -> None:
         self._write_lock = threading.RLock()
         self._session = SessionState()
+        self._step_accepts_ids = accepts_env_ids(self._on_take_action)
+        self._chunk_accepts_ids = accepts_env_ids(self._on_take_action_chunk)
         self._cancel_event = threading.Event()
         self._chunk_active = False
         self._cancel_boundary_ids: frozenset[int] | None = None
@@ -225,11 +298,16 @@ class BaseEnv(ABC):
     @property
     def action_spec(self) -> ActionSpec | None:
         """Slot 0's action spec. Read ``task_specs[i]`` when slots differ."""
-        return clone_data(self._active_action_spec) if self._active_action_spec is not None else None
+        return clone_data(self._active_action_spec)
 
     @property
     def task_specs(self) -> tuple[TaskSpec, ...]:
-        return tuple(clone_data(s) for s in self._active_task_specs)
+        return clone_data(self._active_task_specs)
+
+    def control_status(self) -> dict[str, list]:
+        """Read committed counters and flags locally without fetching camera frames."""
+        snapshot = self._session.require().snapshot
+        return {key: list(snapshot[key]) for key in ("step_counts", "dones")}
 
     # ------------------------------------------------------------------
     # Subclass hooks (implement the environment logic here)
@@ -423,52 +501,36 @@ class BaseEnv(ABC):
             if reward_mode is not None and reward_mode not in supported_rewards:
                 raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "unsupported reward mode")
             resolved_reward_mode = reward_mode or next(iter(supported_rewards), None)
-            params: dict[str, Any] = {
-                "sensors": sensor_options(sensors, caps),
-                "image_encoding": image_encoding,
-                "jpeg_quality": int(jpeg_quality),
-                "auto_reset": bool(auto_reset),
-                "terminate_on_success": bool(terminate_on_success),
-                "force": bool(force),
-            }
-            if resolved_reward_mode is not None:
-                params["reward_mode"] = resolved_reward_mode
-            if tasks is not None:
-                params["tasks"] = serialize_tasks(tasks)
-            if task_name is not None:
-                params["task_name"] = str(task_name)
-            if env_cfg_type is not None:
-                params["env_cfg_type"] = str(env_cfg_type)
-            if num_envs is not None:
-                params["num_envs"] = int(num_envs)
-            if max_steps is not None:
-                params["max_steps"] = serialize_max_steps(max_steps)
-            if output_subdir is not None:
-                params["output_subdir"] = str(output_subdir)
+            params = _session_params(
+                sensors=sensor_options(sensors, caps), image_encoding=image_encoding, jpeg_quality=jpeg_quality,
+                auto_reset=auto_reset, terminate_on_success=terminate_on_success, force=force,
+                reward_mode=resolved_reward_mode, tasks=tasks, task_name=task_name, env_cfg_type=env_cfg_type,
+                num_envs=num_envs, max_steps=max_steps, output_subdir=output_subdir,
+            )
             if extra:
                 if set(extra).intersection(params):
                     raise SandboxError(ErrorCode.INVALID_FRAME, "duplicate session parameters")
                 params.update(extra)
 
+            sid = self._active_session_id
             self._session.end()
-            res = dict(self._on_create_session(params))
-            sid = str(res.setdefault("session_id", f"sess-{uuid4().hex[:12]}"))
-            for key in ("sensors", "terminate_on_success", "auto_reset"):
-                res.setdefault(key, params[key])
-
             try:
+                res = dict(self._on_create_session(params))
+                sid = str(res.setdefault("session_id", f"sess-{uuid4().hex[:12]}"))
+                for key in ("sensors", "terminate_on_success", "auto_reset"):
+                    res.setdefault(key, params[key])
                 resolved_specs = self._resolve_session_task_specs(res)
                 result = build_session_result(res, params, resolved_specs)
-            except Exception:
-                # The provider has replaced any previous session with this one.
-                self._active_session_id = None
-                self._active_batch_id = None
-                self._clear_session_specs()
-                self._on_close_session(sid)
+                self._session.create(result)
+            except BaseException:
+                # A failed force replacement may already have mutated the provider.
+                self._clear_session()
+                if sid is not None:
+                    with suppress(Exception):
+                        self._on_close_session(sid)
                 raise
 
             self._active_session_id = sid
-            self._session.create(result)
             self._active_batch_id = None
             self._active_env_cfg_type = env_cfg_type
             self._active_task_specs = tuple(clone_data(s) for s in result["task_specs"])
@@ -482,11 +544,8 @@ class BaseEnv(ABC):
         with self._write_lock:
             sid = self._resolve_session_id(session_id)
             res = dict(self._on_close_session(sid))
-            if sid == self._active_session_id:
-                self._active_session_id = None
-                self._active_batch_id = None
-                self._session.end()
-                self._clear_session_specs()
+            if sid == self._active_session_id and res.get("ok", True) is True:
+                self._clear_session()
             res.setdefault("ok", True)
             res.setdefault("session_id", sid)
             return clone_data(res)
@@ -508,26 +567,28 @@ class BaseEnv(ABC):
         with self._write_lock:
             self._ensure_open()
             sid = self._resolve_session_id(session_id)
-            self._cancel_event.clear()
-            params: dict[str, Any] = {
-                "record_video": bool(record_video),
-                "hard_reset": bool(hard_reset),
-            }
-            if env_ids is not None:
-                params["env_ids"] = [int(i) for i in env_ids]
-            if seeds is not None:
-                params["seeds"] = [int(s) for s in seeds]
-            if layout_ids is not None:
-                params["layout_ids"] = list(layout_ids)
-            if max_steps is not None:
-                params["max_steps"] = serialize_max_steps(max_steps)
-            if video_tag is not None:
-                params["video_tag"] = str(video_tag)
-            if batch_id is not None:
-                params["batch_id"] = str(batch_id)
+            previous = self._session.current
+            count = self._session.config["num_envs"]
+            if env_ids is not None and self.capabilities().get("supports_independent_reset") is False:
+                if select_env_ids(env_ids, count, code=ErrorCode.INVALID_FRAME) != list(range(count)):
+                    raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "partial reset is unsupported")
+                # A full selection in session order needs no independent reset support.
+                env_ids = None
+            params, ids = _reset_params(
+                count, has_episode=previous is not None,
+                env_ids=env_ids, seeds=seeds, layout_ids=layout_ids, max_steps=max_steps,
+                record_video=record_video, hard_reset=hard_reset, video_tag=video_tag, batch_id=batch_id,
+            )
 
-            result = self._session.reset(self._on_reset(sid, params))
-            episode = self._session.require()
+            # Hide the old generation from lock-free readers before any mutation.
+            # Keep its snapshot private only for merging a successful partial reset.
+            self._session.end()
+            self._active_batch_id = None
+            self._cancel_event.clear()
+            result = self._session.reset(
+                self._on_reset(sid, params), previous=previous, requested_ids=ids,
+            )
+            episode = self._session.require(result["episode_id"])
             self._active_batch_id = episode.batch_id
             self._cancel_event = episode.cancel
             return result
@@ -541,14 +602,16 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionResult:
         with self._write_lock:
-            self._ensure_open()
-            sid = self._resolve_session_id(session_id)
-            bid = self._resolve_batch_id(batch_id)
+            sid, bid = self._resolve_episode_ids(session_id, batch_id)
             episode = self._session.require()
             ids = action_env_ids(actions, env_ids, episode.num_envs)
-            options = {"env_ids": ids} if ids is not None else {}
-            res = self._on_take_action(sid, actions, batch_id=bid, **options)
-            return self._session.require(episode.generation).take_action(res, env_ids=ids)
+            actions, options, _ = episode.action_args(actions, ids, self._step_accepts_ids)
+            try:
+                res = self._on_take_action(sid, actions, batch_id=bid, **options)
+                return self._session.require(episode.generation).take_action(res, env_ids=ids)
+            except BaseException as exc:
+                self._action_failed(episode, exc)
+                raise
 
     def take_action_chunk(
         self,
@@ -559,24 +622,45 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionChunkResult:
         with self._write_lock:
-            self._ensure_open()
-            sid = self._resolve_session_id(session_id)
-            bid = self._resolve_batch_id(batch_id)
+            sid, bid = self._resolve_episode_ids(session_id, batch_id)
             episode = self._session.require()
             ids = action_env_ids(action_chunks, env_ids, episode.num_envs)
-            options = {"env_ids": ids} if ids is not None else {}
+            action_chunks, options, steps = episode.action_args(
+                action_chunks, ids, self._chunk_accepts_ids, chunk=True,
+            )
             episode.clear_cancel()
-            self._cancel_event.clear()
             self._chunk_active = True
             self._cancel_boundary_ids = None
             try:
                 res = self._on_take_action_chunk(sid, action_chunks, batch_id=bid, **options)
+                return self._session.require(episode.generation).take_action_chunk(res, env_ids=ids, steps=steps)
+            except BaseException as exc:
+                self._action_failed(episode, exc)
+                raise
             finally:
                 self._cancel_boundary_ids = None
                 self._chunk_active = False
                 episode.clear_cancel()
-                self._cancel_event.clear()
-            return self._session.require(episode.generation).take_action_chunk(res, env_ids=ids)
+
+    def _action_failed(self, episode: Episode, exc: BaseException) -> None:
+        """Keep a rejected call retryable only if the provider confirms no motion."""
+        if self._session.current is not episode:
+            return
+        if self._chunk_active and type(self)._on_take_action_chunk is BaseEnv._on_take_action_chunk:
+            return
+        if isinstance(exc, SandboxError) and exc.code in (
+            ErrorCode.INVALID_ACTION, ErrorCode.UNSUPPORTED_OPERATION, ErrorCode.INVALID_FRAME,
+        ):
+            # A cached observation cannot confirm that the provider has not advanced.
+            with suppress(Exception):
+                live = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=None)
+                if live is None and exc.code == ErrorCode.INVALID_ACTION:
+                    live = self._on_score(episode.session_id, batch_id=episode.batch_id, final_check=False)
+                if live is not None and step_status(live, episode.num_envs) == (
+                    episode.snapshot["step_counts"], episode.snapshot["dones"]
+                ):
+                    return
+        self._session.retire_for_abort(episode)
 
     def cancel_chunk(
         self,
@@ -591,17 +675,7 @@ class BaseEnv(ABC):
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "inactive session")
         if batch_id is not None and batch_id != episode.batch_id:
             raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-        if env_ids is None:
-            ids = None
-        elif isinstance(env_ids, Sequence) and not isinstance(env_ids, (str, bytes)):
-            ids = list(env_ids)
-        else:
-            raise SandboxError(ErrorCode.INVALID_FRAME, "env_ids must be a sequence of integers")
-        if ids is not None and any(
-            type(i) is not int or i < 0 or i >= episode.num_envs for i in ids
-        ):
-            raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
-        episode.request_cancel(ids)
+        episode.request_cancel(slot_ids(env_ids, episode.num_envs))
         return {"ok": True}
 
     def get_obs(
@@ -614,35 +688,9 @@ class BaseEnv(ABC):
         # Intentionally does NOT acquire _write_lock so concurrent read tools can
         # run while take_action / take_action_chunk is executing on another thread.
         episode = self._session.require()
-        closed = self._closed
-        active_sid = self._active_session_id
-        active_bid = self._active_batch_id
-        if closed:
-            raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "environment is closed")
-        sid = session_id if session_id is not None else active_sid
-        if sid is None or sid != active_sid:
-            raise SandboxError(
-                ErrorCode.SESSION_NOT_FOUND,
-                f"unknown or inactive session_id: {sid!r}",
-            )
-        if active_bid is None:
-            raise SandboxError(
-                ErrorCode.STALE_EPISODE, "reset() must be called before get_obs()"
-            )
-        if batch_id is not None and str(batch_id) != active_bid:
-            raise SandboxError(
-                ErrorCode.STALE_EPISODE,
-                f"batch_id {batch_id!r} does not match active batch {active_bid!r}",
-            )
-        if env_ids is None:
-            resolved_ids = None
-        elif isinstance(env_ids, Sequence) and not isinstance(env_ids, (str, bytes, bytearray, memoryview)):
-            resolved_ids = list(env_ids)
-            if any(type(i) is not int or i < 0 or i >= episode.num_envs for i in resolved_ids):
-                raise SandboxError(ErrorCode.INVALID_FRAME, "invalid env_ids")
-        else:
-            raise SandboxError(ErrorCode.INVALID_FRAME, "env_ids must be a sequence of integers")
-        res = self._on_get_obs(sid, batch_id=active_bid, env_ids=resolved_ids)
+        sid, bid = self._resolve_episode_ids(session_id, batch_id, operation="get_obs()")
+        resolved_ids = slot_ids(env_ids, episode.num_envs)
+        res = self._on_get_obs(sid, batch_id=bid, env_ids=resolved_ids)
         self._session.require(episode.generation)
         return clone_data(episode.get_obs(resolved_ids, res))
 
@@ -655,11 +703,9 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> ScoreResult:
         with self._write_lock:
-            self._ensure_open()
-            sid = self._resolve_session_id(session_id)
-            bid = self._resolve_batch_id(batch_id)
+            sid, bid = self._resolve_episode_ids(session_id, batch_id)
             num_envs = self._session.require().num_envs
-            ids = select_env_ids(env_ids, num_envs) if env_ids is not None else None
+            ids = select_env_ids(env_ids, num_envs)
             options = {"env_ids": ids} if ids is not None else {}
             raw = self._on_score(sid, batch_id=bid, final_check=bool(final_check), **options)
             expected = len(ids) if ids is not None else num_envs
@@ -672,12 +718,10 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> FinishResult:
         with self._write_lock:
-            self._ensure_open()
-            sid = self._resolve_session_id(session_id)
-            bid = self._resolve_batch_id(batch_id)
-            num_envs = self._session.require().num_envs
+            sid, bid = self._resolve_episode_ids(session_id, batch_id)
+            episode = self._session.require()
             raw = self._on_finish(sid, batch_id=bid)
-            res = _normalize_finish_result(raw, expected=num_envs)
+            res = _normalize_finish_result(raw, expected=episode.num_envs, snapshot=episode.snapshot)
             self._active_batch_id = None
             self._session.end()
             return clone_data(res)
@@ -691,16 +735,23 @@ class BaseEnv(ABC):
     ) -> AbortResult:
         # Signal any in-flight take_action_chunk lock-free before acquiring _write_lock
         # so abort cuts off long chunks at the next step boundary immediately.
+        sid = self._resolve_session_id(session_id)
+        generation, bid = self._session.abort_target(batch_id)
         episode = self._session.current
-        if episode and session_id in (None, episode.session_id):
-            self.cancel_chunk(session_id=session_id, batch_id=batch_id)
+        if episode is not None and episode.generation == generation:
+            if episode.session_id != sid:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            episode.request_cancel()
         with self._write_lock:
             self._ensure_open()
-            sid = self._resolve_session_id(session_id)
-            bid = batch_id if batch_id is not None else self._active_batch_id
+            self._resolve_session_id(sid)
+            if self._session.abort_target(batch_id) != (generation, bid) or bid != self._active_batch_id:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+            if episode is not None:
+                self._session.retire_for_abort(episode)
             res = dict(self._on_abort(sid, batch_id=bid, reason=str(reason)))
-            self._active_batch_id = None
             self._session.end()
+            self._active_batch_id = None
             self._cancel_event.clear()
             return clone_data(res)
 
@@ -713,10 +764,7 @@ class BaseEnv(ABC):
                 if self._active_session_id is not None:
                     self._on_close_session(self._active_session_id)
             finally:
-                self._active_session_id = None
-                self._active_batch_id = None
-                self._session.end()
-                self._clear_session_specs()
+                self._clear_session()
                 self._on_close()
 
     def __enter__(self) -> BaseEnv:
@@ -729,7 +777,11 @@ class BaseEnv(ABC):
     # Internal state helpers
     # ------------------------------------------------------------------
 
-    def _clear_session_specs(self) -> None:
+    def _clear_session(self) -> None:
+        self._active_session_id = None
+        self._active_batch_id = None
+        self._session.end()
+        self._session.config = {}
         self._active_action_spec = None
         self._active_env_cfg_type = None
         self._active_task_specs = ()
@@ -739,26 +791,29 @@ class BaseEnv(ABC):
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "environment is closed")
 
     def _resolve_session_id(self, session_id: str | None) -> str:
-        sid = session_id if session_id is not None else self._active_session_id
-        if sid is None or sid != self._active_session_id:
+        active = self._active_session_id
+        sid = session_id if session_id is not None else active
+        if sid is None or sid != active:
             raise SandboxError(
                 ErrorCode.SESSION_NOT_FOUND,
                 f"unknown or inactive session_id: {sid!r}",
             )
         return sid
 
-    def _resolve_batch_id(self, batch_id: str | None) -> str:
-        if self._active_batch_id is None:
-            raise SandboxError(
-                ErrorCode.STALE_EPISODE, "reset() must be called before stepping or scoring"
-            )
-        if batch_id is not None and str(batch_id) != self._active_batch_id:
+    def _resolve_episode_ids(
+        self, session_id: str | None, batch_id: str | None, operation: str = "stepping or scoring",
+    ) -> tuple[str, str]:
+        self._ensure_open()
+        sid = self._resolve_session_id(session_id)
+        bid = self._active_batch_id
+        if bid is None:
+            raise SandboxError(ErrorCode.STALE_EPISODE, f"reset() must be called before {operation}")
+        if batch_id is not None and str(batch_id) != bid:
             raise SandboxError(
                 ErrorCode.STALE_EPISODE,
-                f"batch_id {batch_id!r} does not match active batch {self._active_batch_id!r}",
+                f"batch_id {batch_id!r} does not match active batch {bid!r}",
             )
-        self._session.require()
-        return self._active_batch_id
+        return sid, bid
 
 
 def open_source(factory: type[BaseEnv], *args: Any, **kwargs: Any) -> BaseEnv:

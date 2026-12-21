@@ -354,6 +354,10 @@ _on_reset(session_id: str, params: dict[str, Any]) -> dict[str, Any]
 
 Requires a session. Start with a full reset before stepping or resetting a subset of slots. A later reset can replace the current attempt. Use `finish()` first if you need its report.
 
+The SDK checks slot IDs and per-slot argument lengths before calling the reset hook. If that check fails, the current episode remains usable. Once the hook starts, the previous links expire even when the hook fails or returns a malformed result. Recover with a full reset. If a forced session replacement fails inside the provider, create a fresh session.
+
+After a reset times out or is cancelled, complete a full reset before issuing more commands. A partial reset can reuse the batch ID even when the episode has changed.
+
 For RoboDojo and RoboTwin, set a single integer `max_steps` at session creation. Both accept `seeds` on reset. Native RoboDojo replays saved layouts. With `layout_ids`, seeds select directories and indices select layouts within each directory. Without `layout_ids`, seeds select indices in directory `0`. Interactive tasks share one directory. A `None` entry in a RoboDojo layout list pads an unused slot. In RoboTwin native evaluation the requested seed starts the expert search and the returned seed identifies the accepted scene. Check `reset()["max_steps_per_env"]` for the effective limits of this attempt.
 
 | Consumer argument | Type | Hook input |
@@ -424,17 +428,24 @@ An action that ends the episode has `executed=True` and `done=True`. A previousl
 
 The [Provider hook](provider-guide.md#reset-and-take-action) can supply frames for the internal snapshot. Validate each selected active slot's action with `check_action` and your bounds before moving any robot. With `env_ids`, callers can omit finished slots. With a full batch, follow the adapter's rules for placeholders such as `None`.
 
+Local examiners can read `BaseEnv.control_status()` for the last confirmed `step_counts` and `dones` without copying camera frames. An action failure that leaves motion uncertain invalidates the episode. Abort it or perform a full reset.
+
+After a disconnect the RPC client can retrieve a cached or pending action result from a compatible server. If the result is unavailable, the call fails. Repeating the command manually may move the robot twice.
+
 ### `take_action_chunk()`
 
 ```text
-take_action_chunk(action_chunks: Any, *, session_id: str | None = None,
+take_action_chunk(action_chunks: Any, env_ids: Sequence[int] | None = None, *,
+           session_id: str | None = None,
            batch_id: str | None = None) -> TakeActionChunkResult
 
 _on_take_action_chunk(session_id: str, action_chunks: Any, *,
-               batch_id: str | None = None) -> dict[str, Any]
+               batch_id: str | None = None, env_ids: list[int] | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass `N` lists of `K >= 1` actions each, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`. This call has no `env_ids` parameter. Use repeated `take_action` calls to change the selection between steps.
+Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass one list of `K >= 1` actions per selected slot, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`. A provider supporting subsets receives the same selection for the whole chunk. Use repeated `take_action` calls to change the selection between steps.
+
+Validate every command before moving. If a failed hook may have executed a prefix, the SDK retires the episode to prevent further actions against a stale snapshot. The owner can recover with a full reset.
 
 All four fields are required. The lists follow session slot order.
 
@@ -567,7 +578,7 @@ A `RewardBreakdown` describes one slot. The normalization below applies to `scor
 | `task_name`, `mode` | `str` each | Optional task and reward mode. |
 | `terminal_reason` | `TerminalReason` or `None` | Optional reason for stopping. |
 
-If the breakdown is missing or has the wrong length, `BaseEnv` constructs fresh entries. Otherwise it preserves supplied values and fills missing defaults.
+If the breakdown is missing, `BaseEnv` constructs fresh entries. An intermediate `score()` also uses these defaults for a length mismatch. At `finish()`, a supplied breakdown must contain one mapping per slot so normalization cannot discard a reported simulator crash.
 
 `TerminalReason` can be `"success"`, `"timeout"`, `"unstable"`, `"violation"`, `"failed"`, `"finished"`, `"aborted"` or `"sim_crash"`. A slot still running can have a reason of `None`.
 
@@ -579,6 +590,8 @@ _on_finish(session_id: str, *, batch_id: str | None = None) -> dict[str, Any]
 ```
 
 Requires an active batch. The default hook calls `_on_score(session_id, batch_id=batch_id, final_check=True)`. A custom hook can finalize recordings and return the score fields together with artifacts. `BaseEnv` applies [score normalization](#score), performs the final check, fills missing summary values and ends the batch.
+
+For final results, omitted `dones` and `step_counts` come from the episode's last confirmed control step. Explicit values remain available for consistency checks. A `sim_crash` terminal reason makes the rollout ineligible for scoring. A normal task failure can still earn zero.
 
 | Additional output | Type | Meaning |
 | --- | --- | --- |
@@ -622,7 +635,7 @@ close_session(session_id: str | None = None) -> CloseSessionResult
 _on_close_session(session_id: str) -> dict[str, Any]
 ```
 
-Pass the active session ID or omit it. The hook releases per-session resources. `BaseEnv` fills missing fields with `{"ok": True, "session_id": sid}` (`bool` and `str`), clears the batch and [session properties](#session-properties), and allows a new `create_session()`. Calling it again without a new session raises `SESSION_NOT_FOUND`. Finish first if you need a report.
+Pass the active session ID or omit it. The hook releases per-session resources. `BaseEnv` fills missing fields with `{"ok": True, "session_id": sid}` (`bool` and `str`). A successful close clears the batch and [session properties](#session-properties) and allows a new `create_session()`. An explicit `ok=False` keeps the session available for a cleanup retry. Finish first if you need a report.
 
 ### `close()`
 
@@ -659,6 +672,8 @@ Catch `SandboxError` and inspect `exc.code` (an `ErrorCode`), `exc.message` and 
 | `UNSUPPORTED_OPERATION` | Missing a required running slot, unsupported RPC selection, unavailable sensor, reward mode or optional hook | Check `capabilities()`, [RPC compatibility](#take_action) and the Provider's supported combinations. |
 
 For training, inspect `fault_owner`, `retryable` and `has_valid_reward` before using a failed rollout. See [error definitions](../src/robosandbox_api/base_env/errors.py) and [parallel rollouts](../demos/consumer/rl/parallel_rollouts.py).
+
+`AsyncPodPool` reuses a single-slot session only for the same task, robot profile, image encoding and step limit. A valid reward requires a confirmed terminal step and matching final counts. Policy callback errors end that rollout immediately. Closing the pool wakes waiting borrowers, stops new leases and retries a failed session release once. Persistent cleanup errors propagate to the caller.
 
 ## Robot Data Format v2.0
 
