@@ -361,7 +361,7 @@ def test_robotwin_native_profile_does_not_replace_task_embodiment(config, profil
         assert spec["env_cfg_type"] == "aloha_agilex"
         assert spec["metadata"]["requested_profile"] == profile.lower().replace("-", "_")
         assert spec["metadata"]["robot_spec"]["name"] == "aloha-agilex"
-        assert env.get_robot_description()["name"] == "aloha-agilex"
+        assert env.get_robot_description()[0]["name"] == "aloha-agilex"
         env.reset(seeds=[17])
         assert [c["kwargs"]["embodiment"] for c in native.setup_demo_calls] == [["aloha-agilex"]] * 2
 

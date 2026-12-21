@@ -85,11 +85,11 @@ def test_optional_vectors_and_numpy_scalars_keep_their_documented_meaning():
 
 
 def _assert_validated_slots(link):
-    assert link.get_robot_description(1)["name"] == "arx_x5"
-    for slot in (-1, True, False, 2, 0.0, "0", None):
-        with pytest.raises(SandboxError) as err:
-            link.get_robot_description(slot)
-        assert err.value.code is ErrorCode.INVALID_FRAME
+    assert link.get_robot_description([1])[0]["name"] == "arx_x5"
+    assert len(link.get_robot_description()) == 2
+    for env_ids in ([-1], [True], [False], [2], [0.0], "0", [], [0, 0], 1):
+        with pytest.raises(SandboxError):
+            link.get_robot_description(env_ids)
 
 
 def test_local_link_rejects_invalid_slots():

@@ -99,7 +99,7 @@ async def test_single_connection_async_rpc_read_write_concurrency() -> None:
             assert health["ok"] is True
             assert caps["supports_get_obs"] is True
             assert "## Task `align_blocks`" in doc
-            assert robot["name"] == "arx_x5"
+            assert robot[0]["name"] == "arx_x5"
             assert len(obs["observations"]) == 1
             # All 5 read tools MUST complete strictly before take_action_chunk finishes!
             assert read_done_at[0] < chunk_done_at[0]
