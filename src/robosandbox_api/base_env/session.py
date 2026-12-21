@@ -26,6 +26,8 @@ from .types import (
 expected_episode: ContextVar[str | None] = ContextVar("expected_episode", default=None)
 # Commits the reply of an already-transmitted async action if its waiter is cancelled.
 late_action_result: ContextVar[Any] = ContextVar("late_action_result", default=None)
+# Signals a queued synchronous action that its async caller already cancelled.
+cancel_before_exec: ContextVar[Event | None] = ContextVar("cancel_before_exec", default=None)
 
 
 def invalid_provider_result(message: str) -> SandboxError:

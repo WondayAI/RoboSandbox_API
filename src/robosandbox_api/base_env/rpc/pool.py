@@ -155,10 +155,12 @@ class AsyncPodPool:
             if not url:
                 continue
             parts = urlsplit(url)
+            scheme = parts.scheme.lower()
+            port = parts.port or (443 if scheme == "wss" else 80 if scheme == "ws" else None)
             key = (
-                parts.scheme.lower(),
+                scheme,
                 (parts.hostname or "").lower(),
-                parts.port,
+                port,
                 parts.path.rstrip("/"),
                 parts.query,
             )

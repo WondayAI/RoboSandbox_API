@@ -544,6 +544,8 @@ def test_pool_rejects_duplicate_pod_urls():
         ["ws://127.0.0.1:19100", "ws://127.0.0.1:19100"],
         ["ws://127.0.0.1:19100", "WS://127.0.0.1:19100/"],
         ["ws://pod-0:19100", "ws://pod-1:19100", " ws://pod-0:19100 "],
+        ["ws://pod-0:80", "ws://pod-0"],
+        ["wss://pod-0:443/rpc", "wss://pod-0/rpc/"],
     ):
         with pytest.raises(ValueError, match="unique"):
             AsyncPodPool(dupes)

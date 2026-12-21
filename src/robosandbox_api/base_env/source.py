@@ -25,6 +25,7 @@ from .session import (
     accepts_env_ids,
     action_env_ids,
     build_session_result,
+    cancel_before_exec,
     invalid_provider_result,
     select_env_ids,
     session_action_spec,
@@ -602,6 +603,9 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionResult:
         with self._write_lock:
+            cancel = cancel_before_exec.get()
+            if cancel is not None and cancel.is_set():
+                raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
             sid, bid = self._resolve_episode_ids(session_id, batch_id)
             episode = self._session.require()
             ids = action_env_ids(actions, env_ids, episode.num_envs)
@@ -622,6 +626,9 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionChunkResult:
         with self._write_lock:
+            cancel = cancel_before_exec.get()
+            if cancel is not None and cancel.is_set():
+                raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
             sid, bid = self._resolve_episode_ids(session_id, batch_id)
             episode = self._session.require()
             ids = action_env_ids(action_chunks, env_ids, episode.num_envs)

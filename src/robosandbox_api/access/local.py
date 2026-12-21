@@ -9,7 +9,7 @@ import weakref
 from uuid import uuid4
 
 from ..base_env.errors import ErrorCode, SandboxError
-from ..base_env.session import expected_episode, late_action_result
+from ..base_env.session import cancel_before_exec, expected_episode, late_action_result
 from .gateway import SessionGateway
 
 
@@ -72,13 +72,25 @@ class Local:
         gate, fn, params = self._prepare(method, payload)
         if not inspect.iscoroutinefunction(fn):
             cancelled = threading.Event()
+            loop = asyncio.get_running_loop()
 
             def run():
                 if cancelled.is_set():
                     return None
-                result = self.call(method, payload)
-                if on_result is not None:
-                    on_result(result)
+                cancel_token = cancel_before_exec.set(cancelled)
+                try:
+                    result = self.call(method, payload)
+                except SandboxError:
+                    if cancelled.is_set():
+                        return None
+                    raise
+                finally:
+                    cancel_before_exec.reset(cancel_token)
+                if cancelled.is_set() and on_result is not None:
+                    try:
+                        loop.call_soon_threadsafe(on_result, result)
+                    except RuntimeError:
+                        pass
                 return result
 
             try:

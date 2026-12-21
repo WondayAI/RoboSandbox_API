@@ -538,3 +538,37 @@ async def test_cancelled_handshake_does_not_leave_false_connected_state():
         finally:
             release.set()
             await client.close()
+
+
+async def test_immediate_create_session_after_cancelled_create_succeeds_on_same_client():
+    entered, release = threading.Event(), threading.Event()
+    calls = 0
+
+    class SlowFirstCreate(FakeRobotEnv):
+        def _on_create_session(self, params):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                assert release.wait(3)
+            return super()._on_create_session(params)
+
+    backend = SlowFirstCreate()
+    async with running(backend) as server, connect_rpc_async(server.url) as client:
+        task = asyncio.create_task(client.create_session(tasks="align_blocks"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(task, timeout=0.05)
+        finally:
+            release.set()
+        for _ in range(100):
+            if backend.session_id is None and (await client.health())["ready"]:
+                break
+            await asyncio.sleep(0.01)
+        # Reusing the same client immediately after a cancelled create_session
+        # must reconnect cleanly rather than hitting a closing socket.
+        res = await client.create_session(tasks="align_blocks")
+        assert res["session_id"]
+        assert client.session_id == res["session_id"]
+        await client.close_session()

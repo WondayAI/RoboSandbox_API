@@ -6,6 +6,7 @@ import asyncio
 import gc
 import json
 import sys
+import threading
 import weakref
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
@@ -975,6 +976,68 @@ async def test_cancelled_inflight_rpc_action_commits_late_reply():
                 if view.is_done:
                     break
                 await asyncio.sleep(0.01)
+            assert view.is_done and view.step_counts == [1] and not view.active_env_ids
+
+
+@pytest.mark.parametrize("method,payload", [("take_action", [{}]), ("take_action_chunk", [[{}, {}, {}]])])
+async def test_cancelled_local_action_blocked_on_write_lock_does_not_execute(method, payload):
+    with RichEnv() as backend:
+        backend.create_session(tasks="align_blocks", max_steps=5)
+        backend.reset()
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with backend._write_lock:
+                held.set()
+                release.wait(timeout=3.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        try:
+            assert await asyncio.to_thread(held.wait, 2.0)
+            async with await link_session_async(env=backend) as view:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(getattr(view, method)(payload), timeout=0.05)
+                release.set()
+                await asyncio.to_thread(holder.join, 2.0)
+                await asyncio.sleep(0.05)
+                assert backend.step_call_count == 0
+                assert view.step_counts == [0]
+                # Episode stays healthy for subsequent actions.
+                res = await view.take_action([{}])
+                assert res["step_counts"] == [1]
+                assert view.step_counts == [1]
+        finally:
+            release.set()
+            holder.join(timeout=2.0)
+
+
+async def test_cancelled_rpc_action_with_same_tick_completed_future_commits_result():
+    backend = RichEnv(step_delay_s=0.05)
+    async with serving(backend) as (_, env):
+        await env.create_session(tasks="align_blocks", max_steps=1)
+        await env.reset()
+        auth = await issue_token_async(env)
+        async with await link_session_async(auth=auth) as view:
+            client = view._transport.client
+            step = asyncio.create_task(view.take_action([{}]))
+            for _ in range(100):
+                if client._pending:
+                    break
+                await asyncio.sleep(0.002)
+            fut = next(iter(client._pending.values()))
+            # Resolve fut and cancel step in the same loop turn so fut.done() is
+            # already True when _send_once handles CancelledError.
+            set_result = fut.set_result
+
+            def resolve_and_cancel(value):
+                step.cancel()
+                set_result(value)
+
+            fut.set_result = resolve_and_cancel
+            with pytest.raises(asyncio.CancelledError):
+                await step
             assert view.is_done and view.step_counts == [1] and not view.active_env_ids
 
 

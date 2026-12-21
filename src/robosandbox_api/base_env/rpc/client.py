@@ -402,20 +402,27 @@ class AsyncRpcEnv:
                 if sent and isinstance(exc, asyncio.CancelledError) and frame.message_type in _ACTION_FIELDS
                 else None
             )
-            if late_cb is not None and not fut.done():
+            if late_cb is not None:
                 expected = REQUEST_RESPONSE_PAIRS.get(frame.message_type)
-                timer = loop.call_later(timeout_s, self._pending.pop, frame.request_id, None)
+                if fut.done():
+                    if not fut.cancelled() and fut.exception() is None:
+                        late_reply = fut.result()
+                        if expected is None or late_reply.message_type == expected:
+                            with suppress(Exception):
+                                late_cb(late_reply.payload)
+                else:
+                    timer = loop.call_later(timeout_s, self._pending.pop, frame.request_id, None)
 
-                def _on_late(done_fut: asyncio.Future[RpcFrame]) -> None:
-                    timer.cancel()
-                    if done_fut.cancelled() or done_fut.exception() is not None:
-                        return
-                    late_reply = done_fut.result()
-                    if expected is None or late_reply.message_type == expected:
-                        with suppress(Exception):
-                            late_cb(late_reply.payload)
+                    def _on_late(done_fut: asyncio.Future[RpcFrame]) -> None:
+                        timer.cancel()
+                        if done_fut.cancelled() or done_fut.exception() is not None:
+                            return
+                        late_reply = done_fut.result()
+                        if expected is None or late_reply.message_type == expected:
+                            with suppress(Exception):
+                                late_cb(late_reply.payload)
 
-                fut.add_done_callback(_on_late)
+                    fut.add_done_callback(_on_late)
             else:
                 self._pending.pop(frame.request_id, None)
                 if not fut.done():
@@ -433,8 +440,12 @@ class AsyncRpcEnv:
                 # transport so the server can reclaim an undelivered result.
                 if frame.session_id is not None and self._session.config is config:
                     self._clear_session()
-                with suppress(Exception):
-                    await ws.close()
+                async with self._connect_lock:
+                    if self._ws is ws:
+                        await self._teardown_ws(ConnectionError("create_session interrupted"))
+                    else:
+                        with suppress(Exception):
+                            await ws.close()
                 if ack_attempted and reply is not None and reply.session_id:
                     await asyncio.shield(
                         self._close_abandoned_session(reply.session_id, reply.session_generation)
