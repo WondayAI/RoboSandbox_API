@@ -1,4 +1,6 @@
-# Shared code for model and deployment examples
+[RoboSandbox_API](../../README.md) › [Demos](../README.md) › **Shared Harness**
+
+# Shared Code for Model and Deployment Demos
 
 To **run a demo**, start with the [consumer guide](../consumer/README.md). Read this page when you want to change how a model interacts with a robot.
 

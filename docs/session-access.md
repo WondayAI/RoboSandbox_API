@@ -1,6 +1,10 @@
-# Give a candidate access to an episode
+[RoboSandbox_API](../README.md) › [Docs](README.md) › **Session Access & Isolation**
+
+# Session Access & Isolation
 
 The **examiner** creates a session with full access to the environment and calls `reset()`. The **candidate** joins the current episode with `link_session` or its evaluation helper, `exam_view`. Joining reads the latest snapshot without resetting the task or taking an action.
+
+[Same-process view](#run-a-trusted-policy-in-the-same-process) · [Separate-process candidate](#run-the-candidate-in-a-separate-process) · [Link reference](#session-link-reference) · [Public visibility](#what-the-candidate-can-see) · [Revocation](#when-access-ends)
 
 Both entry points accept `(*, env=None, auth=None, sensors=None)`. Pass exactly one of `env` or `auth`. An `env` can come from Source, RPC or Docker. To use `auth`, host the environment on an [RPC server with authentication enabled](../demos/README.md#local-rpc-walkthrough). Only the `env` form accepts a sensor selection. The credential already fixes the visible sensors.
 
@@ -111,3 +115,11 @@ The examiner controls sensor collection and visibility separately. For example, 
 - Docker runs the RPC server inside the container. A loopback address works only on the same host. For remote candidates, provide a reachable, encrypted endpoint and pass `endpoint="wss://..."` when issuing the credential.
 
 Run `python demos/consumer/evaluation/examiner.py` to see how the [examiner](../demos/consumer/evaluation/examiner.py) starts a [separate candidate](../demos/consumer/evaluation/candidate.py), delivers the credential and revokes it.
+
+---
+
+## Next steps
+
+- [Consumer Guide](consumer-guide.md#drive-a-batch-policy) — Drive a multi-slot batch policy over a session link
+- [BaseEnv API Reference](base-env-api.md#candidate-access) — Full public-field filtering rules
+- [Evaluation Demos](../demos/consumer/README.md#evaluate-a-candidate) — Runnable local and isolated examples

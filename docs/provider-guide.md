@@ -1,4 +1,6 @@
-# Connect your environment with BaseEnv
+[RoboSandbox_API](../README.md) › [Docs](README.md) › **Provider Guide**
+
+# Provider Guide: Connect your environment with BaseEnv
 
 As an **Environment Provider**, you write one adapter that translates the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) into calls to your simulator or robot. Policy, evaluation and training code can all use that adapter.
 
@@ -268,4 +270,11 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action, such as a flat vector or a missing field, and verify that your adapter raises `SandboxError` with `ErrorCode.INVALID_ACTION` before changing the simulator state. Read `env.get_doc()` to check what consumers will see.
 3. When local calls work, pass an instance of your class to [`serve()`](../demos/provider/serve.py) to [accept RPC clients](../demos/README.md#local-rpc-walkthrough).
 
-See [the mock robot](../demos/provider/mock_robot.py) for cameras and parallel slots, [RoboDojo](../adapters/robodojo/env.py) for a batched simulator and [RoboTwin](../adapters/robotwin/env.py) for a single environment.
+---
+
+## Next steps
+
+- [Provider Demos](../demos/provider/README.md) — Trace the slider and mock robot implementations
+- [BaseEnv API Reference](base-env-api.md) — Exact hook contracts, defaults, and [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20)
+- [Simulator Adapters](../adapters/README.md) — Reference integrations for RoboDojo and RoboTwin
+- [Session Access & Isolation](session-access.md) — How candidate filtering interacts with your `state_spec` and `robot_spec`

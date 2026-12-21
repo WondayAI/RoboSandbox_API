@@ -37,7 +37,7 @@ from robosandbox_api.base_env.types import (
 )
 from robosandbox_api.data_format import RobotDescription
 
-# 3.0 carries Robot Data Format v2.0 payloads and adds get_doc / get_robot_description.
+# 3.0 carries Robot Data Format v2.0 payloads and adds get_doc / get_meta_info / get_robot_description.
 PROTOCOL_VERSION = "3.0"
 
 

@@ -1,6 +1,10 @@
+[RoboSandbox_API](../README.md) › [Docs](README.md) › **WonderSim Guide**
+
 # Running WonderSim with RoboSandbox_API
 
 Start with [wondersim.py](../demos/consumer/wondersim.py). It uses `WonderSimRpcEnv` to replay a recorded episode on a WonderSim service or in a local container. The client needs no model weights. Run all commands from the repository root with a server or container that supports RPC protocol `3.0` and Robot Data Format `v2.0`.
+
+[Bundled episode](#run-the-bundled-episode) · [Python integration](#complete-python-integration) · [Deployments](#choose-a-deployment) · [Local Docker](#start-a-local-container) · [Parallel K8s rollouts](#run-parallel-episodes)
 
 ## Run the bundled episode
 
@@ -228,4 +232,12 @@ The policy receives one observation and the session's `action_spec`. Check `outc
 - `sim` covers simulator crashes and timeouts.
 - `policy` covers invalid actions, unknown tasks and authorization errors.
 
-For a local test, run `python demos/consumer/rl/parallel_rollouts.py`. For model serving, Slime training and replay commands, see the [consumer guide](../demos/consumer/README.md).
+For a local test, run `python demos/consumer/rl/parallel_rollouts.py`.
+
+---
+
+## Next steps
+
+- [Consumer Demos](../demos/consumer/README.md) — SGLang inference, Slime RL training, and expert replay commands
+- [Environments & Transports](environments.md) — Message limits, sensors, and generic transport entry points
+- [BaseEnv API Reference](base-env-api.md#errors) — Error classification (`fault_owner`, `retryable`, `has_valid_reward`)

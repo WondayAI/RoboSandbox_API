@@ -1,3 +1,5 @@
+[RoboSandbox_API](../README.md) › [Docs](../docs/README.md) › **Simulator Adapters**
+
 # Connect a simulator to RoboSandbox_API
 
 A **provider** wraps a simulator in a `BaseEnv` adapter. The adapter describes tasks, creates sessions, resets the simulator, applies actions and reports scores. The SDK handles RPC connections and session access. To build your own adapter, start with the [slider environment](../demos/provider/reach_target.py). The [example server](../demos/provider/serve.py) shows how to host a more detailed [mock robot](../demos/provider/mock_robot.py).

@@ -1,4 +1,6 @@
-# Use robot environments through one protocol
+[RoboSandbox_API](../README.md) › [Docs](README.md) › **Consumer Guide**
+
+# Consumer Guide: Use robot environments through one protocol
 
 As an **Environment Consumer**, you use the [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) to run a policy, evaluate a model or train an agent. The same `reset()`, `get_obs()` and `take_action()` calls work across environments. Each task describes the observations you can read and the actions you can send.
 
@@ -209,6 +211,11 @@ def candidate(auth):
 
 Run `python demos/consumer/evaluation/examiner.py` after installing `.[rpc]` in the active interpreter. The [candidate](../demos/consumer/evaluation/candidate.py) starts in an isolated Python process and chooses to stop after two steps. The examiner prints `Examiner scores [0.5]`. See [session access](session-access.md) for credentials and visible sensor data.
 
+---
+
 ## Next steps
 
-[Run model inference](../demos/consumer/README.md#run-inference) · [Train with RL](../demos/consumer/README.md#rl-training) · [Replay a trajectory](../demos/consumer/README.md#expert-replay) · [Look up API fields](base-env-api.md) · [Troubleshoot errors](base-env-api.md#errors)
+- [Environments & Transports](environments.md) — Switch between Source, RPC, Docker, and `AsyncPodPool`
+- [Session Access & Isolation](session-access.md) — Candidate views, credentials, and public-field filtering
+- [Consumer Demos](../demos/consumer/README.md) — Inference, RL training, and expert replay
+- [BaseEnv API Reference](base-env-api.md) — Full signatures, [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20), and [error codes](base-env-api.md#errors)

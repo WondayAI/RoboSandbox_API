@@ -1,3 +1,5 @@
+[RoboSandbox_API](../README.md) › [Docs](README.md) › **BaseEnv API Reference**
+
 # BaseEnv API reference
 
 The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the five methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
@@ -30,8 +32,8 @@ For a first implementation, follow the [Provider tutorial](provider-guide.md). T
 ```text
 health() / capabilities()                        inspect before reserving slots
 create_session()                                 reserve slots and receive task_specs
-get_meta_info() / get_doc()                  read metadata and the formats
-get_robot_description()                      read the robot descriptions
+get_meta_info() / get_doc()                      read metadata and the formats
+get_robot_description()                          read the robot descriptions
     reset()                                      start a batch
     get_obs()                                    read the initial frames
         take_action() / take_action_chunk()      advance the robots
@@ -140,9 +142,7 @@ get_meta_info(env_ids: Sequence[int] | None = None) -> list[EpisodeMetadata]
 ```
 
 Returns copies of the static metadata for the selected active session slots.
-Calling it before `create_session()` or using invalid `env_ids` raises a session
-or frame error. Session links return the same metadata after applying their
-public-field policy.
+Calling it outside a session raises `SESSION_NOT_FOUND`; invalid or repeated `env_ids` raise `INVALID_ACTION`. Session links return the same metadata after applying their public-field policy.
 
 ### `get_robot_description()`
 
@@ -151,7 +151,7 @@ get_robot_description(env_ids: Sequence[int] | None = None) -> list[RobotDescrip
 _on_get_robot_description(spec: TaskSpec, env_cfg_type: str | None) -> dict[str, Any]
 ```
 
-Describes the selected robots of the active session. Omit `env_ids` to return all slots in session order. Calling it outside a session raises `SESSION_NOT_FOUND`; invalid or repeated IDs raise `INVALID_FRAME`. The default hook builds each result from that slot's `metadata`. Adapters can add parsed URDFs when assets are available. On a [session link](session-access.md), `view.get_robot_description(env_ids=None)` uses only public specs.
+Describes the selected robots of the active session. Omit `env_ids` to return all slots in session order. Calling it outside a session raises `SESSION_NOT_FOUND`; invalid or repeated IDs raise `INVALID_ACTION`. The default hook builds each result from that slot's `metadata`. Adapters can add parsed URDFs when assets are available. On a [session link](session-access.md), `view.get_robot_description(env_ids=None)` uses only public specs.
 
 | Output | Type | Meaning |
 | --- | --- | --- |
@@ -673,7 +673,8 @@ Catch `SandboxError` and inspect `exc.code` (an `ErrorCode`), `exc.message` and 
 
 For training, inspect `fault_owner`, `retryable` and `has_valid_reward` before using a failed rollout. See [error definitions](../src/robosandbox_api/base_env/errors.py) and [parallel rollouts](../demos/consumer/rl/parallel_rollouts.py).
 
-`AsyncPodPool` reuses a single-slot session only for the same task, robot profile, image encoding and step limit. A valid reward requires a confirmed terminal step and matching final counts. Policy callback errors end that rollout immediately. Closing the pool wakes waiting borrowers, stops new leases and retries a failed session release once. Persistent cleanup errors propagate to the caller.
+- **Timeouts & cancellation**: Dispatched `take_action` / `take_action_chunk` calls that hit `TIMEOUT` or `ENV_TIMEOUT` report `retryable=False` because the robot may already have moved; pre-dispatch timeouts (`sim_lock` or `hung_operation`) remain `retryable=True`. Cancelling an async action before it starts prevents execution (0 steps); cancelling an already-transmitted action preserves late replies on `AsyncSessionLink`.
+- **`AsyncPodPool`**: Rejects duplicate Pod URLs at construction, reuses a single-slot session only when `(task_name, env_cfg_type, image_encoding, max_steps)` matches, fails over across Pods on retryable/timeout faults, and requires a confirmed terminal step with matching final counts for a valid reward. Closing the pool wakes waiting borrowers, stops new leases, and retries pending session releases.
 
 ## Robot Data Format v2.0
 

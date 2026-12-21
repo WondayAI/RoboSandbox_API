@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 from ..base_env.errors import ErrorCode, SandboxError
-from .specs import field_shape, field_size, iter_fields, spec_paths
+from .specs import field_shape, field_size, spec_paths
 from .types import Action, ActionSpec
 from .vocabulary import ACTION_MODES, POSE_DIM, POSE_FIELDS, is_action_field, part_kind
 
