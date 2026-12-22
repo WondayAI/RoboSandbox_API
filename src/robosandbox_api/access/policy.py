@@ -142,6 +142,8 @@ def initial_data(snapshot, config, sensors, policy=None):
         for slot, spec in enumerate(session_task_specs(config))
     ]
     result["task_specs"] = specs
+    result["max_steps_per_env"] = list(snapshot["max_steps_per_env"])
+    result.update(_leaves(snapshot, {"doc_notes"}))
     result["action_spec"] = session_action_spec(specs)
     result.setdefault("task_names", [spec.get("task_name", "") for spec in specs])
     result.setdefault("instructions", [obs.get("instruction", "") for obs in observations])

@@ -1,5 +1,7 @@
 """Public per-slot policy configuration without simulator assets or model weights."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from adapters.robodojo.env import RoboDojoEnv
@@ -9,28 +11,17 @@ from robosandbox_api.data_format import field_spec, pose_spec, robot_description
 from tests.fake_env import FakeRobotEnv
 
 
-def test_robodojo_describes_control_widths_even_without_joint_readings(tmp_path):
-    cfg = tmp_path / "env_cfg"
-    for folder in ("robot", "sim", "scene", "camera"):
-        (cfg / folder).mkdir(parents=True)
-    tasks = tmp_path / "task" / "RoboDojo" / "tasks"
-    tasks.mkdir(parents=True)
-    (tasks / "align_blocks.py").touch()
-    (cfg / "arx_x5.yml").write_text(
-        "config: {robot: x5, sim: sim_config, scene: default, camera: default}\n"
-        "observation: {robot: {joint_states: false, world_ee_state: true}}\n"
-    )
-    (cfg / "robot/_robot_info.json").write_text('{"x5": {"arm_dim": [6], "ee_dim": [1]}}')
-    (cfg / "robot/x5.yml").write_text("robots: [{robot_name: x5}]")
-    for filename in ("sim/sim_config.yml", "scene/default.yml", "camera/default.yml"):
-        (cfg / filename).write_text("{}")
-    assets = tmp_path / "assets"
-    robot = assets / "Robots/x5"
-    robot.mkdir(parents=True)
-    (robot / "robot_config.yml").write_text("gripper_joints_name: [finger1, finger2]")
-
-    with RoboDojoEnv(repo_root=tmp_path, assets_root=assets) as env:
-        spec = env._build_task_spec("align_blocks")
+def test_robodojo_describes_control_widths_even_without_joint_readings(dojo_cpu):
+    with RoboDojoEnv() as env:
+        env.create_session(tasks="align_blocks")
+        native = env.env
+        native.eval_cfg.observation.robot.joint_states = False
+        native.robot_action_dim_info = {"arm_dim": [6], "ee_dim": [1]}
+        native.robot_manager.robot_list = [SimpleNamespace(
+            type="target", arm_name="arm", gripper_name="ee", arm_joints_name=[], default_root_pos=[0, 0, 0],
+            gripper_joints_name=["finger1", "finger2"], base_link="base_link", ee_link_name="tip", urdf_path="",
+        )]
+        spec = env._task_spec(native.bundle)
     assert spec["bench_name"] == "RoboDojo" and spec["env_cfg_type"] == "arx_x5"
     assert "joint_state" not in spec["metadata"]["state_spec"]["arm"]
     assert spec["metadata"]["action_spec"]["arm"]["ee_pose"]["shape"] == [7]

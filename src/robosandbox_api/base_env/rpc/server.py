@@ -424,6 +424,7 @@ class RpcEnvServer:
         dispatcher: MainThreadDispatcher | None = None,
     ) -> None:
         self._handler = _as_handler(backend)
+        self._session_snapshot = getattr(backend, "_session_snapshot", None)
         self.config = config or ServerConfig()
         self.dispatcher = dispatcher
         self.instance_id = uuid4().hex
@@ -1089,12 +1090,20 @@ class RpcEnvServer:
         bid = frame.payload.get("batch_id", frame.batch_id)
         return str(bid) if bid is not None else None
 
+    async def _join_snapshot(self, episode: Episode):
+        if self._session_snapshot is None:
+            return episode.snapshot
+        return await self._call_sim(self._session_snapshot, episode.generation, episode=episode)
+
     async def _dispatch_frame(self, frame: RpcFrame, *, connection: Any = "full") -> RpcFrame | None:
         mtype = frame.message_type
         if mtype == MessageType.CLOSE.value:
             return None
 
         if mtype == MessageType.HELLO.value:
+            linked = {}
+            if connection != "full":
+                linked["linked"] = connection.snapshot(await self._join_snapshot(connection.check()))
             return self._reply(
                 frame,
                 {
@@ -1105,7 +1114,7 @@ class RpcEnvServer:
                     "supports_replay_only": True,
                     "supports_creation_ack": True,
                     "server_instance_id": self.instance_id,
-                    **({"linked": connection.snapshot()} if connection != "full" else {}),
+                    **linked,
                 },
             )
         if mtype == MessageType.SESSION_SNAPSHOT:
@@ -1117,7 +1126,7 @@ class RpcEnvServer:
             episode = state.require(frame.payload.get("episode_id"))
             if frame.batch_id != episode.batch_id:
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
-            return self._reply(frame, episode.snapshot)
+            return self._reply(frame, await self._join_snapshot(episode))
         if mtype in (MessageType.ISSUE_TOKEN, MessageType.REVOKE_TOKEN):
             if connection != "full" or self.config.auth_token is None:
                 raise SandboxError(ErrorCode.UNAUTHORIZED, "authenticated service required")
@@ -1326,7 +1335,9 @@ class RpcEnvServer:
             episode = self._episode(sid, bid)
             env_ids = slot_ids(frame.payload.get("env_ids"), episode.num_envs)
             res = None
-            if callable(get_obs_fn):
+            if "observations" not in episode.snapshot:
+                res = await self._call_sim(get_obs_fn, sid, batch_id=bid, env_ids=env_ids, episode=episode)
+            elif callable(get_obs_fn):
                 raw = await self._call_unlocked(get_obs_fn, sid, batch_id=bid, env_ids=env_ids)
                 res = dict(raw)
             self._state(sid).require(episode.generation)

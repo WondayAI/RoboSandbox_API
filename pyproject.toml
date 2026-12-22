@@ -20,6 +20,7 @@ rpc = [
     "pillow>=10.0",
 ]
 adapters = [
+    "omegaconf>=2.3",
     "pyyaml>=6.0",
 ]
 all = [

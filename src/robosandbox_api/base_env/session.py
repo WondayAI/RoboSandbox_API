@@ -386,11 +386,8 @@ class SessionState:
         limits = result.get("max_steps_per_env")
         if limits is None:
             limits = [self.config["max_steps_per_env"][i] for i in ids]
-        observations = result.get("observations")
         if (
-            not isinstance(observations, (list, tuple)) or len(observations) != len(ids)
-            or any(not isinstance(frame, Mapping) for frame in observations)
-            or not isinstance(limits, (list, tuple)) or len(limits) != len(ids)
+            not isinstance(limits, (list, tuple)) or len(limits) != len(ids)
             or not isinstance(seeds, (list, tuple)) or (seeds and len(seeds) != len(ids))
             or any(type(n) is not int for n in (*seeds, *limits))
         ):
@@ -409,11 +406,18 @@ class SessionState:
         ):
             raise invalid_provider_result("reset dones must provide one bool per selected slot")
         current = {
-            "observations": list(observations),
             "max_steps_per_env": list(limits),
             "step_counts": [0] * len(ids),
             "dones": list(dones),
         }
+        if "observations" in result:
+            observations = result["observations"]
+            if (
+                not isinstance(observations, (list, tuple)) or len(observations) != len(ids)
+                or any(not isinstance(frame, Mapping) for frame in observations)
+            ):
+                raise invalid_provider_result("reset observations must match the selected slots")
+            current["observations"] = list(observations)
         if partial and previous is not None:
             for key, values in current.items():
                 merged = list(previous.snapshot[key])

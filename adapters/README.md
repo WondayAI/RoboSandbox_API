@@ -9,7 +9,7 @@ The adapters below use optional Git submodules in `third_party/`. Each simulator
 | Adapter | Simulator | Tasks and parallelism | Features |
 | --- | --- | --- | --- |
 | [RoboTwin](robotwin/env.py) | SAPIEN | One task and one slot per instance | Joint (`joint`) and end-effector (`ee`) control, `take_action_chunk`, `get_obs` and JPEG images |
-| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | `progress_delta`, `progress` and `sparse` rewards, `take_action_chunk`, `get_obs` and JPEG images |
+| [RoboDojo](robodojo/env.py) | Isaac Sim / PhysX | Multiple slots run the same task and reset together. The default limit is 10 slots. | Native task scores, `take_action_chunk`, `get_obs` and JPEG images |
 
 ## Prepare the simulator
 
@@ -54,6 +54,8 @@ with open_source(RoboTwinEnv, task_config="demo_clean") as env:
 
 ### RoboDojo
 
+The adapter calls the pinned RoboDojo `EvalEnv.reset`, `take_action_batch` and `get_obs_batch` directly. Sandbox owns the policy, so the adapter isolates the model client and disables upstream video recording and resume files. RoboDojo captures observations on `get_obs()` and when a session link joins. A step or chunk only reports execution status. Live reads wait for an active chunk to finish or be cancelled. Both arms must use the same control mode. Read native task progress through `score()` and `finish()` on the control connection. Omit `reward_mode` when creating a session.
+
 Run four copies of `align_blocks`. This example sends each robot its current joint positions as its first action. Replace the hold action with your policy's output when you are ready.
 
 ```python
@@ -70,15 +72,11 @@ with RoboDojoEnv(assets_root="/path/to/RoboDojo/Assets", headless=True) as env:
     summary = env.finish()
 ```
 
-The example replays the first four `align_blocks` layouts from `Assets/Eval_Layout/RoboDojo/arx_x5/0/`. With explicit layout indices, each seed selects a directory. Interactive tasks require one shared directory. With only `seeds`, the adapter treats them as indices in directory `0`. Call `env.evaluation_limits("align_blocks", "arx_x5", 0)` before startup to read the native task budget and available layout count. Random tasks ending in `_random` respect the simulator's `clutter_env_limit` (default 5).
-
-Missing layouts and wholly unstable batches fail the reset. For a partial final batch, use `None` in `layout_ids` to pad unused slots. Unstable and padded slots are done and excluded from the mean. `finish()["summary"]` reports `invalid_env_ids` and `valid_count`. The per-slot lists keep their original order, with zero placeholders for excluded slots. A fixed-length exam continues accepting controls after a native success or failure. The adapter freezes that slot's score and stops evaluating its support arm at the terminal step.
-
-Both modes validate every active action sequence before the first step and interpolate arm and gripper commands over the first 80% of each control interval. An unsolved inverse kinematics target rejects the whole step by default. With `RoboDojoEnv(native_evaluation=True)`, RoboDojo skips that arm's target and still applies the gripper command. This mode also synchronizes Kit rendering, rebuilds the stage between batches and enables the native PhysX monitor for articulation tasks. The local controller can use `consume_physx_error()` after a `SIMULATOR_CRASHED` error to identify broken slots or a fatal GPU fault. As in native RoboDojo, the monitor can exit the process with status 99 if the simulator hangs after a fatal error.
+In RoboDojo, the example replays the first four `align_blocks` layouts from `Assets/Eval_Layout/RoboDojo/arx_x5/0/`. With explicit layout indices, each seed selects a directory. Interactive tasks require one shared directory. With only `seeds`, the native adapter treats them as indices in directory `0`. Missing layouts and wholly unstable batches fail the reset. For a partial final batch, use `None` in `layout_ids` to pad unused slots. Unstable and padded slots are done and excluded from the mean. `finish()["summary"]` reports `invalid_env_ids` and `valid_count`. The per-slot lists keep their original order, with zero placeholders for excluded slots. Random tasks ending in `_random` respect the simulator's `clutter_env_limit` (default 5). If inverse kinematics fails for one arm, RoboDojo skips that arm’s joint target, applies the remaining commands (including the grippers), and counts the step.
 
 RoboDojo accepts explicit `env_ids` on `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk`, and `score` (while Isaac Sim still advances a shared physics clock across slots). RoboTwin has one slot. The [CPU example](../docs/consumer-guide.md#drive-a-batch-policy) shows how to keep action sequences aligned when a slot finishes early.
 
-Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. For each arm, an action sets either `{arm}/joint_state` or `{arm}/ee_pose` in the `base` frame (mutually exclusive), and sets `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` returns the RoboDojo evaluation API reference. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
+Both adapters report [Robot Data Format v2.0](../docs/base-env-api.md#robot-data-format-v20). Arm parts are `arm` for one arm or `left_arm` and `right_arm` for two, each with a matching `ee` part for its gripper. For each arm, an action sets either `{arm}/joint_state` or `{arm}/ee_pose` in the `base` frame (mutually exclusive), and sets `{ee}/joint_state` to an opening between 0 (closed) and 1 (open). Gripper readings are the last commanded opening. `env.get_doc()` describes the current task and its control constraints. With the robot assets installed, `env.get_robot_description()` adds the parsed URDF.
 
 ## Read the policy configuration
 

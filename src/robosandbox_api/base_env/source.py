@@ -660,7 +660,9 @@ class BaseEnv(ABC):
         ):
             # A cached observation cannot confirm that the provider has not advanced.
             with suppress(Exception):
-                live = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=None)
+                live = None
+                if "observations" in episode.snapshot:
+                    live = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=None)
                 if live is None and exc.code == ErrorCode.INVALID_ACTION:
                     live = self._on_score(episode.session_id, batch_id=episode.batch_id, final_check=False)
                 if live is not None and step_status(live, episode.num_envs) == (

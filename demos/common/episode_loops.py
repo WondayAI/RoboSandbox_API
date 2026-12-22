@@ -41,7 +41,6 @@ def run_rl_rollout(
         env_cfg_type=env_cfg_type,
         num_envs=num_envs,
         terminate_on_success=True,
-        reward_mode="progress_delta",
         image_encoding=image_encoding,
         max_steps=max_steps,
         force=True,

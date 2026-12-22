@@ -52,6 +52,10 @@ class _Snapshot:
         return tuple(self._data["instructions"])
 
     @property
+    def max_steps_per_env(self) -> list[int]:
+        return list(self._data["max_steps_per_env"])
+
+    @property
     def task_specs(self):
         return tuple(clone_data(self._data["task_specs"]))
 
@@ -122,6 +126,7 @@ class _Snapshot:
             task_specs=distinct_specs(specs),
             robot=robot_description(specs[0]) if specs else None,
             operations=LINK_OPERATIONS,
+            notes=self._data.get("doc_notes", ""),
         )
 
 
