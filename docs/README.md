@@ -17,7 +17,7 @@ RoboSandbox_API unifies robot simulators behind one [`SandboxEnv`](../src/robosa
 
 ### 1. Core guides
 - [Consumer Guide](consumer-guide.md) — First episode, writing a policy, switching transports, inspecting specs, multi-slot batching, joining evaluations.
-- [Provider Guide](provider-guide.md) — Minimal `BaseEnv` subclass, the five required hooks, session lifecycle, optional capabilities, testing checklist.
+- [Provider Guide](provider-guide.md) — Minimal `BaseEnv` subclass, required methods, session lifecycle, optional capabilities, testing checklist.
 - [Environments & Transports](environments.md) — Source, RPC, and Docker entry points, message size limits, sensors, and runtime inspection (`get_meta_info`, `get_robot_description`, `get_doc`).
 
 ### 2. Evaluation & isolation

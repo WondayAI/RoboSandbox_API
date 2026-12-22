@@ -63,12 +63,12 @@ async def test_malformed_finish_breakdown_cannot_hide_a_crash(breakdown):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra, valid", [({}, True), ({"step_counts": [2]}, True),
                                           ({"dones": [False]}, False), ({"step_counts": [1]}, False)])
-async def test_optional_finish_fields_use_confirmed_steps_without_masking_conflicts(extra, valid):
-    class Minimal(FakeRobotEnv):
+async def test_finish_fields_must_agree_with_confirmed_steps(extra, valid):
+    class Scored(FakeRobotEnv):
         def _on_finish(self, *args, **kwargs):
-            return {"scores": [0.25], **extra}
+            return {**super()._on_finish(*args, **kwargs), "scores": [0.25], **extra}
 
-    async with _server(Minimal()) as server:
+    async with _server(Scored()) as server:
         async with AsyncPodPool([server.url], quarantine_s=0) as pool:
             result = await pool.run_rollout(episode_idx=0, task_name="align_blocks", max_steps=2)
             assert result.ok is result.has_valid_reward is valid

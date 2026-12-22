@@ -123,24 +123,21 @@ def test_abort_queued_behind_reset_cannot_stop_a_new_generation_of_the_same_batc
         assert env.take_action([{}, {}])["step_counts"] == [1, 1]
 
 
-@pytest.mark.parametrize("accepts_kwargs", [False, True])
-def test_shared_clock_hook_receives_only_full_session_order(accepts_kwargs):
+def test_shared_clock_provider_checks_unfinished_slots_and_receives_request_order():
     class SharedClock(FakeRobotEnv):
         def _on_reset(self, session_id, params):
             result = super()._on_reset(session_id, params)
             self._dones[1] = True
             return dict(result, dones=list(self._dones))
 
-        def _on_take_action(self, session_id, actions, *, batch_id=None):
-            self.received = actions
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+        def _on_take_action(self, session_id, actions, **kwargs):
+            ids = kwargs["env_ids"]
+            if ids is not None and any(not done and i not in ids for i, done in enumerate(self._dones)):
+                raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "all unfinished slots required")
+            self.received = actions, ids
+            return super()._on_take_action(session_id, actions, **kwargs)
 
-    class WithOptions(SharedClock):
-        def _on_take_action(self, session_id, actions, *, batch_id=None, **kwargs):
-            assert not kwargs
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
-
-    with (WithOptions if accepts_kwargs else SharedClock)() as env:
+    with SharedClock() as env:
         env.create_session(tasks="align_blocks", num_envs=3)
         env.reset()
         with pytest.raises(SandboxError) as err:
@@ -148,7 +145,7 @@ def test_shared_clock_hook_receives_only_full_session_order(accepts_kwargs):
         assert err.value.code is ErrorCode.UNSUPPORTED_OPERATION
         assert env.step_call_count == 0
         result = env.take_action([{"id": 2}, {"id": 0}], env_ids=[2, 0])
-        assert env.received == [{"id": 0}, None, {"id": 2}]
+        assert env.received == ([{"id": 2}, {"id": 0}], [2, 0])
         assert result["executed"] == [True, False, True]
 
 
@@ -209,8 +206,8 @@ def test_bad_single_step_after_motion_invalidates_links_and_scoring(reply):
 @pytest.mark.parametrize("counts, executed", [(15, 15), (1, 0), (2, 1)])
 def test_chunk_cannot_report_more_steps_than_requested_or_inconsistent_progress(counts, executed):
     class BrokenChunk(FakeRobotEnv):
-        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None):
-            result = super()._on_take_action_chunk(sid, chunks, batch_id=batch_id)
+        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None, env_ids=None):
+            result = super()._on_take_action_chunk(sid, chunks, batch_id=batch_id, env_ids=env_ids)
             return dict(result, step_counts=[counts], executed_steps=[executed])
 
     with BrokenChunk() as env:
@@ -224,32 +221,28 @@ def test_chunk_cannot_report_more_steps_than_requested_or_inconsistent_progress(
         assert stale.value.code is ErrorCode.STALE_EPISODE
 
 
-def test_shared_clock_chunk_hook_receives_session_order_without_env_ids():
-    class SharedClock(FakeRobotEnv):
-        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None):
-            self.received = chunks
-            return super()._on_take_action_chunk(sid, chunks, batch_id=batch_id)
+def test_chunk_hook_receives_compact_commands_in_request_order():
+    class RecordingEnv(FakeRobotEnv):
+        def _on_take_action_chunk(self, sid, chunks, **kwargs):
+            self.received = chunks, kwargs["env_ids"]
+            return super()._on_take_action_chunk(sid, chunks, **kwargs)
 
-    with SharedClock() as env:
+    with RecordingEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2, max_steps=2)
         env.reset()
-        with pytest.raises(SandboxError) as err:
-            env.take_action_chunk([[{}]], env_ids=[0])
-        assert err.value.code is ErrorCode.UNSUPPORTED_OPERATION
-        assert env.step_call_count == 0
         env.take_action_chunk([[{"id": 1}], [{"id": 0}]], env_ids=[1, 0])
-        assert env.received == [[{"id": 0}], [{"id": 1}]]
+        assert env.received == ([[{"id": 1}], [{"id": 0}]], [1, 0])
         env.take_action([{}], env_ids=[1])
         result = env.take_action_chunk([[{}, {}]], env_ids=[0])
-        assert env.received == [[{}, {}], [None, None]]
+        assert env.received == ([[{}, {}]], [0])
         assert result["executed_steps"] == [1, 0]
 
 
 @pytest.mark.parametrize("failure", ["exception", "late_rejection", "bad_reply", "bad_counts", "bad_dones"])
 def test_chunk_failure_after_motion_cannot_leave_a_stale_snapshot(failure):
     class BrokenChunk(FakeRobotEnv):
-        def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None):
-            self._on_take_action(session_id, [action_chunks[0][0]], batch_id=batch_id)
+        def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None, env_ids=None):
+            self._on_take_action(session_id, [action_chunks[0][0]], batch_id=batch_id, env_ids=env_ids)
             if failure == "late_rejection":
                 raise SandboxError(ErrorCode.INVALID_ACTION, "failed after motion")
             if failure == "bad_reply":

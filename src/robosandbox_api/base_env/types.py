@@ -161,15 +161,23 @@ class ScoreResult(TypedDict):
     reward_breakdown: list[RewardBreakdown]
 
 
-class FinishSummary(TypedDict, total=False):
+class _SummaryFields(TypedDict):
     num_envs: int
     mean_score: float
     success_rate: float
+
+
+class FinishSummary(_SummaryFields, total=False):
+    valid_count: int
+    invalid_env_ids: list[int]
     by_task: dict[str, dict[str, Any]]
 
 
-class FinishResult(ScoreResult, total=False):
+class _FinalScore(ScoreResult):
     summary: FinishSummary
+
+
+class FinishResult(_FinalScore, total=False):
     artifacts: dict[str, Any]
     video_paths: list[str]
 

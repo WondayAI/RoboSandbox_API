@@ -278,6 +278,8 @@ def test_action_spec_and_exam_view_copy_metadata() -> None:
         assert action_spec["left_arm"]["ee_pose"]["names"] == ["x", "y", "z", "qw", "qx", "qy", "qz"]
 
         sess["task_specs"][0]["metadata"].clear()
+        env.task_specs[0]["metadata"].clear()
+        env.action_spec["left_arm"].clear()
         assert sess["task_specs"][1]["metadata"]["action_spec"] == action_spec
         assert env.action_spec == action_spec
 
@@ -383,65 +385,19 @@ def test_session_uses_effective_settings_and_rejects_incomplete_limits() -> None
         assert env.session_id is None
 
 
-def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
-    # BaseEnv requires _on_score() to be implemented, while _on_finish() has a clean default.
-    class _MissingScoreEnv(BaseEnv):
-        def capabilities(self):
-            return {"task_ids": ["t"]}
-
-        def _on_create_session(self, params):
+def test_provider_verdict_and_batch_state_machine() -> None:
+    class ScoredEnv(FakeRobotEnv):
+        def _on_score(self, *args, **kwargs):
+            result = super()._on_score(*args, **kwargs)
             return {
-                "task_specs": [{"task_name": "t"}],
-                "num_envs": 1,
-                "max_steps_per_env": [5],
+                **result,
+                "scores": [self._step_counts[0] * 0.5],
+                "reward_breakdown": [{"progress": 0.25}],
+                "provider_private": True,
             }
 
-        def _on_reset(self, session_id, params):
-            return {"observations": [{"step": 0}]}
-
-        def _on_take_action(self, session_id, actions, *, batch_id=None):
-            return {"observations": [{"step": 1}], "step_counts": [1], "dones": [False]}
-
-    with pytest.raises(TypeError):
-        _MissingScoreEnv()  # type: ignore[abstract]
-
-    class _ScoreOnlyEnv(BaseEnv):
-        def __init__(self) -> None:
-            super().__init__()
-            self._steps = 0
-
-        def capabilities(self):
-            return {
-                "task_ids": ["t"],
-                "max_slots": 1,
-
-                "supported_reward_modes": ["progress_delta"],
-            }
-
-        def _on_create_session(self, params):
-            arm = joint_spec([f"joint{i}" for i in range(1, 7)], mode="absolute")
-            return {
-                "task_specs": [{"task_name": "t", "metadata": {"action_spec": {"arm": {"joint_state": arm}}}}],
-                "num_envs": 1,
-                "max_steps_per_env": [5],
-            }
-
-        def _on_reset(self, session_id, params):
-            self._steps = 0
-            return {"observations": [{"step": 0}]}
-
-        def _on_take_action(self, session_id, actions, *, batch_id=None):
-            self._steps += 1
-            return {"observations": [{"step": self._steps}], "step_counts": [self._steps], "dones": [False]}
-
-        def _on_get_obs(self, session_id, *, batch_id=None, env_ids=None):
-            return {"observations": [{"step": self._steps}], "step_counts": [self._steps], "dones": [False]}
-
-        def _on_score(self, session_id, *, batch_id=None, final_check=False):
-            return {"scores": [min(1.0, self._steps * 0.5)], "step_counts": [self._steps]}
-
-    with _ScoreOnlyEnv() as env:
-        env.create_session(tasks="t", num_envs=1)
+    with ScoredEnv() as env:
+        env.create_session(tasks="align_blocks", num_envs=1, max_steps=5)
 
         # Before reset(): step / get_obs / score / finish all fail with STALE_EPISODE.
         for fn in (lambda: env.take_action([{}]), env.get_obs, env.score, env.finish):
@@ -453,20 +409,20 @@ def test_score_finish_contract_default_finish_and_batch_state_machine() -> None:
         view1 = exam_view(env=env)
         env.take_action([{}])
 
-        # score() evaluates without ending the batch; canonical fields are normalized.
+        # A provider can report progress independently of the score.
         sc = env.score(final_check=False)
         assert set(sc) == {"scores", "goal_success", "dones", "step_counts", "reward_breakdown"}
         assert sc["scores"] == [0.5]
         assert sc["goal_success"] == [False]
-        assert sc["reward_breakdown"][0]["progress"] == 0.5
+        assert sc["reward_breakdown"] == [{"progress": 0.25}]
         # Can continue stepping after score().
         env.take_action([{}])
 
-        # Default _on_finish() delegates to _on_score(final_check=True) + builds summary.
+        # A score of 1.0 does not imply the task succeeded.
         fin1 = env.finish()
         assert fin1["scores"] == [1.0]
-        assert fin1["goal_success"] == [True]
-        assert fin1["summary"] == {"num_envs": 1, "mean_score": 1.0, "success_rate": 1.0}
+        assert fin1["goal_success"] == [False]
+        assert fin1["summary"] == {"num_envs": 1, "mean_score": 1.0, "success_rate": 0.0}
         assert set(fin1) == {
             "scores", "goal_success", "dones", "step_counts", "reward_breakdown", "summary",
         }

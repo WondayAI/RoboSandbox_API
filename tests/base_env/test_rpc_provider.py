@@ -325,6 +325,9 @@ async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
 @pytest.mark.asyncio
 async def test_rpc_serves_committed_observations_and_task_specs() -> None:
     class CommittedEnv(BaseEnv):
+        def _on_health(self):
+            return {**super()._on_health(), "status": "sim-ready"}
+
         def capabilities(self):
             return {"task_ids": ["demo"], "max_slots": 1}
 
@@ -345,6 +348,7 @@ async def test_rpc_serves_committed_observations_and_task_specs() -> None:
             # One task spec is returned for the single slot.
             return {
                 "session_id": "ll-1",
+                "sensors": params["sensors"],
                 "max_steps_per_env": [1],
                 "terminate_on_success": False,
                 "num_envs": 1,
@@ -369,7 +373,8 @@ async def test_rpc_serves_committed_observations_and_task_specs() -> None:
                 ],
             }
 
-        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id, actions, *, batch_id=None, env_ids=None):
+            assert session_id == "ll-1" and batch_id == "b-1"
             return {
                 "observations": [
                     {
@@ -388,16 +393,24 @@ async def test_rpc_serves_committed_observations_and_task_specs() -> None:
                 "step_counts": [1],
             }
 
-        def _on_take_action_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None) -> dict[str, Any]:
-            return {**self._on_take_action(session_id, action_chunks, batch_id=batch_id), "executed_steps": [1]}
+        def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None, env_ids=None):
+            step = self._on_take_action(session_id, action_chunks, batch_id=batch_id, env_ids=env_ids)
+            return {**step, "executed_steps": [1]}
 
-        def _on_score(self, session_id: str, *, batch_id: str | None = None, final_check: bool = False) -> dict[str, Any]:
-            return {"scores": [1.0]}
+        def _on_score(self, session_id, *, batch_id=None, final_check=False, env_ids=None):
+            assert session_id == "ll-1" and batch_id == "b-1"
+            return {"scores": [1.0], "dones": [True], "step_counts": [1],
+                    "goal_success": [True], "reward_breakdown": [{"progress": 1.0}]}
+
+        def _on_finish(self, session_id, *, batch_id=None):
+            return {**self._on_score(session_id, batch_id=batch_id, final_check=True),
+                    "summary": {"num_envs": 1, "mean_score": 1.0, "success_rate": 1.0}}
 
     server = RpcEnvServer(CommittedEnv(), ServerConfig(port=0, auth_token="control"))
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
+            assert (await env.health())["status"] == "sim-ready"
             assert "Tasks: `demo`." in await env.get_doc()
             with pytest.raises(SandboxError) as err:
                 await env.get_robot_description()
@@ -535,7 +548,12 @@ async def test_rpc_server_passes_standard_payloads_without_conversion() -> None:
             }
 
         def _on_score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {"scores": [0.0], "goal_success": [False], "dones": [False], "step_counts": [1]}
+            return {"scores": [0.0], "goal_success": [False], "dones": [False],
+                    "step_counts": [1], "reward_breakdown": [{}]}
+
+        def _on_finish(self, session_id, *, batch_id=None):
+            return {**self._on_score(session_id, batch_id=batch_id, final_check=True),
+                    "summary": {"num_envs": 1, "mean_score": 0.0, "success_rate": 0.0}}
 
     server = RpcEnvServer(StandardEnv(), ServerConfig(port=0, auth_token="control"))
     await server.start()

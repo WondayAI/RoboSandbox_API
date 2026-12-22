@@ -439,13 +439,15 @@ class RoboDojoEnv(BaseEnv):
         if not isinstance(actions, (list, tuple)):
             raise SandboxError(ErrorCode.INVALID_ACTION, f"expected a list of actions, got {type(actions).__name__}")
         ids = range(self.env.num_envs) if env_ids is None else env_ids
-        active = {i: _action(a, self._active_action_spec) for i, a in zip(ids, actions) if not self.env.end_flag[i]}
+        spec = self.action_spec
+        active = {i: _action(a, spec) for i, a in zip(ids, actions) if not self.env.end_flag[i]}
         return self._step(list(active.values()), list(active))
 
     def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None, env_ids=None):
         ids = list(range(self.env.num_envs)) if env_ids is None else env_ids
+        spec = self.action_spec
         prepared = [
-            [self.env.validate_action_dict(_action(a, self._active_action_spec)) for a in commands]
+            [self.env.validate_action_dict(_action(a, spec)) for a in commands]
             if not self.env.end_flag[i] else commands
             for i, commands in zip(ids, action_chunks)
         ]
@@ -486,7 +488,7 @@ class RoboDojoEnv(BaseEnv):
             elif i in self.env.unstable_envs:
                 self._won[i] = False
             elif self.env.end_flag[i]:
-                self._won[i] |= self.env.success[i]
+                self._won[i] |= bool(self.env.success[i])
                 if not self._early_stop and self.env.take_action_cnt[i] < self.env.step_lim:
                     self._terminal_scores[i] = 1.0 if self._won[i] else float(
                         self.env.reward_manager.get_score(reward_lst=self._won)[i]
@@ -501,11 +503,19 @@ class RoboDojoEnv(BaseEnv):
             for i in running:
                 self._won[i] |= bool(rewards[i] > 1 - 1e-3)
         progress = self.env.reward_manager.get_score(reward_lst=self._won)
+        scores = [
+            0.0 if i in self.env.unstable_envs else 1.0 if self._won[i]
+            else self._terminal_scores.get(i, float(progress[i]) / 100) for i in ids
+        ]
         return {
-            "scores": [0.0 if i in self.env.unstable_envs else 1.0 if self._won[i]
-                       else self._terminal_scores.get(i, float(progress[i]) / 100) for i in ids],
+            "scores": scores,
             "goal_success": [self._won[i] for i in ids],
-            "dones": [self.env.end_flag[i] for i in ids], "step_counts": [self.env.take_action_cnt[i] for i in ids],
+            "dones": [self.env.end_flag[i] for i in ids],
+            "step_counts": [self.env.take_action_cnt[i] for i in ids],
+            "reward_breakdown": [
+                {"total": score, "progress": score, "success": self._won[i], "goal_success": self._won[i]}
+                for i, score in zip(ids, scores)
+            ],
         }
 
     def _on_finish(self, session_id, *, batch_id=None):
@@ -513,8 +523,11 @@ class RoboDojoEnv(BaseEnv):
         count = self.env.num_envs - len(self.env.unstable_envs)
         stats = {"mean_score": sum(result["scores"]) / count if count else 0.0,
                  "success_rate": sum(result["goal_success"]) / count if count else 0.0}
-        result["summary"] = {**stats, "invalid_env_ids": sorted(self.env.unstable_envs), "valid_count": count,
-                             "by_task": {self.env.task_name: {"count": count, **stats}}}
+        result["summary"] = {
+            "num_envs": self.env.num_envs, **stats,
+            "invalid_env_ids": sorted(self.env.unstable_envs), "valid_count": count,
+            "by_task": {self.env.task_name: {"count": count, **stats}},
+        }
         return result
 
     def _close_env(self):

@@ -252,7 +252,11 @@ async def test_invalid_step_limit_is_not_a_valid_rollout(limit):
 async def test_inconsistent_finish_is_not_rewarded(overrides):
     class Inconsistent(FakeRobotEnv):
         def _on_finish(self, *args, **kwargs):
-            return {**super()._on_finish(*args, **kwargs), **overrides}
+            result = super()._on_finish(*args, **kwargs)
+            if "summary" in overrides:
+                result["summary"].update(overrides["summary"])
+                return result
+            return {**result, **overrides}
 
     async with running_pool(Inconsistent()) as pool:
         stats = PoolStats()

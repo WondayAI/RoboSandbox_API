@@ -125,7 +125,7 @@ def test_sandbox_error_defaults_overrides_and_classify_exception() -> None:
 @pytest.mark.asyncio
 async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
     class _CustomErrEnv(FakeRobotEnv):
-        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             if actions == ["trigger_custom_override"]:
                 raise SandboxError(
                     ErrorCode.INTERNAL,
@@ -135,7 +135,7 @@ async def test_rpc_error_wire_roundtrip_preserves_classification() -> None:
                     retryable=False,
                     has_valid_reward=False,
                 )
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, **kwargs)
 
     backend = _CustomErrEnv()
     server = RpcEnvServer(backend, ServerConfig(host="127.0.0.1", port=0))
@@ -273,11 +273,11 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
     cancel_seen = threading.Event()
 
     class _SlowStepEnv(FakeRobotEnv):
-        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             if actions == ["hang"]:
                 unblock.wait(timeout=3.0)
-                return super()._on_take_action(session_id, [{"a": 1}], batch_id=batch_id)
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+                return super()._on_take_action(session_id, [{"a": 1}], **kwargs)
+            return super()._on_take_action(session_id, actions, **kwargs)
 
         def cancel_chunk(self, *, env_ids=None, session_id=None, batch_id=None):
             cancel_seen.set()
@@ -350,11 +350,11 @@ async def test_async_pod_pool_failover_and_zero_slot_busy() -> None:
             super().__init__()
             self._fail_once = fail_once
 
-        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             if self._fail_once:
                 self._fail_once = False
                 raise SandboxError(ErrorCode.SIMULATOR_CRASHED, "simulated GPU crash")
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+            return super()._on_take_action(session_id, actions, **kwargs)
 
     b0 = _FlakyEnv(fail_once=True)
     b1 = _FlakyEnv(fail_once=False)
@@ -422,11 +422,11 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
     unblock = threading.Event()
 
     class _SlowMainThreadEnv(FakeRobotEnv):
-        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             if actions == ["hang"]:
                 unblock.wait(timeout=3.0)
-                return super()._on_take_action(session_id, [{"a": 1}], batch_id=batch_id)
-            return super()._on_take_action(session_id, actions, batch_id=batch_id)
+                return super()._on_take_action(session_id, [{"a": 1}], **kwargs)
+            return super()._on_take_action(session_id, actions, **kwargs)
 
     backend = _SlowMainThreadEnv()
     dispatcher = MainThreadDispatcher()

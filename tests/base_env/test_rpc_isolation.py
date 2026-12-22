@@ -280,7 +280,8 @@ async def test_unclaimed_session_retries_an_unconfirmed_close():
 
 async def test_shared_clock_chunk_allows_explicit_full_selection():
     class SharedClock(NamedEnv):
-        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None):
+        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None, env_ids=None):
+            assert env_ids == [0]
             return {"step_counts": [1], "executed_steps": [1], "dones": [False]}
 
     async with running(SharedClock) as server, connect_rpc_async(server.url) as client:

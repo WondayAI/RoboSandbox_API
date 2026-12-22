@@ -208,7 +208,7 @@ class FakeRobotEnv(BaseEnv):
             raise SandboxError(ErrorCode.INVALID_ACTION, f"expected list of {len(ids)} actions")
         selected = {
             i: act for i, act in zip(ids, actions)
-            if not self._dones[i] and not self.is_cancel_requested(i)
+            if not self._dones[i]
         }
         for i, act in selected.items():
             if act is None:
@@ -242,32 +242,18 @@ class FakeRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         n = len(self._task_names)
         ids = list(range(n)) if env_ids is None else list(env_ids)
-        if not isinstance(action_chunks, (list, tuple)) or len(action_chunks) != len(ids):
-            raise SandboxError(ErrorCode.INVALID_ACTION, "invalid action_chunks")
-        if not all(
-            isinstance(seq, (list, tuple)) and seq and len(seq) == len(action_chunks[0])
-            for seq in action_chunks
-        ):
-            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must be nonempty and equally long")
         before = list(self._step_counts)
         last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
         for actions in zip(*action_chunks):
-            self._capture_cancel_boundary(n)
-            try:
-                if any(
-                    not self._dones[i] and self.is_cancel_requested(i)
-                    for i in ids
-                ):
-                    cancelled = True
-                if all(
-                    self._dones[i] or self.is_cancel_requested(i)
-                    for i in ids
-                ):
-                    break
-                last_res = self._on_take_action(session_id, list(actions), batch_id=batch_id, env_ids=ids)
-            finally:
-                self._clear_cancel_boundary()
+            running = {i: a for i, a in zip(ids, actions) if not self._dones[i]}
+            active = [i for i in running if not self.is_cancel_requested(i)]
+            cancelled |= len(active) != len(running)
+            if not active:
+                break
+            last_res = self._on_take_action(
+                session_id, [running[i] for i in active], batch_id=batch_id, env_ids=active,
+            )
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
         last_res["cancelled"] = cancelled
         return last_res
@@ -326,5 +312,6 @@ class FakeRobotEnv(BaseEnv):
             "summary": {
                 "num_envs": len(self._task_names),
                 "mean_score": sum(sc["scores"]) / len(sc["scores"]),
+                "success_rate": sum(sc["goal_success"]) / len(sc["scores"]),
             },
         }

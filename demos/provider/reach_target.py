@@ -120,3 +120,12 @@ class ReachTargetEnv(BaseEnv):
                 }
             ],
         }
+
+    def _on_finish(self, session_id, *, batch_id=None):
+        result = self._on_score(session_id, batch_id=batch_id, final_check=True)
+        result["summary"] = {
+            "num_envs": 1,
+            "mean_score": result["scores"][0],
+            "success_rate": float(self.reached),
+        }
+        return result

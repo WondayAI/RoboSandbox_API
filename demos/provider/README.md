@@ -2,7 +2,7 @@
 
 # Provider Demos
 
-Building your own adapter? The [`BaseEnv` provider guide](../../docs/provider-guide.md) explains the five required methods, optional hooks, data formats and session lifecycle.
+Building your own adapter? The [`BaseEnv` provider guide](../../docs/provider-guide.md) explains the required methods, optional hooks, data formats and session lifecycle.
 
 A provider defines the task, applies each action and computes the score. Start with [ReachTargetEnv](reach_target.py). It implements one sliding joint in Python, so you can read every state change without installing a simulator.
 
@@ -16,13 +16,14 @@ Run `python demos/consumer/first_episode.py` from the repository root after `pyt
 | `env.create_session(...)` | `_on_create_session` | Selects the task, step limit and whether to stop on success, and returns each slot's `TaskSpec` (including `arm/joint_state` in meters). |
 | `env.reset()` | `_on_reset` | Starts at 0 cm with a target of 3 cm. |
 | `env.take_action([{"arm": {"joint_state": [0.01]}}])` | `_on_take_action` | Moves one centimeter. Read the new position with `env.get_obs()`. |
-| `env.score()` or `env.finish()` | `_on_score` | Awards 1 if the slider reached the target, otherwise 0. |
+| `env.score()` | `_on_score` | Awards 1 if the slider reached the target, otherwise 0. |
+| `env.finish()` | `_on_finish` | Returns the final score and a one-slot summary. |
 
 Try changing `target_cm` in the provider from `3` to `-2`. Run the consumer again. The same policy now moves left twice because it reads the target from the task's `extensions`.
 
 ## Connect a simulator
 
-1. Subclass [BaseEnv](../../src/robosandbox_api/base_env/source.py) and implement the five methods above. Describe the units, dimensions and names your robot uses.
+1. Subclass [BaseEnv](../../src/robosandbox_api/base_env/source.py) and implement the methods above. Describe the units, dimensions and names your robot uses.
 2. In the consumer, pass your environment class to `open_source`. Create a session for a task and adapt the policy to the `action_spec` returned in `session["task_specs"]` (or `env.action_spec`).
 3. To accept remote clients, pass an instance to `serve()` in the simulator process. See [serve.py](serve.py) and the [two-terminal walkthrough](../README.md#local-rpc-walkthrough).
 

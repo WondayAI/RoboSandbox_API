@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from inspect import Parameter, signature
+from math import isfinite
 from threading import Event, Lock
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
@@ -18,7 +18,6 @@ from .types import (
     ResetResult,
     TakeActionChunkResult,
     TakeActionResult,
-    TaskSpec,
     clone_data,
 )
 
@@ -109,10 +108,12 @@ def action_env_ids(
     return ids
 
 
-def accepts_env_ids(hook: Any) -> bool:
-    """Only an explicit env_ids parameter opts in to independent stepping."""
-    param = signature(hook).parameters.get("env_ids")
-    return param is not None and param.kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+def chunk_length(chunks: Sequence[Sequence[Any]]) -> int:
+    if not _is_list(chunks) or not all(_is_list(row) for row in chunks):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "expected a nonempty action chunk per slot")
+    if any(len(row) != len(chunks[0]) for row in chunks):
+        raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must have equal length")
+    return len(chunks[0])
 
 
 def step_status(result: Mapping[str, Any], size: int) -> tuple[list[int], list[bool]]:
@@ -145,12 +146,13 @@ def session_action_spec(task_specs: Sequence[Mapping[str, Any]]) -> dict[str, An
 
 
 def build_session_result(
-    result: Mapping[str, Any], params: Mapping[str, Any], task_specs: list[TaskSpec]
+    result: Mapping[str, Any], params: Mapping[str, Any],
 ) -> CreateSessionResult:
     """Publish the provider's effective settings and resolved slots."""
     sid = result.get("session_id")
     if not isinstance(sid, str) or not sid:
         raise ValueError("session_id must be a nonempty string")
+    task_specs = session_task_specs(result)
     count = result["num_envs"]
     if type(count) is not int or not task_specs or len(task_specs) != count:
         raise ValueError("task_specs must contain one TaskSpec per slot in num_envs")
@@ -164,15 +166,15 @@ def build_session_result(
         if action_spec := (spec.get("metadata") or {}).get("action_spec"):
             check_action_spec(action_spec)
 
-    auto_reset = result.get("auto_reset", params.get("auto_reset", False))
-    terminate = result.get("terminate_on_success", True)
+    auto_reset = result.get("auto_reset", params["auto_reset"])
+    terminate = result.get("terminate_on_success", params["terminate_on_success"])
     if not isinstance(auto_reset, bool) or not isinstance(terminate, bool):
         raise ValueError("auto_reset and terminate_on_success must be booleans")
     return CreateSessionResult(
         session_id=sid,
         num_envs=count,
         task_specs=task_specs,
-        sensors=SensorConfig(**sensor_options(result.get("sensors"))),
+        sensors=SensorConfig(**sensor_options(result.get("sensors", params["sensors"]))),
         auto_reset=auto_reset,
         terminate_on_success=terminate,
         max_steps_per_env=limits,
@@ -189,53 +191,22 @@ class Episode:
     snapshot: dict[str, Any]
     cancel: Event = field(default_factory=Event)
     cancel_lock: Lock = field(default_factory=Lock)
-    cancel_all: bool = False
     cancel_env_ids: set[int] = field(default_factory=set)
 
     def clear_cancel(self) -> None:
         with self.cancel_lock:
-            self.cancel_all = False
             self.cancel_env_ids.clear()
             self.cancel.clear()
 
     def request_cancel(self, env_ids: Sequence[int] | None = None) -> None:
         with self.cancel_lock:
-            if env_ids is None:
-                self.cancel_all = True
-            else:
-                self.cancel_env_ids.update(env_ids)
-            self.cancel.set()
+            self.cancel_env_ids.update(range(self.num_envs) if env_ids is None else env_ids)
+            if self.cancel_env_ids:
+                self.cancel.set()
 
     def is_cancel_requested(self, env_id: int | None = None) -> bool:
         with self.cancel_lock:
-            if self.cancel_all:
-                return True
-            if env_id is None:
-                return bool(self.cancel_env_ids)
-            return env_id in self.cancel_env_ids
-
-    def action_args(
-        self, actions: Any, ids: list[int] | None, accepts_ids: bool, *, chunk: bool = False,
-    ) -> tuple[Any, dict[str, Any], int]:
-        """Resolve the requested horizon and adapt compact inputs to shared clocks."""
-        steps = 1
-        if chunk:
-            if not _is_list(actions) or not all(_is_list(row) for row in actions):
-                raise SandboxError(ErrorCode.INVALID_ACTION, "expected a nonempty action chunk per slot")
-            steps = len(actions[0])
-            if any(len(row) != steps for row in actions):
-                raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must have equal length")
-        if ids is None:
-            return actions, {}, steps
-        if accepts_ids:
-            return actions, {"env_ids": list(ids)}, steps
-
-        selected = dict(zip(ids, actions))
-        dones = self.snapshot["dones"]
-        if any(not done and i not in selected for i, done in enumerate(dones)):
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "shared clock requires all unfinished slots")
-        full = [selected[i] if not done else ([None] * steps if chunk else None) for i, done in enumerate(dones)]
-        return full, {}, steps
+            return self.cancel.is_set() if env_id is None else env_id in self.cancel_env_ids
 
     def _record_steps(
         self, result: Mapping[str, Any], env_ids: list[int] | None, steps: int, *, chunk: bool,
@@ -335,20 +306,49 @@ class Episode:
         return GetObsResult(observations=frames, step_counts=counts, dones=dones)
 
 
+def check_score(result: Mapping[str, Any], size: int, *, final: bool = False) -> None:
+    """Reject malformed verdicts without deriving or changing any provider value."""
+    step_status(result, size)
+    for key, kind in (("scores", float), ("goal_success", bool), ("reward_breakdown", dict)):
+        items = result.get(key)
+        if not isinstance(items, list) or len(items) != size or any(type(v) is not kind for v in items):
+            raise invalid_provider_result(f"{key} must contain {size} {kind.__name__} entries, got {items!r}")
+    if not all(isfinite(score) for score in result["scores"]):
+        raise invalid_provider_result(f"scores must be finite, got {result['scores']!r}")
+    if final:
+        summary = result.get("summary")
+        if not isinstance(summary, dict):
+            raise invalid_provider_result(f"expected a finish summary, got {summary!r}")
+        count = summary.get("num_envs")
+        if type(count) is not int or count != size:
+            raise invalid_provider_result(f"expected summary.num_envs={size}, got {count!r}")
+        for key in ("mean_score", "success_rate"):
+            if type(summary.get(key)) is not float or not isfinite(summary[key]):
+                raise invalid_provider_result(f"summary.{key} must be a finite float, got {summary.get(key)!r}")
+
+
 class SessionState:
     """Writers publish a new episode on reset, even when a batch ID is reused."""
 
     def __init__(self) -> None:
         self.host = None
         self.config: dict[str, Any] = {}
+        self.env_cfg_type: str | None = None
         self.generation: str | None = None
         self.current: Episode | None = None
         self._pending_abort: tuple[str | None, str | None] = (None, None)
 
-    def create(self, config: Mapping[str, Any]) -> None:
+    def create(self, config: Mapping[str, Any], *, env_cfg_type: str | None = None) -> None:
         self.end()
         self.config = clone_data(dict(config))
+        self.env_cfg_type = env_cfg_type
         self.generation = uuid4().hex
+
+    def clear(self) -> None:
+        self.end()
+        self.config = {}
+        self.env_cfg_type = None
+        self.generation = None
 
     def require(self, generation: str | None = None) -> Episode:
         episode = self.current

@@ -20,10 +20,10 @@ class FailingChunk(FakeRobotEnv):
     def _on_reset(self, sid, params):
         return {**super()._on_reset(sid, params), "batch_id": "reused"}
 
-    def _on_take_action_chunk(self, sid, chunks, *, batch_id=None):
-        self._on_take_action(sid, [chunks[0][0]], batch_id=batch_id)
+    def _on_take_action_chunk(self, sid, chunks, *, batch_id=None, env_ids=None):
+        self._on_take_action(sid, [chunks[0][0]], batch_id=batch_id, env_ids=env_ids)
         self.started.set()
-        assert self._cancel_event.wait(3)
+        assert self._session.require().cancel.wait(3)
         raise RuntimeError("chunk failed after motion")
 
     def _on_abort(self, sid, *, batch_id=None, reason=""):
@@ -42,7 +42,7 @@ def test_abort_waiting_for_failed_chunk_runs_cleanup_once():
             chunk.result()
         assert result["aborted_batch_id"] == "reused"
         assert env.aborted == ["reused"]
-        assert env._active_batch_id is None
+        assert env._session.current is None
         with pytest.raises(SandboxError) as stale:
             env.abort(batch_id="reused")
         assert stale.value.code is ErrorCode.STALE_EPISODE
@@ -78,7 +78,7 @@ def test_old_abort_cannot_clean_up_failed_successor_reusing_batch_id():
 async def test_rpc_abort_waiting_for_failed_chunk_keeps_cleanup_rights(variant):
     class DelayedSignal(FailingChunk):
         def cancel_chunk(self, **kwargs):
-            self._cancel_event.set()
+            self._session.require().cancel.set()
             # The step fails while the cancellation RPC is still in flight.
             with self._write_lock:
                 return super().cancel_chunk(**kwargs)
@@ -98,7 +98,7 @@ async def test_rpc_abort_waiting_for_failed_chunk_keeps_cleanup_rights(variant):
             assert response["aborted_batch_id"] == "reused"
             assert env.batch_id is None
             assert backend.aborted == ["reused"]
-            assert backend._active_batch_id is None
+            assert backend._session.current is None
             await env.reset()
             assert (await env.get_obs())["step_counts"] == [0]
     finally:

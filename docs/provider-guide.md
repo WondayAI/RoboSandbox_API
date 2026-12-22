@@ -8,9 +8,9 @@ For example, implement `_on_take_action` once. A local Python client and a remot
 
 [Run the example](#run-a-one-button-environment) · [Session lifecycle](#session-lifecycle) · [Inputs and outputs](#inputs-and-outputs) · [Optional methods](#optional-methods) · [Full BaseEnv API reference](base-env-api.md)
 
-## Five required methods
+## Required methods
 
-Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` directly. The other four methods are **hooks** that `BaseEnv` calls for you. If your class defines `__init__`, call `super().__init__()` first.
+Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capabilities` directly. The other five methods are **hooks** that `BaseEnv` calls for you. If your class defines `__init__`, call `super().__init__()` first.
 
 | The consumer calls | You implement | Your job |
 | --- | --- | --- |
@@ -18,7 +18,8 @@ Subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py). Implement `capa
 | `env.create_session(...)` | `_on_create_session` | Check the requested settings, allocate simulator resources and return each slot's `TaskSpec`. |
 | `env.reset(...)` | `_on_reset` | Initialize the slots and supply the first frames to the internal snapshot. |
 | `env.take_action(actions, env_ids=None)` | `_on_take_action` | Apply one action per selected slot and report status for all slots. |
-| `env.score()` or `env.finish()` | `_on_score` | Report progress and whether the goal was reached. By default, `finish()` calls this hook with `final_check=True`. |
+| `env.score()` | `_on_score` | Report progress and whether the goal was reached. |
+| `env.finish()` | `_on_finish` | Finalize the batch and report per-slot scores and a summary. |
 
 ## Run a one-button environment
 
@@ -111,13 +112,23 @@ class ButtonEnv(BaseEnv):
             "dones": [True],
         }
 
-    def _on_score(self, session_id, *, batch_id=None, final_check=False):
+    def _on_score(self, session_id, *, batch_id=None, final_check=False, env_ids=None):
         return {
             "scores": [float(self.pressed)],
             "goal_success": [self.pressed],
             "dones": [self.steps == 1],
             "step_counts": [self.steps],
+            "reward_breakdown": [{"total": float(self.pressed)}],
         }
+
+    def _on_finish(self, session_id, *, batch_id=None):
+        result = self._on_score(session_id, batch_id=batch_id, final_check=True)
+        result["summary"] = {
+            "num_envs": 1,
+            "mean_score": result["scores"][0],
+            "success_rate": float(self.pressed),
+        }
+        return result
 
 
 # The consumer uses the public methods on BaseEnv.
@@ -171,7 +182,7 @@ close_session()
 
 ## Inputs and outputs
 
-The five required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The sections below cover the button example. Use the [BaseEnv API reference](base-env-api.md) for every parameter, return field and default, including [action and observation shapes](base-env-api.md#data-formats) and [how slots are ordered](base-env-api.md#slot-order).
+The required methods return dictionaries. Keep the keyword arguments after `*` in the example even if your simulator ignores them. The sections below cover the button example. Use the [BaseEnv API reference](base-env-api.md) for every parameter, return field and default, including [action and observation shapes](base-env-api.md#data-formats) and [how slots are ordered](base-env-api.md#slot-order).
 
 ### Describe the environment
 
@@ -217,10 +228,10 @@ An observation describes one slot. Set `data_format_version` and `time/timestamp
 
 **`_on_take_action(self, session_id, actions, *, batch_id=None, env_ids=None)`** advances the selected robots by one control step. With `env_ids=None`, actions follow session order. For an explicit selection, `BaseEnv` validates the IDs and action count before calling the hook. Pair `actions[i]` with slot `env_ids[i]`. Skip finished slots and validate all remaining commands against their own `self.task_specs[slot]["metadata"]["action_spec"]` and bounds before moving any robot.
 
-Choose the hook signature that matches your simulator.
+Both action hooks receive `env_ids` and the original commands in request order. The Provider enforces its simulator's stepping rules.
 
-- **Independent slots.** Declare `env_ids=None` explicitly and advertise `supports_independent_step=True`. Leave unselected and previously finished slots unchanged. The [mock robot](../demos/provider/mock_robot.py) shows this pattern.
-- **Shared clock.** Like [RoboDojo](../adapters/robodojo/env.py), omit `env_ids` from the hook. For an explicit selection, `BaseEnv` rejects a missing unfinished slot with `UNSUPPORTED_OPERATION`, restores session order and fills finished slots with `None`. A hook that accepts only `**kwargs` for extra options follows this same path. If you declare `env_ids` yourself, enforce this constraint before advancing the simulator.
+- **Independent slots** can advance separately. Advertise `supports_independent_step=True` and leave unselected and previously finished slots unchanged. See the [mock robot](../demos/provider/mock_robot.py).
+- **Shared clocks** may require every unfinished slot. Reject incomplete selections with `UNSUPPORTED_OPERATION` before advancing. Arrange commands in simulator order inside the adapter if needed.
 
 Return one entry per session slot in the original session order, even for a subset or a reordered request. The public [`TakeActionResult`](base-env-api.md#take_action) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `get_obs()` and new session links.
 
@@ -239,18 +250,19 @@ Your adapter decides when to stop. With `terminate_on_success=False`, remember a
 
 ### Report the score
 
-`_on_score(self, session_id, *, batch_id=None, final_check=False)` reads the current state without advancing it. Supply `scores`, `goal_success`, `dones` and `step_counts` in session order. `BaseEnv` fills missing success flags from `score >= 1.0`, missing done flags with `False` and missing counts with zero. It normalizes `reward_breakdown` to complete the [five-field public result](base-env-api.md#score). The default `finish()` requests a final check and adds a `summary` with `num_envs`, `mean_score` and `success_rate`.
+`_on_score(self, session_id, *, batch_id=None, final_check=False, env_ids=None)` reads the current state. Return the [five score fields](base-env-api.md#score) in request order, or session order when `env_ids` is `None`. A progress score of 1.0 can coexist with a failed goal. Report both values explicitly.
+
+`_on_finish(self, session_id, *, batch_id=None)` returns the same fields for every slot and a `summary` containing `num_envs`, `mean_score` and `success_rate`. The Provider decides how excluded slots affect the averages. Include `artifacts` and `video_paths` if available.
 
 ## Optional methods
 
-All nine hooks have defaults. Add a hook when your simulator needs the corresponding behavior. The signatures below omit `self`.
+These hooks have defaults. Add a hook when your simulator needs the corresponding behavior. The signatures below omit `self`.
 
 | Hook | Default | When you override it |
 | --- | --- | --- |
 | `_on_health()` | Reports ready until the environment closes. | Return `ok`, `ready` and `status` to reflect simulator startup or failure. |
 | `_on_get_obs(session_id, *, batch_id=None, env_ids=None)` | Returns `None` to use the latest committed snapshot. | Return `observations`, `step_counts` and `dones` as three lists in the requested slot order without stepping. Use session order when `env_ids` is `None`. |
-| `_on_take_action_chunk(session_id, action_chunks, *, batch_id=None)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return `step_counts`, `dones` and the actual `executed_steps` per slot, plus one `cancelled` flag for the chunk. |
-| `_on_finish(session_id, *, batch_id=None)` | Calls `_on_score` with `final_check=True`. | Return the final score fields and any extra `artifacts` or `video_paths`. |
+| `_on_take_action_chunk(session_id, action_chunks, *, batch_id=None, env_ids=None)` | Raises `UNSUPPORTED_OPERATION`. | Read `action_chunks[slot][step]`. Return `step_counts`, `dones` and the actual `executed_steps` per slot, plus one `cancelled` flag for the chunk. |
 | `_on_abort(session_id, *, batch_id=None, reason="")` | Acknowledges the abort and echoes the reason. | Stop work for this batch and return `ok`, `aborted_batch_id`, `terminal_reason` and `reason`. |
 | `_on_close_session(session_id)` | Returns `ok=True` and the session ID. | Release resources owned by this session. Keep the environment available for another session. |
 | `_on_close()` | Does nothing. | Shut down resources shared across sessions. Return `None`. |
@@ -260,7 +272,7 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 ### Advertise optional features in `capabilities()`
 
 - **Partial resets.** Advertise `supports_independent_reset`. If `params["env_ids"]` is `[2, 0]`, reset only those slots. Return `is_partial=True`, `env_ids=[2, 0]` and the two observations in that order. `BaseEnv` preserves the active batch ID if you omit it.
-- **Independent steps.** `supports_independent_step` controls whether callers can omit running slots. [Select the matching action hook](#reset-and-take-action) separately from reset support.
+- **Independent steps.** `supports_independent_step` controls whether callers can omit running slots. Enforce [stepping rules](#reset-and-take-action) independently of reset support.
 - **Reading during an action.** By default, `get_obs()` reads the cached frames. A custom hook can run concurrently with `_on_take_action`. Return a consistent snapshot of the latest completed step.
 - **Action sequences.** Advertise `supports_action_chunk` for `take_action_chunk()`. To support cancellation, check `self.is_cancel_requested(slot)` between steps, skip selected slots while the other slots continue, and report `cancelled=True` with the actual counts. Advertise `supports_cancel_chunk` when this works. `BaseEnv` provides `cancel_chunk(env_ids=None)`.
 

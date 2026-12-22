@@ -2,7 +2,7 @@
 
 # BaseEnv API reference
 
-The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the five methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
+The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines the public methods **environment consumers** call across local Python, RPC and Docker. **Environment providers** subclass [`BaseEnv`](../src/robosandbox_api/base_env/source.py) and implement the methods marked **required**. Each section shows what the caller sends, what the Provider receives and which fields the base class supplies.
 
 [Call order](#call-order) · [Slot order](#slot-order) · [Data formats](#data-formats) · [Robot Data Format v2.0](#robot-data-format-v20) · [Session properties](#session-properties) · [Two-slot example](#two-slot-example) · [Errors](#errors)
 
@@ -20,7 +20,7 @@ The [`SandboxEnv` protocol](../src/robosandbox_api/base_env/protocol.py) defines
 | [`get_obs()`](#get_obs) | `_on_get_obs` | `GetObsResult` |
 | [`cancel_chunk()`](#cancel_chunk) | Built in · check [`is_cancel_requested()`](#is_cancel_requested) | `CancelChunkResult` |
 | [`score()`](#score) | **Required** · `_on_score` | `ScoreResult` |
-| [`finish()`](#finish) | `_on_finish` delegates to `_on_score` by default | `FinishResult` |
+| [`finish()`](#finish) | **Required** · `_on_finish` | `FinishResult` |
 | [`abort()`](#abort) | `_on_abort` | `AbortResult` |
 | [`close_session()`](#close_session) | `_on_close_session` | `CloseSessionResult` |
 | [`close()`](#close) | `_on_close` | `None` |
@@ -544,11 +544,11 @@ with open_source(DemoSourceRobotEnv) as env:
 ### `score()`
 
 ```text
-score(*, final_check: bool = False, session_id: str | None = None,
+score(*, env_ids: Sequence[int] | None = None, final_check: bool = False, session_id: str | None = None,
       batch_id: str | None = None) -> ScoreResult
 
 _on_score(session_id: str, *, batch_id: str | None = None,
-          final_check: bool = False) -> dict[str, Any]
+          final_check: bool = False, env_ids: list[int] | None = None) -> dict[str, Any]
 ```
 
 Requires an active batch. `final_check=True` asks the Provider to run its final success checks. Even with that flag, `score()` keeps the batch open and does not take another control step.
@@ -558,27 +558,25 @@ The result contains exactly five required fields.
 | `ScoreResult` field | Type | Meaning |
 | --- | --- | --- |
 | `scores` | `list[float]` | One score per slot. |
-| `goal_success` | `list[bool]` | Task-specific success flags. If omitted by the Provider, each defaults to `score >= 1.0`. |
-| `dones` | `list[bool]` | Whether each slot has stopped. Missing values default to `False` for every score. |
-| `step_counts` | `list[int]` | Actual control counts. Missing values default to zero for every score. |
-| `reward_breakdown` | `list[RewardBreakdown]` | One normalized breakdown per score. |
+| `goal_success` | `list[bool]` | Task-specific success flags. |
+| `dones` | `list[bool]` | Whether each slot has stopped. |
+| `step_counts` | `list[int]` | Actual control counts. |
+| `reward_breakdown` | `list[RewardBreakdown]` | One dictionary per score. |
 
 Read the [session and batch identifiers](#call-order) separately. `score()` omits `final_check` and any extra Provider fields.
 
-A hook returning only scores and step counts receives generated `goal_success`, `dones` and reward breakdown values. Return one entry per slot for every list. Supplied scores must be finite real numbers, step counts must be nonnegative integers and verdicts and completion flags must be booleans. Source and RPC providers validate these vectors before converting scalar types.
+The hook must supply one entry per selected slot in request order. Omit `env_ids` to score every slot in session order. Return Python lists of finite `float` scores, `bool` flags, nonnegative `int` counts and `dict` breakdowns. Convert NumPy data in the Provider before returning. A malformed result raises `INVALID_FRAME` with fault owner `sim`.
 
 ### Reward details
 
-A `RewardBreakdown` describes one slot. The normalization below applies to `score()` and `finish()`.
+Each `RewardBreakdown` contains the optional details the Provider reports. The SDK preserves those values in both `score()` and `finish()`.
 
-| Field | Type | Default when scoring |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `total`, `progress` | `float` each | The slot's score. |
-| `success`, `goal_success` | `bool` each | The slot's `goal_success`. |
-| `task_name`, `mode` | `str` each | Optional task and reward mode. |
-| `terminal_reason` | `TerminalReason` or `None` | Optional reason for stopping. |
-
-If the breakdown is missing, `BaseEnv` constructs fresh entries. An intermediate `score()` also uses these defaults for a length mismatch. At `finish()`, a supplied breakdown must contain one mapping per slot so normalization cannot discard a reported simulator crash.
+| `total`, `progress` | `float` each | Reward and progress under the task's scoring rules. |
+| `success`, `goal_success` | `bool` each | Provider verdicts. |
+| `task_name`, `mode` | `str` each | Task and reward mode. |
+| `terminal_reason` | `TerminalReason` or `None` | Reason for stopping. |
 
 `TerminalReason` can be `"success"`, `"timeout"`, `"unstable"`, `"violation"`, `"failed"`, `"finished"`, `"aborted"` or `"sim_crash"`. A slot still running can have a reason of `None`.
 
@@ -589,15 +587,13 @@ finish(*, session_id: str | None = None, batch_id: str | None = None) -> FinishR
 _on_finish(session_id: str, *, batch_id: str | None = None) -> dict[str, Any]
 ```
 
-Requires an active batch. The default hook calls `_on_score(session_id, batch_id=batch_id, final_check=True)`. A custom hook can finalize recordings and return the score fields together with artifacts. `BaseEnv` applies [score normalization](#score), performs the final check, fills missing summary values and ends the batch.
-
-For final results, omitted `dones` and `step_counts` come from the episode's last confirmed control step. Explicit values remain available for consistency checks. A `sim_crash` terminal reason makes the rollout ineligible for scoring. A normal task failure can still earn zero.
+Requires an active batch. The Provider finalizes recordings, performs its final checks and returns all five [score fields](#score) in session order plus a `summary`. `BaseEnv` validates the result before ending the batch. The Provider determines which slots contribute to each average. A `sim_crash` terminal reason makes the rollout ineligible for scoring. A normal task failure can still earn zero.
 
 | Additional output | Type | Meaning |
 | --- | --- | --- |
-| `summary.num_envs` | `int` | Defaults to the number of scores. |
-| `summary.mean_score` | `float` | Mean of the slot scores, or `0.0` if empty. |
-| `summary.success_rate` | `float` | Count of successful slots divided by the number of scores, or `0.0` if empty. |
+| `summary.num_envs` | `int` | Total number of slots in the session. |
+| `summary.mean_score` | `float` | Finite mean score reported by the Provider. |
+| `summary.success_rate` | `float` | Finite fraction of successful slots reported by the Provider. |
 | `summary.by_task` | `dict[str, dict[str, Any]]` | Optional Provider-supplied aggregates keyed by task. |
 | `artifacts`, `video_paths` | `dict[str, Any]`, `list[str]` | Optional output metadata and recording paths. |
 

@@ -33,7 +33,7 @@ from robosandbox_api.base_env.errors import (
     raise_for_sim_crash,
 )
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
-from robosandbox_api.base_env.source import _normalize_finish_result
+from robosandbox_api.base_env.session import check_score
 from robosandbox_api.base_env.types import clone_data
 from robosandbox_api.data_format import hold_action
 
@@ -579,7 +579,8 @@ async def _run_episode(
     else:
         raise _invalid_rollout("step limit reached without a terminal state")
 
-    fin = _normalize_finish_result(await env.finish(), expected=1)
+    fin = await env.finish()
+    check_score(fin, 1, final=True)
     raise_for_sim_crash(fin)
     summary = fin["summary"]
     if (

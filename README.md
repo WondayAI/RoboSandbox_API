@@ -16,7 +16,7 @@
 
 | 🤖 **Consumer** (Policy / Eval / RL) | 🛠️ **Provider** (Simulator / Benchmark) |
 | :---: | :---: |
-| Run the same episode loop across local classes, RPC services, Docker sandboxes, and isolated candidate links.<br>[**Consumer Guide →**](docs/consumer-guide.md) | Implement five hooks on `BaseEnv` once. Reuse for inference, evaluation, and distributed RL.<br>[**Provider Guide →**](docs/provider-guide.md) |
+| Run the same episode loop across local classes, RPC services, Docker sandboxes, and isolated candidate links.<br>[**Consumer Guide →**](docs/consumer-guide.md) | Implement the required `BaseEnv` methods once. Reuse for inference, evaluation, and distributed RL.<br>[**Provider Guide →**](docs/provider-guide.md) |
 
 ![Environment provider and consumer communicating through the RoboSandbox_API protocol.](docs/images/robosandbox_api.svg)
 
@@ -99,7 +99,7 @@ capabilities() -> create_session() -> [reset() -> get_obs() / take_action() -> f
 | [`reset()`](docs/base-env-api.md#reset) | `_on_reset` | `episode_id`, partial flag, step limits, and seeds |
 | [`get_obs()`](docs/base-env-api.md#get_obs) | Built in or `_on_get_obs` | Observations, `step_counts`, and `dones` |
 | [`take_action()`](docs/base-env-api.md#take_action) | `_on_take_action` | Full-session `step_counts`, `dones`, and `executed` |
-| [`finish()`](docs/base-env-api.md#finish) / [`score()`](docs/base-env-api.md#score) | `_on_score` | Scores, `goal_success`, and summary |
+| [`finish()`](docs/base-env-api.md#finish) / [`score()`](docs/base-env-api.md#score) | `_on_finish` / `_on_score` | Scores and `goal_success`, plus a summary at finish |
 
 ### Choose a connection
 

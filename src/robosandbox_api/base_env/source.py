@@ -10,26 +10,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
-import math
-from numbers import Integral, Real
+from contextlib import contextmanager, suppress
 import threading
 from typing import Any
 from uuid import uuid4
 
-import numpy as np
-
 from .session import (
     Episode,
     SessionState,
-    accepts_env_ids,
     action_env_ids,
     build_session_result,
     cancel_before_exec,
-    invalid_provider_result,
+    check_score,
+    chunk_length,
     select_env_ids,
     session_action_spec,
-    session_task_specs,
     slot_ids,
     step_status,
     validate_reset,
@@ -105,29 +100,14 @@ def _session_params(
     env_cfg_type: str | None, num_envs: int | None,
     max_steps: int | Sequence[int] | Mapping[str, int] | None, output_subdir: str | None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "sensors": sensors,
-        "image_encoding": image_encoding,
-        "jpeg_quality": int(jpeg_quality),
-        "auto_reset": bool(auto_reset),
-        "terminate_on_success": bool(terminate_on_success),
-        "force": bool(force),
+    payload = {
+        "sensors": sensors, "image_encoding": image_encoding, "jpeg_quality": int(jpeg_quality),
+        "auto_reset": bool(auto_reset), "terminate_on_success": bool(terminate_on_success), "force": bool(force),
+        "reward_mode": reward_mode, "task_name": task_name, "env_cfg_type": env_cfg_type,
+        "tasks": serialize_tasks(tasks) if tasks is not None else None, "num_envs": num_envs,
+        "max_steps": serialize_max_steps(max_steps), "output_subdir": output_subdir,
     }
-    if reward_mode is not None:
-        payload["reward_mode"] = reward_mode
-    if tasks is not None:
-        payload["tasks"] = serialize_tasks(tasks)
-    if task_name is not None:
-        payload["task_name"] = str(task_name)
-    if env_cfg_type is not None:
-        payload["env_cfg_type"] = str(env_cfg_type)
-    if num_envs is not None:
-        payload["num_envs"] = int(num_envs)
-    if max_steps is not None:
-        payload["max_steps"] = serialize_max_steps(max_steps)
-    if output_subdir is not None:
-        payload["output_subdir"] = str(output_subdir)
-    return payload
+    return {key: value for key, value in payload.items() if value is not None}
 
 
 def _reset_params(
@@ -141,112 +121,13 @@ def _reset_params(
         dict(env_ids=env_ids, seeds=seeds, layout_ids=layout_ids, max_steps=max_steps),
         num_envs, has_episode=has_episode,
     )
-    payload: dict[str, Any] = {"record_video": bool(record_video), "hard_reset": bool(hard_reset)}
-    for key, values in (("env_ids", ids), ("seeds", seeds), ("layout_ids", layout_ids)):
-        if values is not None:
-            payload[key] = list(values)
-    if max_steps is not None:
-        payload["max_steps"] = serialize_max_steps(max_steps)
-    if video_tag is not None:
-        payload["video_tag"] = str(video_tag)
-    if batch_id is not None:
-        payload["batch_id"] = str(batch_id)
-    return payload, ids
-
-
-def _score_vector(values: Any, key: str, expected: int | None) -> list[Any]:
-    """Check the provider's vectors before converting native scalar types."""
-    vector = isinstance(values, Sequence) or (isinstance(values, np.ndarray) and values.ndim == 1)
-    if (
-        not vector
-        or isinstance(values, (str, bytes, bytearray, memoryview))
-        or (expected is not None and len(values) != expected)
-    ):
-        raise invalid_provider_result(f"{key} must match the requested slots")
-    return list(values)
-
-
-def _normalize_score_result(raw: Mapping[str, Any], *, expected: int | None = None) -> ScoreResult:
-    if not isinstance(raw, Mapping):
-        raise invalid_provider_result("score result must be a mapping")
-    values = _score_vector(raw.get("scores"), "scores", expected)
-    message = "scores must contain finite real numbers"
-    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in values):
-        raise invalid_provider_result(message)
-    try:
-        scores = [float(v) for v in values]
-    except (ValueError, OverflowError) as exc:
-        raise invalid_provider_result(message) from exc
-    if not all(math.isfinite(v) for v in scores):
-        raise invalid_provider_result(message)
-    n = len(scores)
-
-    def flags(key: str, default: list[bool]) -> list[bool]:
-        items = _score_vector(raw.get(key, default), key, n)
-        if any(not isinstance(v, (bool, np.bool_)) for v in items):
-            raise invalid_provider_result(f"{key} must contain booleans")
-        return [bool(v) for v in items]
-
-    goal_success = flags("goal_success", [s >= 1.0 for s in scores])
-    dones = flags("dones", [False] * n)
-    counts = _score_vector(raw.get("step_counts", [0] * n), "step_counts", n)
-    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Integral) or v < 0 for v in counts):
-        raise invalid_provider_result("step_counts must contain nonnegative integers")
-
-    raw_bd = raw.get("reward_breakdown")
-    if not isinstance(raw_bd, Sequence) or isinstance(raw_bd, (str, bytes)) or len(raw_bd) != n:
-        raw_bd = [None] * n
-    normalized_bd = []
-    for i, item in enumerate(raw_bd):
-        entry = dict(item) if isinstance(item, Mapping) else {}
-        entry.setdefault("total", scores[i])
-        entry.setdefault("progress", scores[i])
-        entry.setdefault("success", goal_success[i])
-        entry.setdefault("goal_success", goal_success[i])
-        normalized_bd.append(entry)
-
-    return ScoreResult(
-        scores=scores,
-        goal_success=goal_success,
-        dones=dones,
-        step_counts=[int(c) for c in counts],
-        reward_breakdown=normalized_bd,
-    )
-
-
-def _normalize_finish_result(
-    raw: Mapping[str, Any], *, expected: int | None = None, snapshot: Mapping[str, Any] | None = None,
-) -> FinishResult:
-    # A minimal score hook may omit execution data. Only backfill from the
-    # committed episode, before normalization loses the distinction from False/0.
-    if snapshot is not None and isinstance(raw, Mapping):
-        raw = {"dones": snapshot["dones"], "step_counts": snapshot["step_counts"], **raw}
-    res: dict[str, Any] = dict(_normalize_score_result(raw, expected=expected))
-    for key in ("artifacts", "video_paths"):
-        if key in raw:
-            res[key] = raw[key]
-    scores: list[float] = res["scores"]
-    goal_success: list[bool] = res["goal_success"]
-    n = len(scores)
-    # score() tolerates missing details. At finish, a malformed supplied
-    # vector could silently discard a sim_crash entry during normalization.
-    breakdown = raw.get("reward_breakdown")
-    if breakdown is not None and (
-        not isinstance(breakdown, (list, tuple)) or len(breakdown) != n
-        or any(not isinstance(entry, Mapping) for entry in breakdown)
-    ):
-        raise invalid_provider_result("finish reward_breakdown must provide one mapping per slot")
-    summary = raw.get("summary", {})
-    if not isinstance(summary, Mapping):
-        raise invalid_provider_result("finish summary must be a mapping")
-    summary = dict(summary)
-    count = summary.setdefault("num_envs", n)
-    if type(count) is not int or count != n:
-        raise invalid_provider_result("summary.num_envs must match the session slots")
-    summary.setdefault("mean_score", sum(scores) / n if n else 0.0)
-    summary.setdefault("success_rate", sum(goal_success) / n if n else 0.0)
-    res["summary"] = summary
-    return res  # type: ignore[return-value]
+    payload = {
+        "record_video": bool(record_video), "hard_reset": bool(hard_reset), "env_ids": ids,
+        "seeds": list(seeds) if seeds is not None else None,
+        "layout_ids": list(layout_ids) if layout_ids is not None else None,
+        "max_steps": serialize_max_steps(max_steps), "video_tag": video_tag, "batch_id": batch_id,
+    }
+    return {key: value for key, value in payload.items() if value is not None}, ids
 
 
 class BaseEnv(ABC):
@@ -261,49 +142,25 @@ class BaseEnv(ABC):
     def __init__(self) -> None:
         self._write_lock = threading.RLock()
         self._session = SessionState()
-        self._step_accepts_ids = accepts_env_ids(self._on_take_action)
-        self._chunk_accepts_ids = accepts_env_ids(self._on_take_action_chunk)
-        self._cancel_event = threading.Event()
-        self._chunk_active = False
-        self._cancel_boundary_ids: frozenset[int] | None = None
-        self._active_session_id: str | None = None
-        self._active_batch_id: str | None = None
-        self._active_action_spec: dict[str, Any] | None = None
-        self._active_env_cfg_type: str | None = None
-        self._active_task_specs: tuple[dict[str, Any], ...] = ()
-        self._closed: bool = False
+        self._closed = False
 
     def is_cancel_requested(self, env_id: int | None = None) -> bool:
-        """Return whether a chunk cancellation applies to the whole call or one slot."""
+        """Check for cancellation between steps of a chunk."""
         episode = self._session.current
-        if episode is None:
-            return False
-        if env_id is not None and self._chunk_active and self._cancel_boundary_ids is not None:
-            return env_id in self._cancel_boundary_ids
-        if env_id is not None and not self._chunk_active:
-            return False
-        return episode.is_cancel_requested(env_id)
-
-    def _capture_cancel_boundary(self, num_envs: int) -> None:
-        self._cancel_boundary_ids = frozenset(
-            i for i in range(num_envs) if self.is_cancel_requested(i)
-        )
-
-    def _clear_cancel_boundary(self) -> None:
-        self._cancel_boundary_ids = None
+        return episode is not None and episode.is_cancel_requested(env_id)
 
     @property
     def session_id(self) -> str | None:
-        return self._active_session_id
+        return self._session.config.get("session_id")
 
     @property
     def action_spec(self) -> ActionSpec | None:
         """Slot 0's action spec. Read ``task_specs[i]`` when slots differ."""
-        return clone_data(self._active_action_spec)
+        return clone_data(session_action_spec(self._session.config.get("task_specs", ())))
 
     @property
     def task_specs(self) -> tuple[TaskSpec, ...]:
-        return clone_data(self._active_task_specs)
+        return tuple(clone_data(self._session.config.get("task_specs", ())))
 
     def control_status(self) -> dict[str, list]:
         """Read committed counters and flags locally without fetching camera frames."""
@@ -319,7 +176,7 @@ class BaseEnv(ABC):
             "ok": not self._closed,
             "ready": not self._closed,
             "status": "closed" if self._closed else "ready",
-            "active_session_id": self._active_session_id,
+            "active_session_id": self.session_id,
             "protocol_version": PROTOCOL_VERSION,
         }
 
@@ -379,11 +236,11 @@ class BaseEnv(ABC):
     ) -> dict[str, Any]:
         """Evaluate current (or final) scores/progress without ending the active batch."""
 
+    @abstractmethod
     def _on_finish(
         self, session_id: str, *, batch_id: str | None = None
     ) -> dict[str, Any]:
-        """Finalize the active batch; defaults to ``_on_score(final_check=True)``."""
-        return self._on_score(session_id, batch_id=batch_id, final_check=True)
+        """Return the final per-slot scores and the provider's aggregate summary."""
 
     def _on_abort(
         self,
@@ -421,50 +278,33 @@ class BaseEnv(ABC):
     def health(self) -> HealthStatus:
         return clone_data(self._on_health())
 
+    def _specs(self, env_ids: Sequence[int] | None) -> list[TaskSpec]:
+        self._ensure_open()
+        specs = self._session.config.get("task_specs")
+        if not specs:
+            raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "create_session() must precede slot queries")
+        ids = select_env_ids(env_ids, len(specs))
+        return specs if ids is None else [specs[i] for i in ids]
+
     def get_robot_description(
         self, env_ids: Sequence[int] | None = None
     ) -> list[RobotDescription]:
         """Describe the robots selected from the active session."""
-        self._ensure_open()
-        specs = self._active_task_specs
-        if not specs:
-            raise SandboxError(
-                ErrorCode.SESSION_NOT_FOUND,
-                "create_session() must be called before get_robot_description()",
-            )
-        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
         return [
-            clone_data(self._on_get_robot_description(specs[i], self._active_env_cfg_type))
-            for i in ids
+            clone_data(self._on_get_robot_description(spec, self._session.env_cfg_type))
+            for spec in self._specs(env_ids)
         ]
 
     def get_meta_info(self, env_ids: Sequence[int] | None = None) -> list[MetadataInfo]:
         """Return public static metadata for selected active session slots."""
-        self._ensure_open()
-        specs = self._active_task_specs
-        if not specs:
-            raise SandboxError(
-                ErrorCode.SESSION_NOT_FOUND,
-                "create_session() must be called before get_meta_info()",
-            )
-        ids = list(range(len(specs))) if env_ids is None else select_env_ids(env_ids, len(specs))
-        return [
-            clone_data(specs[i].get("metadata") or {})  # type: ignore[return-value]
-            for i in ids
-        ]
+        return [clone_data(spec.get("metadata") or {}) for spec in self._specs(env_ids)]
 
     def get_doc(self) -> str:
-        """Explain the observation and action formats and the available calls.
-
-        Documents the active session, or lists the available tasks when there is none.
-        """
+        """Document the active session, or list available tasks before creation."""
         self._ensure_open()
-        robot: RobotDescription | None = None
-        specs: list[TaskSpec] = []
-        if self._active_task_specs:
-            specs = distinct_specs(self._active_task_specs)  # type: ignore[arg-type]
-            robot = self._on_get_robot_description(specs[0], self._active_env_cfg_type)  # type: ignore[assignment]
-        return str(self._on_get_doc(clone_data(specs), clone_data(robot)))
+        specs = clone_data(distinct_specs(self._session.config.get("task_specs", ())))
+        robot = self._on_get_robot_description(specs[0], self._session.env_cfg_type) if specs else None
+        return self._on_get_doc(specs, robot)
 
     def create_session(
         self,
@@ -491,10 +331,11 @@ class BaseEnv(ABC):
                 raise SandboxError(
                     ErrorCode.INVALID_FRAME, "either 'tasks' or 'task_name' is required"
                 )
-            if self._active_session_id is not None and not force:
+            sid = self.session_id
+            if sid is not None and not force:
                 raise SandboxError(
                     ErrorCode.SLOT_BUSY,
-                    f"active session {self._active_session_id!r} exists; pass force=True to replace it",
+                    f"active session {sid!r} exists; pass force=True to replace it",
                 )
 
             caps = self.capabilities()
@@ -513,42 +354,29 @@ class BaseEnv(ABC):
                     raise SandboxError(ErrorCode.INVALID_FRAME, "duplicate session parameters")
                 params.update(extra)
 
-            sid = self._active_session_id
             self._session.end()
             try:
                 res = dict(self._on_create_session(params))
                 sid = str(res.setdefault("session_id", f"sess-{uuid4().hex[:12]}"))
-                for key in ("sensors", "terminate_on_success", "auto_reset"):
-                    res.setdefault(key, params[key])
-                resolved_specs = self._resolve_session_task_specs(res)
-                result = build_session_result(res, params, resolved_specs)
-                self._session.create(result)
+                result = build_session_result(res, params)
+                self._session.create(result, env_cfg_type=env_cfg_type)
+                return clone_data(result)
             except BaseException:
                 # A failed force replacement may already have mutated the provider.
-                self._clear_session()
+                self._session.clear()
                 if sid is not None:
                     with suppress(Exception):
                         self._on_close_session(sid)
                 raise
 
-            self._active_session_id = sid
-            self._active_batch_id = None
-            self._active_env_cfg_type = env_cfg_type
-            self._active_task_specs = tuple(clone_data(s) for s in result["task_specs"])
-            self._active_action_spec = session_action_spec(self._active_task_specs)
-            return clone_data(result)
-
-    def _resolve_session_task_specs(self, res: Mapping[str, Any]) -> list[dict[str, Any]]:
-        return session_task_specs(res)
-
     def close_session(self, session_id: str | None = None) -> CloseSessionResult:
         with self._write_lock:
             sid = self._resolve_session_id(session_id)
             res = dict(self._on_close_session(sid))
-            if sid == self._active_session_id and res.get("ok", True) is True:
-                self._clear_session()
             res.setdefault("ok", True)
             res.setdefault("session_id", sid)
+            if res["ok"] is True:
+                self._session.clear()
             return clone_data(res)
 
     def reset(
@@ -566,7 +394,6 @@ class BaseEnv(ABC):
     ) -> ResetResult:
         """Start a new attempt. Read the initial frames with get_obs()."""
         with self._write_lock:
-            self._ensure_open()
             sid = self._resolve_session_id(session_id)
             previous = self._session.current
             count = self._session.config["num_envs"]
@@ -584,15 +411,26 @@ class BaseEnv(ABC):
             # Hide the old generation from lock-free readers before any mutation.
             # Keep its snapshot private only for merging a successful partial reset.
             self._session.end()
-            self._active_batch_id = None
-            self._cancel_event.clear()
-            result = self._session.reset(
+            return self._session.reset(
                 self._on_reset(sid, params), previous=previous, requested_ids=ids,
             )
-            episode = self._session.require(result["episode_id"])
-            self._active_batch_id = episode.batch_id
-            self._cancel_event = episode.cancel
-            return result
+
+    @contextmanager
+    def _action(self, episode: Episode, *, chunk: bool = False):
+        cancel = cancel_before_exec.get()
+        if cancel is not None and cancel.is_set():
+            raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
+        if chunk:
+            episode.clear_cancel()
+        try:
+            yield
+        except BaseException as exc:
+            if not chunk or type(self)._on_take_action_chunk is not BaseEnv._on_take_action_chunk:
+                self._action_failed(episode, exc)
+            raise
+        finally:
+            if chunk:
+                episode.clear_cancel()
 
     def take_action(
         self,
@@ -603,19 +441,11 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionResult:
         with self._write_lock:
-            cancel = cancel_before_exec.get()
-            if cancel is not None and cancel.is_set():
-                raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
-            sid, bid = self._resolve_episode_ids(session_id, batch_id)
-            episode = self._session.require()
+            episode = self._episode(session_id, batch_id)
             ids = action_env_ids(actions, env_ids, episode.num_envs)
-            actions, options, _ = episode.action_args(actions, ids, self._step_accepts_ids)
-            try:
-                res = self._on_take_action(sid, actions, batch_id=bid, **options)
+            with self._action(episode):
+                res = self._on_take_action(episode.session_id, actions, batch_id=episode.batch_id, env_ids=ids)
                 return self._session.require(episode.generation).take_action(res, env_ids=ids)
-            except BaseException as exc:
-                self._action_failed(episode, exc)
-                raise
 
     def take_action_chunk(
         self,
@@ -626,34 +456,18 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> TakeActionChunkResult:
         with self._write_lock:
-            cancel = cancel_before_exec.get()
-            if cancel is not None and cancel.is_set():
-                raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
-            sid, bid = self._resolve_episode_ids(session_id, batch_id)
-            episode = self._session.require()
+            episode = self._episode(session_id, batch_id)
             ids = action_env_ids(action_chunks, env_ids, episode.num_envs)
-            action_chunks, options, steps = episode.action_args(
-                action_chunks, ids, self._chunk_accepts_ids, chunk=True,
-            )
-            episode.clear_cancel()
-            self._chunk_active = True
-            self._cancel_boundary_ids = None
-            try:
-                res = self._on_take_action_chunk(sid, action_chunks, batch_id=bid, **options)
+            steps = chunk_length(action_chunks)
+            with self._action(episode, chunk=True):
+                res = self._on_take_action_chunk(
+                    episode.session_id, action_chunks, batch_id=episode.batch_id, env_ids=ids,
+                )
                 return self._session.require(episode.generation).take_action_chunk(res, env_ids=ids, steps=steps)
-            except BaseException as exc:
-                self._action_failed(episode, exc)
-                raise
-            finally:
-                self._cancel_boundary_ids = None
-                self._chunk_active = False
-                episode.clear_cancel()
 
     def _action_failed(self, episode: Episode, exc: BaseException) -> None:
         """Keep a rejected call retryable only if the provider confirms no motion."""
         if self._session.current is not episode:
-            return
-        if self._chunk_active and type(self)._on_take_action_chunk is BaseEnv._on_take_action_chunk:
             return
         if isinstance(exc, SandboxError) and exc.code in (
             ErrorCode.INVALID_ACTION, ErrorCode.UNSUPPORTED_OPERATION, ErrorCode.INVALID_FRAME,
@@ -679,11 +493,7 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> CancelChunkResult:
         """Lock-free signal requesting selected slots to stop at the next step boundary."""
-        episode = self._session.require()
-        if session_id is not None and session_id != episode.session_id:
-            raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "inactive session")
-        if batch_id is not None and batch_id != episode.batch_id:
-            raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
+        episode = self._episode(session_id, batch_id)
         episode.request_cancel(slot_ids(env_ids, episode.num_envs))
         return {"ok": True}
 
@@ -696,10 +506,9 @@ class BaseEnv(ABC):
     ) -> GetObsResult:
         # Intentionally does NOT acquire _write_lock so concurrent read tools can
         # run while take_action / take_action_chunk is executing on another thread.
-        episode = self._session.require()
-        sid, bid = self._resolve_episode_ids(session_id, batch_id, operation="get_obs()")
+        episode = self._episode(session_id, batch_id)
         resolved_ids = slot_ids(env_ids, episode.num_envs)
-        res = self._on_get_obs(sid, batch_id=bid, env_ids=resolved_ids)
+        res = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=resolved_ids)
         self._session.require(episode.generation)
         return clone_data(episode.get_obs(resolved_ids, res))
 
@@ -712,13 +521,13 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> ScoreResult:
         with self._write_lock:
-            sid, bid = self._resolve_episode_ids(session_id, batch_id)
-            num_envs = self._session.require().num_envs
-            ids = select_env_ids(env_ids, num_envs)
-            options = {"env_ids": ids} if ids is not None else {}
-            raw = self._on_score(sid, batch_id=bid, final_check=bool(final_check), **options)
-            expected = len(ids) if ids is not None else num_envs
-            return clone_data(_normalize_score_result(raw, expected=expected))
+            episode = self._episode(session_id, batch_id)
+            ids = select_env_ids(env_ids, episode.num_envs)
+            raw = self._on_score(
+                episode.session_id, batch_id=episode.batch_id, final_check=final_check, env_ids=ids,
+            )
+            check_score(raw, episode.num_envs if ids is None else len(ids))
+            return clone_data({key: raw[key] for key in ScoreResult.__annotations__})
 
     def finish(
         self,
@@ -727,13 +536,11 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
     ) -> FinishResult:
         with self._write_lock:
-            sid, bid = self._resolve_episode_ids(session_id, batch_id)
-            episode = self._session.require()
-            raw = self._on_finish(sid, batch_id=bid)
-            res = _normalize_finish_result(raw, expected=episode.num_envs, snapshot=episode.snapshot)
-            self._active_batch_id = None
+            episode = self._episode(session_id, batch_id)
+            raw = self._on_finish(episode.session_id, batch_id=episode.batch_id)
+            check_score(raw, episode.num_envs, final=True)
             self._session.end()
-            return clone_data(res)
+            return clone_data({key: raw[key] for key in FinishResult.__annotations__ if key in raw})
 
     def abort(
         self,
@@ -752,16 +559,13 @@ class BaseEnv(ABC):
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             episode.request_cancel()
         with self._write_lock:
-            self._ensure_open()
             self._resolve_session_id(sid)
-            if self._session.abort_target(batch_id) != (generation, bid) or bid != self._active_batch_id:
+            if self._session.abort_target(batch_id) != (generation, bid):
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             if episode is not None:
                 self._session.retire_for_abort(episode)
             res = dict(self._on_abort(sid, batch_id=bid, reason=str(reason)))
             self._session.end()
-            self._active_batch_id = None
-            self._cancel_event.clear()
             return clone_data(res)
 
     def close(self) -> None:
@@ -770,10 +574,10 @@ class BaseEnv(ABC):
                 return
             self._closed = True
             try:
-                if self._active_session_id is not None:
-                    self._on_close_session(self._active_session_id)
+                if self.session_id is not None:
+                    self._on_close_session(self.session_id)
             finally:
-                self._clear_session()
+                self._session.clear()
                 self._on_close()
 
     def __enter__(self) -> BaseEnv:
@@ -786,21 +590,13 @@ class BaseEnv(ABC):
     # Internal state helpers
     # ------------------------------------------------------------------
 
-    def _clear_session(self) -> None:
-        self._active_session_id = None
-        self._active_batch_id = None
-        self._session.end()
-        self._session.config = {}
-        self._active_action_spec = None
-        self._active_env_cfg_type = None
-        self._active_task_specs = ()
-
     def _ensure_open(self) -> None:
         if self._closed:
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "environment is closed")
 
     def _resolve_session_id(self, session_id: str | None) -> str:
-        active = self._active_session_id
+        self._ensure_open()
+        active = self.session_id
         sid = session_id if session_id is not None else active
         if sid is None or sid != active:
             raise SandboxError(
@@ -809,20 +605,14 @@ class BaseEnv(ABC):
             )
         return sid
 
-    def _resolve_episode_ids(
-        self, session_id: str | None, batch_id: str | None, operation: str = "stepping or scoring",
-    ) -> tuple[str, str]:
+    def _episode(self, sid: str | None, bid: str | None) -> Episode:
         self._ensure_open()
-        sid = self._resolve_session_id(session_id)
-        bid = self._active_batch_id
-        if bid is None:
-            raise SandboxError(ErrorCode.STALE_EPISODE, f"reset() must be called before {operation}")
-        if batch_id is not None and str(batch_id) != bid:
-            raise SandboxError(
-                ErrorCode.STALE_EPISODE,
-                f"batch_id {batch_id!r} does not match active batch {bid!r}",
-            )
-        return sid, bid
+        episode = self._session.require()
+        if sid not in (None, episode.session_id):
+            raise SandboxError(ErrorCode.SESSION_NOT_FOUND, f"inactive session {sid!r}")
+        if bid not in (None, episode.batch_id):
+            raise SandboxError(ErrorCode.STALE_EPISODE, f"inactive batch {bid!r}")
+        return episode
 
 
 def open_source(factory: type[BaseEnv], *args: Any, **kwargs: Any) -> BaseEnv:
