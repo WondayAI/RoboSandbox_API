@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from robosandbox_api.base_env.errors import (
+    Diagnostic,
     ErrorClassification,
     ErrorCode,
     SandboxError,
@@ -33,7 +34,7 @@ from robosandbox_api.base_env.errors import (
     raise_for_sim_crash,
 )
 from robosandbox_api.base_env.rpc.client import AsyncRpcEnv, RpcConfig
-from robosandbox_api.base_env.session import check_score
+from robosandbox_api.base_env.session import check_score, invalid_provider_result
 from robosandbox_api.base_env.types import clone_data
 from robosandbox_api.data_format import hold_action
 
@@ -114,6 +115,10 @@ class RolloutOutcome:
     fault_owner: str | None = None
     error_code: str | None = None
     error: str | None = None
+    source: str | None = None
+    write_state: str | None = None
+    request_id: str | None = None
+    info: list[Diagnostic] = field(default_factory=list)
     wall_s: float = 0.0
 
 
@@ -127,6 +132,9 @@ class PoolStats:
     sim_retries: int = 0
     policy_failures: int = 0
     dropped_invalid_reward: int = 0
+    retained_episodes: int = 0
+    pending: int = 0
+    diagnostics: int = 0
     outcomes: list[RolloutOutcome] = field(default_factory=list)
 
 
@@ -279,7 +287,8 @@ class AsyncPodPool:
             yield slot
             completed = True
         except Exception as exc:
-            unhealthy = _needs_quarantine(classify_exception(exc))
+            completed = _can_continue(slot, exc)
+            unhealthy = not completed and _needs_quarantine(classify_exception(exc))
             raise
         finally:
             await self.release(slot, mark_unhealthy=unhealthy, reset_client=not completed)
@@ -297,6 +306,8 @@ class AsyncPodPool:
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("max_steps must be a positive integer")
         async with slot._session_lock:
+            if slot.client is not None:
+                slot.client._require_confirmed_actions(slot.client.session_id)
             if self._closed:
                 raise RuntimeError("AsyncPodPool is closed")
             desired_key = (task_name, env_cfg_type, image_encoding, max_steps)
@@ -350,13 +361,13 @@ class AsyncPodPool:
                 )
                 specs = client.task_specs
                 if len(specs) != 1 or specs[0].get("task_name") != task_name:
-                    raise _invalid_rollout(f"expected one slot for task {task_name!r}")
+                    raise invalid_provider_result(f"expected one slot for task {task_name!r}")
                 profile = specs[0].get("env_cfg_type")
                 if env_cfg_type is not None and profile is not None and (
                     not isinstance(profile, str)
                     or profile.casefold().replace("-", "_") != env_cfg_type.casefold().replace("-", "_")
                 ):
-                    raise _invalid_rollout(f"requested robot {env_cfg_type!r}, provider resolved {profile!r}")
+                    raise invalid_provider_result(f"requested robot {env_cfg_type!r}, provider resolved {profile!r}")
                 if self._closed:
                     raise RuntimeError("AsyncPodPool is closed")
             except BaseException:
@@ -392,7 +403,7 @@ class AsyncPodPool:
             outcome = RolloutOutcome(
                 episode_idx=episode_idx, pod_url=slot.url, ok=False, has_valid_reward=False, attempts=attempt
             )
-            unhealthy = False
+            unhealthy = retained = False
             try:
                 env = await self.ensure_session(
                     slot,
@@ -402,7 +413,7 @@ class AsyncPodPool:
                     max_steps=max_steps,
                 )
                 outcome.score, outcome.goal_success, outcome.steps = await _run_episode(
-                    env, seed, max_steps, policy_fn
+                    env, seed, max_steps, policy_fn, outcome.info
                 )
                 outcome.ok = outcome.has_valid_reward = True
                 break
@@ -411,16 +422,15 @@ class AsyncPodPool:
                 outcome.fault_owner = error.fault_owner
                 outcome.error_code = error.code.value if error.code is not None else None
                 outcome.error = str(exc)
-                if error.fault_owner == "policy":
-                    if slot.client is not None and slot.client.batch_id:
-                        with suppress(Exception):
-                            await slot.client.abort(reason="policy_error")
+                if isinstance(exc, SandboxError):
+                    outcome.source = exc.source
+                    outcome.write_state = exc.write_state
+                    outcome.request_id = exc.details.get("request_id")
+                retained = _can_continue(slot, exc)
+                if retained:
                     break
                 unhealthy = _needs_quarantine(error)
-                rollout_retryable = error.retryable or (
-                    error.code in (ErrorCode.TIMEOUT, ErrorCode.ENV_TIMEOUT)
-                )
-                if not rollout_retryable or attempt >= max_attempts:
+                if outcome.write_state == "pending" or not error.retryable or attempt >= max_attempts:
                     break
                 if error.fault_owner == "infra":
                     infra_retries += 1
@@ -428,7 +438,7 @@ class AsyncPodPool:
                     sim_retries += 1
             finally:
                 try:
-                    await self.release(slot, mark_unhealthy=unhealthy, reset_client=not outcome.ok)
+                    await self.release(slot, mark_unhealthy=unhealthy, reset_client=not (outcome.ok or retained))
                 except (SandboxError, ConnectionError, OSError):
                     # A hung or crashed Pod may refuse close_session() right now.
                     # _close_client kept _pending_close and release() quarantined it;
@@ -443,7 +453,11 @@ class AsyncPodPool:
             stats.total_rollouts += 1
             stats.infra_retries += infra_retries
             stats.sim_retries += sim_retries
-            if outcome.ok:
+            stats.diagnostics += len(outcome.info)
+            stats.retained_episodes += int(retained)
+            if outcome.write_state == "pending":
+                stats.pending += 1
+            elif outcome.ok:
                 stats.succeeded += 1
             else:
                 stats.dropped_invalid_reward += 1
@@ -472,14 +486,15 @@ class AsyncPodPool:
         await self.close()
 
 
+def _can_continue(slot: PodSlot, exc: Exception) -> bool:
+    return (isinstance(exc, SandboxError) and slot.client is not None
+            and (exc.write_state == "pending" or (exc.write_state != "lost" and slot.client._session.current is not None)))
+
+
 def _needs_quarantine(error: ErrorClassification) -> bool:
     return error.fault_owner == "infra" or (
         error.fault_owner == "sim" and error.code in (ErrorCode.SIMULATOR_CRASHED, ErrorCode.ENV_TIMEOUT)
     )
-
-
-def _invalid_rollout(message: str) -> SandboxError:
-    return SandboxError(ErrorCode.INVALID_FRAME, message, fault_owner="sim")
 
 
 async def _complete_before_cancel(operation: Awaitable[Any]) -> Any:
@@ -509,7 +524,7 @@ async def _release_session(client: AsyncRpcEnv, *, attempts: int = 1) -> bool:
             if not client.is_connected:
                 await client.connect()
             if (await client.close_session()).get("ok", True) is not True:
-                raise _invalid_rollout("provider did not confirm session close")
+                raise invalid_provider_result("provider did not confirm session close")
             return True
         except ServerRestartedError:
             return False
@@ -540,7 +555,7 @@ def _single(result: Mapping[str, Any], key: str, kind: type) -> Any:
     """Read one typed slot without treating boolean flags as step counts."""
     values = result.get(key)
     if not isinstance(values, list) or len(values) != 1 or type(values[0]) is not kind:
-        raise _invalid_rollout(f"expected one {kind.__name__} in {key}")
+        raise invalid_provider_result(f"expected one {kind.__name__} in {key}")
     return values[0]
 
 
@@ -549,17 +564,18 @@ async def _run_episode(
     seed: int,
     max_steps: int,
     policy_fn: Callable[[dict[str, Any], dict[str, Any] | None], Any] | None,
+    info: list[Diagnostic],
 ) -> tuple[float, bool, int]:
     reset = await env.reset(seeds=[seed])
     limit = _single(reset, "max_steps_per_env", int)
     if limit < 1:
-        raise _invalid_rollout("reset must report one positive step limit")
+        raise invalid_provider_result("reset must report one positive step limit")
 
     # Either limit can stop the loop. Only a confirmed terminal step earns a reward.
     for steps in range(1, min(max_steps, limit) + 1):
         snapshot = await env.get_obs()
         if _single(snapshot, "dones", bool) or _single(snapshot, "step_counts", int) != steps - 1:
-            raise _invalid_rollout("expected an active slot at the previous control step")
+            raise invalid_provider_result("expected an active slot at the previous control step")
         obs = snapshot["observations"][0]
         if policy_fn is None:
             state_spec = (env.task_specs[0].get("metadata") or {}).get("state_spec") if env.task_specs else None
@@ -572,12 +588,13 @@ async def _run_episode(
             except Exception as exc:
                 raise SandboxError(ErrorCode.INVALID_ACTION, f"policy failed: {exc}") from exc
         step = await env.take_action([action])
+        info.extend(step.get("info", ()))
         if not _single(step, "executed", bool) or _single(step, "step_counts", int) != steps:
-            raise _invalid_rollout("expected one executed step and a matching step count")
+            raise invalid_provider_result("expected one executed step and a matching step count")
         if _single(step, "dones", bool):
             break
     else:
-        raise _invalid_rollout("step limit reached without a terminal state")
+        raise invalid_provider_result("step limit reached without a terminal state")
 
     fin = await env.finish()
     check_score(fin, 1, final=True)
@@ -590,7 +607,7 @@ async def _run_episode(
         or summary.get("valid_count", 1) != 1
         or summary.get("invalid_env_ids", []) != []
     ):
-        raise _invalid_rollout("finish did not confirm a valid, completed rollout")
+        raise invalid_provider_result("finish did not confirm a valid, completed rollout")
     return fin["scores"][0], fin["goal_success"][0], steps
 
 

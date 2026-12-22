@@ -140,7 +140,8 @@ async def test_blocked_simulator_rejects_before_retiring_a_session_or_episode(op
                     await b.take_action_chunk([[{}]])
                 else:
                     await getattr(b, operation)()
-            assert error.value.code is ErrorCode.ENV_TIMEOUT
+            assert error.value.code is ErrorCode.QUEUE_TIMEOUT
+            assert error.value.write_state == "unchanged"
             assert set(server._sessions) == {"a", "b"}
             assert b.batch_id == old
             assert (await b.get_obs())["step_counts"] == [0]
@@ -348,7 +349,7 @@ async def test_undelivered_creation_releases_backend_slot(failure):
                 with pytest.raises(SandboxError) as failed:
                     await client.create_session(tasks="align_blocks", force=True)
                 assert failed.value.code is {
-                    "encoding": ErrorCode.INVALID_FRAME, "timeout": ErrorCode.TIMEOUT,
+                    "encoding": ErrorCode.INVALID_PROVIDER_RESULT, "timeout": ErrorCode.TIMEOUT,
                     "sim_timeout": ErrorCode.ENV_TIMEOUT,
                     "oversized": ErrorCode.CAPACITY_EXCEEDED,
                 }[failure]

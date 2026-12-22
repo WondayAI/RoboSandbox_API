@@ -148,6 +148,9 @@ class SessionLink(_Snapshot):
             self._call("take_action_chunk", **self._action_payload(action_chunks, env_ids, key="action_chunks"))
         )
 
+    def recover_action(self, request_id: str) -> TakeActionResult | TakeActionChunkResult:
+        return self._update(self._call("recover_action", request_id=request_id))
+
     def cancel_chunk(self, env_ids=None):
         return self._call("cancel_chunk", env_ids=slot_ids(env_ids, self.num_envs))
 
@@ -189,6 +192,9 @@ class AsyncSessionLink(_Snapshot):
                 **self._action_payload(action_chunks, env_ids, key="action_chunks"),
             )
         )
+
+    async def recover_action(self, request_id: str) -> TakeActionResult | TakeActionChunkResult:
+        return self._update(await self._call("recover_action", request_id=request_id))
 
     async def cancel_chunk(self, env_ids=None):
         return await self._call("cancel_chunk", env_ids=slot_ids(env_ids, self.num_envs))

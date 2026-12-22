@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 
+from ..base_env.errors import Diagnostic, ErrorCode, SandboxError
 from ..base_env.session import session_action_spec, session_task_specs
 from ..base_env.types import clone_data
 from ..data_format import (
@@ -101,6 +102,55 @@ class ObservationPolicy:
         return _observation(obs, sensors, spec, self.mobile(slot, spec, obs))
 
 
+_PUBLIC_MESSAGES = {
+    ErrorCode.INVALID_ACTION: "Invalid action",
+    ErrorCode.UNSUPPORTED_OPERATION: "Unsupported operation",
+    ErrorCode.STALE_EPISODE: "Episode is no longer active",
+    ErrorCode.UNAUTHORIZED: "Session access denied",
+    ErrorCode.TARGET_NOT_APPLIED: "Target not applied",
+}
+
+
+def _public_diagnostic(code, details, policy: ObservationPolicy) -> Diagnostic | None:
+    if code not in _PUBLIC_MESSAGES:
+        return None
+    public = {}
+    if code == ErrorCode.INVALID_ACTION:
+        path = details.get("path")
+        for spec in policy.specs:
+            actions = (spec.get("metadata") or {}).get("action_spec")
+            for part, field, declared in iter_fields(actions):
+                if isinstance(path, str) and is_action_field(part, field) and path == f"{part}/{field}":
+                    public["path"] = path
+                    expected = declared.get("shape")
+                    actual = details.get("actual_shape")
+                    if (isinstance(details.get("expected_shape"), list) and details["expected_shape"] == expected
+                            and isinstance(actual, list) and all(type(n) is int and n >= 0 for n in actual)):
+                        public.update(expected_shape=list(expected), actual_shape=list(actual))
+    elif code == ErrorCode.TARGET_NOT_APPLIED:
+        slot, step = details.get("env_id"), details.get("step")
+        spec = policy.spec(slot) if type(slot) is int else None
+        if spec is None or type(step) is not int or step < 1:
+            return None
+        actions = _public_action_spec((spec.get("metadata") or {}).get("action_spec"))
+        parts = details.get("parts")
+        if not isinstance(parts, list) or not parts or not all(isinstance(p, str) and p in actions for p in parts):
+            return None
+        public.update(env_id=slot, step=step, parts=list(parts))
+        if isinstance(details.get("reason"), str) and details["reason"] == "ik_failed":
+            public["reason"] = "ik_failed"
+    return Diagnostic(code=ErrorCode(code).value, message=_PUBLIC_MESSAGES[code], details=public)
+
+
+def public_error(exc: SandboxError, policy: ObservationPolicy) -> SandboxError:
+    diagnostic = _public_diagnostic(exc.code, exc.details, policy)
+    if diagnostic is None:
+        return SandboxError(ErrorCode.OPERATION_FAILED, "Operation failed", source="access",
+                            write_state=exc.write_state)
+    return SandboxError(ErrorCode(diagnostic["code"]), diagnostic["message"], details=diagnostic["details"],
+                        source="access", write_state=exc.write_state)
+
+
 def public_result(
     data: Mapping[str, Any],
     sensors: dict[str, bool],
@@ -119,6 +169,10 @@ def public_result(
         return policy.observation(slot, obs, sensors)
 
     result = _leaves(data, _RESULT_KEYS)
+    visible = [public for item in data.get("info", ())
+               if (public := _public_diagnostic(item["code"], item["details"], policy)) is not None]
+    if visible:
+        result["info"] = visible
     if "observations" in data:
         result["observations"] = [project(i, obs) for i, obs in enumerate(data["observations"])]
     if "infos" in data:

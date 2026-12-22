@@ -28,6 +28,7 @@ RoboSandbox_API unifies robot simulators behind one [`SandboxEnv`](../src/robosa
 - [Simulator Adapters](../adapters/README.md) — RoboDojo and RoboTwin setup, native evaluation notes, and serving adapters over RPC.
 
 ### 4. API & data specification
+- [Error handling and action feedback](error-handling.md) — Request rejection, partial progress, RPC recovery and link visibility (Chinese).
 - [BaseEnv API Reference](base-env-api.md) — Complete method signatures, call order, slot indexing rules, error semantics, and [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20).
 
 ### 5. Runnable examples

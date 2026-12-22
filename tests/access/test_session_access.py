@@ -1146,3 +1146,126 @@ async def test_authorization_does_not_migrate_to_other_instances():
         with pytest.raises(SandboxError):
             await link_session_async(auth=replace(auth, endpoint=other.url))
         assert (await other_owner.get_obs())["step_counts"] == [0]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_link_feedback_and_failure_visibility(remote, asynchronous):
+    from robosandbox_api import RequestRejected
+
+    class Feedback(RichEnv):
+        def _on_get_obs(self, *args, **kwargs):
+            raise SandboxError(ErrorCode.INVALID_FRAME, "private renderer error", source="provider",
+                               fault_owner="sim", details={"token": "private"}, retryable=True)
+
+        def _on_take_action(self, sid, actions, **kwargs):
+            if actions == [None]:
+                raise RequestRejected(ErrorCode.INVALID_ACTION, "private error", details={
+                    "path": "left_arm/joint_state", "expected_shape": [6], "actual_shape": [2], "score": 1,
+                })
+            if actions == ["reject"]:
+                raise RequestRejected(ErrorCode.INTERNAL, "private evaluator", details={"score": 1})
+            result = super()._on_take_action(sid, actions, **kwargs)
+            result["info"] = [
+                {"code": "internal", "message": "private evaluator", "details": {"score": 1}},
+                {"code": "TargetNotApplied", "message": "private solver", "details": {
+                    "env_id": 0, "step": result["step_counts"][0], "parts": ["left_arm"],
+                    "reason": "ik_failed", "token": "private",
+                }},
+            ]
+            return result
+
+    backend = Feedback()
+    async with serving(backend) as (_, owner):
+        await owner.create_session(tasks="align_blocks", max_steps=6)
+        await owner.reset()
+        binding = {"auth": await issue_token_async(owner)} if remote else {"env": backend}
+        if asynchronous:
+            link = await link_session_async(**binding)
+        else:
+            link = await asyncio.to_thread(link_session, **binding)
+
+        async def call(fn, *args):
+            return await fn(*args) if asynchronous else await asyncio.to_thread(fn, *args)
+
+        try:
+            with pytest.raises(SandboxError) as invalid:
+                await call(link.take_action, [None])
+            assert invalid.value.details == {
+                "path": "left_arm/joint_state", "expected_shape": [6], "actual_shape": [2],
+            }
+            with pytest.raises(SandboxError) as private:
+                await call(link.take_action, ["reject"])
+            assert private.value.code is ErrorCode.OPERATION_FAILED
+            assert private.value.write_state == "unchanged" and private.value.fault_owner is None
+            with pytest.raises(SandboxError) as projected:
+                await call(link.get_obs)
+            assert projected.value.fault_owner is None
+            assert "private" not in str(projected.value.to_error_payload())
+            with pytest.raises(SandboxError) as original:
+                await owner.get_obs()
+            assert original.value.source == "provider" and original.value.fault_owner == "sim"
+            assert original.value.retryable and original.value.details == {"token": "private"}
+            result = await call(link.take_action_chunk, [[{}, {}]])
+            assert result["info"] == [
+                {"code": "TargetNotApplied", "message": "Target not applied", "details": {
+                    "env_id": 0, "step": step, "parts": ["left_arm"], "reason": "ik_failed",
+                }} for step in (1, 2)
+            ]
+            assert link.step_counts == [2]
+            full = await owner.take_action([{}])
+            assert len(full["info"]) == 2 and full["info"][1]["message"] == "private solver"
+        finally:
+            await call(link.close)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_link_recovers_only_its_own_projected_action(remote):
+    release = threading.Event()
+
+    class Delayed(RichEnv):
+        def _on_take_action(self, *args, **kwargs):
+            assert release.wait(3)
+            result = super()._on_take_action(*args, **kwargs)
+            result["info"] = [{"code": "TargetNotApplied", "message": "secret", "details": {
+                "env_id": 0, "step": 1, "parts": ["left_arm"], "reason": "ik_failed", "score": 1,
+            }}]
+            return result
+
+    async with serving(Delayed()) as (server, owner):
+        server.config.sim_call_timeout_s = 0.05
+        await owner.create_session(tasks="align_blocks")
+        await owner.reset()
+        binding = {"auth": await issue_token_async(owner)} if remote else {"env": owner}
+        async with await link_session_async(**binding) as view, await link_session_async(**binding) as other:
+            try:
+                with pytest.raises(SandboxError) as pending:
+                    await view.take_action([{}])
+                assert pending.value.write_state == "pending"
+                request_id = pending.value.details["request_id"]
+                with pytest.raises(SandboxError):
+                    await other.recover_action(request_id)
+            finally:
+                release.set()
+            result = await view.recover_action(request_id)
+            assert result["step_counts"] == view.step_counts == [1]
+            assert result["info"][0]["details"] == {
+                "env_id": 0, "step": 1, "parts": ["left_arm"], "reason": "ik_failed",
+            }
+            assert "secret" not in str(result)
+
+
+def test_provider_request_id_does_not_grant_local_replay():
+    class Pending(RichEnv):
+        def _on_take_action(self, *args, **kwargs):
+            raise SandboxError(ErrorCode.INTERNAL, "secret", write_state="pending", details={"request_id": "secret"})
+
+    with Pending() as env:
+        env.create_session(tasks="align_blocks")
+        env.reset()
+        with link_session(env=env) as view:
+            with pytest.raises(SandboxError) as pending:
+                view.take_action([{}])
+            assert pending.value.write_state == "pending" and not pending.value.details
+            with pytest.raises(SandboxError):
+                view.recover_action("secret")

@@ -8,9 +8,10 @@ Separates infrastructure, simulator, and caller/policy faults so RL trainers
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 FaultOwner = Literal["infra", "sim", "policy"]
 VALID_FAULT_OWNERS: tuple[str, ...] = ("infra", "sim", "policy")
@@ -20,6 +21,12 @@ class ErrorCode(str, Enum):
     INVALID_FRAME = "invalid_frame"
     UNKNOWN_MESSAGE_TYPE = "unknown_message_type"
     TIMEOUT = "timeout"
+    QUEUE_TIMEOUT = "QueueTimeout"
+    CONNECT_FAILED = "ConnectFailed"
+    CONNECTION_LOST = "ConnectionLost"
+    INVALID_PROVIDER_RESULT = "InvalidProviderResult"
+    TARGET_NOT_APPLIED = "TargetNotApplied"
+    OPERATION_FAILED = "OperationFailed"
     RESET_FAILED = "reset_failed"
     INTERNAL = "internal"
 
@@ -35,163 +42,135 @@ class ErrorCode(str, Enum):
     UNSUPPORTED_OPERATION = "UnsupportedOperation"
 
 
+class Diagnostic(TypedDict):
+    code: str
+    message: str
+    details: dict[str, Any]
+
+
+ErrorSource = Literal["sdk", "provider", "server", "transport", "access"]
+WriteState = Literal["unchanged", "pending", "lost"]
+request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
+error_source: ContextVar[ErrorSource] = ContextVar("error_source", default="sdk")
+
+
 @dataclass(frozen=True)
 class ErrorClassification:
     """Structured fault attribution metadata for RL trainers and eval harnesses."""
 
-    fault_owner: FaultOwner
+    fault_owner: FaultOwner | None
     retryable: bool
     has_valid_reward: bool
     code: ErrorCode | None = None
 
 
-ERROR_CLASSIFICATION: dict[ErrorCode, ErrorClassification] = {
-    # Caller / policy contract violations (not transient; fix caller/policy)
-    ErrorCode.INVALID_FRAME: ErrorClassification(
-        fault_owner="policy", retryable=False, has_valid_reward=False, code=ErrorCode.INVALID_FRAME
-    ),
-    ErrorCode.UNKNOWN_MESSAGE_TYPE: ErrorClassification(
-        fault_owner="policy",
-        retryable=False,
-        has_valid_reward=False,
-        code=ErrorCode.UNKNOWN_MESSAGE_TYPE,
-    ),
-    ErrorCode.TASK_NOT_FOUND: ErrorClassification(
-        fault_owner="policy", retryable=False, has_valid_reward=False, code=ErrorCode.TASK_NOT_FOUND
-    ),
-    ErrorCode.INVALID_ACTION: ErrorClassification(
-        fault_owner="policy", retryable=False, has_valid_reward=False, code=ErrorCode.INVALID_ACTION
-    ),
-    ErrorCode.UNAUTHORIZED: ErrorClassification(
-        fault_owner="policy", retryable=False, has_valid_reward=False, code=ErrorCode.UNAUTHORIZED
-    ),
-    ErrorCode.UNSUPPORTED_OPERATION: ErrorClassification(
-        fault_owner="policy",
-        retryable=False,
-        has_valid_reward=False,
-        code=ErrorCode.UNSUPPORTED_OPERATION,
-    ),
-    # Infrastructure / scheduling / transport / session lifecycle faults
-    ErrorCode.TIMEOUT: ErrorClassification(
-        fault_owner="infra", retryable=True, has_valid_reward=False, code=ErrorCode.TIMEOUT
-    ),
-    ErrorCode.SESSION_NOT_FOUND: ErrorClassification(
-        fault_owner="infra",
-        retryable=True,
-        has_valid_reward=False,
-        code=ErrorCode.SESSION_NOT_FOUND,
-    ),
-    ErrorCode.SLOT_BUSY: ErrorClassification(
-        fault_owner="infra", retryable=True, has_valid_reward=False, code=ErrorCode.SLOT_BUSY
-    ),
-    ErrorCode.STALE_EPISODE: ErrorClassification(
-        fault_owner="infra", retryable=True, has_valid_reward=False, code=ErrorCode.STALE_EPISODE
-    ),
-    ErrorCode.CAPACITY_EXCEEDED: ErrorClassification(
-        fault_owner="infra",
-        retryable=False,
-        has_valid_reward=False,
-        code=ErrorCode.CAPACITY_EXCEEDED,
-    ),
-    # Simulator / physics / rendering runtime faults
-    ErrorCode.RESET_FAILED: ErrorClassification(
-        fault_owner="sim", retryable=True, has_valid_reward=False, code=ErrorCode.RESET_FAILED
-    ),
-    ErrorCode.SIMULATOR_CRASHED: ErrorClassification(
-        fault_owner="sim",
-        retryable=True,
-        has_valid_reward=False,
-        code=ErrorCode.SIMULATOR_CRASHED,
-    ),
-    ErrorCode.ENV_TIMEOUT: ErrorClassification(
-        fault_owner="sim", retryable=True, has_valid_reward=False, code=ErrorCode.ENV_TIMEOUT
-    ),
-    ErrorCode.INTERNAL: ErrorClassification(
-        fault_owner="sim", retryable=True, has_valid_reward=False, code=ErrorCode.INTERNAL
-    ),
+ERROR_CLASSIFICATION = {
+    code: ErrorClassification(owner, retry, valid, code)
+    for code, owner, retry, valid in (
+        (ErrorCode.INVALID_FRAME, "policy", False, False),
+        (ErrorCode.UNKNOWN_MESSAGE_TYPE, "policy", False, False),
+        (ErrorCode.TASK_NOT_FOUND, "policy", False, False),
+        (ErrorCode.INVALID_ACTION, "policy", False, False),
+        (ErrorCode.UNAUTHORIZED, "policy", False, False),
+        (ErrorCode.UNSUPPORTED_OPERATION, "policy", False, False),
+        (ErrorCode.TIMEOUT, "infra", True, False),
+        (ErrorCode.QUEUE_TIMEOUT, "infra", True, False),
+        (ErrorCode.CONNECT_FAILED, "infra", True, False),
+        (ErrorCode.CONNECTION_LOST, "infra", True, False),
+        (ErrorCode.SESSION_NOT_FOUND, "infra", True, False),
+        (ErrorCode.SLOT_BUSY, "infra", True, False),
+        (ErrorCode.STALE_EPISODE, "infra", True, False),
+        (ErrorCode.CAPACITY_EXCEEDED, "infra", False, False),
+        (ErrorCode.RESET_FAILED, "sim", True, False),
+        (ErrorCode.SIMULATOR_CRASHED, "sim", True, False),
+        (ErrorCode.ENV_TIMEOUT, "sim", True, False),
+        (ErrorCode.INTERNAL, "sim", True, False),
+        (ErrorCode.INVALID_PROVIDER_RESULT, "sim", False, False),
+        (ErrorCode.TARGET_NOT_APPLIED, "sim", False, True),
+        (ErrorCode.OPERATION_FAILED, None, False, False),
+    )
 }
 
 
 def classify_error_code(code: ErrorCode) -> ErrorClassification:
-    """Return the default :class:`ErrorClassification` for an :class:`ErrorCode`."""
-    return ERROR_CLASSIFICATION.get(
-        code,
-        ErrorClassification(
-            fault_owner="sim", retryable=True, has_valid_reward=False, code=code
-        ),
-    )
+    return ERROR_CLASSIFICATION[code]
 
 
 class SandboxError(Exception):
-    """Structured domain error raised across Source, RPC, and Docker providers."""
+    """A failed request. Only write_state describes its effect on the episode."""
+
+    # Local RPC metadata. Provider details never grant replay access.
+    pending_action_id: str | None = None
 
     def __init__(
-        self,
-        code: ErrorCode,
-        message: str,
-        *,
-        details: dict[str, Any] | None = None,
-        fault_owner: FaultOwner | None = None,
-        retryable: bool | None = None,
+        self, code: ErrorCode, message: str, *, details: dict[str, Any] | None = None,
+        source: ErrorSource | None = None, write_state: WriteState | None = None,
+        fault_owner: FaultOwner | None = None, retryable: bool | None = None,
         has_valid_reward: bool | None = None,
     ) -> None:
         super().__init__(message)
-        default_cls = classify_error_code(code)
-        if fault_owner is not None and fault_owner not in VALID_FAULT_OWNERS:
-            raise ValueError(
-                f"fault_owner must be one of {VALID_FAULT_OWNERS}, got {fault_owner!r}"
-            )
         self.code = code
         self.message = message
-        self.details = dict(details) if details else {}
-        self.fault_owner: FaultOwner = (
-            fault_owner if fault_owner is not None else default_cls.fault_owner
-        )
-        self.retryable: bool = (
-            bool(retryable) if retryable is not None else default_cls.retryable
-        )
-        self.has_valid_reward: bool = (
-            bool(has_valid_reward)
-            if has_valid_reward is not None
-            else default_cls.has_valid_reward
-        )
+        self.details = dict(details) if details is not None else {}
+        self.source = error_source.get() if source is None else source
+        self.write_state = write_state
+        if fault_owner is not None and fault_owner not in VALID_FAULT_OWNERS:
+            raise ValueError(f"fault_owner must be one of {VALID_FAULT_OWNERS}, got {fault_owner!r}")
+        defaults = classify_error_code(code)
+        self.fault_owner = defaults.fault_owner if fault_owner is None else fault_owner
+        self.retryable = defaults.retryable if retryable is None else retryable
+        self.has_valid_reward = defaults.has_valid_reward if has_valid_reward is None else has_valid_reward
+        if self.source == "access":
+            self.fault_owner = None
+            self.retryable = self.has_valid_reward = False
 
     @property
     def classification(self) -> ErrorClassification:
-        return ErrorClassification(
-            fault_owner=self.fault_owner,
-            retryable=self.retryable,
-            has_valid_reward=self.has_valid_reward,
-            code=self.code,
-        )
+        return ErrorClassification(self.fault_owner, self.retryable, self.has_valid_reward, self.code)
 
     def to_error_payload(self) -> dict[str, Any]:
-        """Serialize structured error fields for RPC wire frames and telemetry logs."""
-        return {
-            "code": self.code.value,
-            "message": self.message,
-            "details": dict(self.details),
-            "fault_owner": self.fault_owner,
-            "retryable": self.retryable,
-            "has_valid_reward": self.has_valid_reward,
-        }
+        payload = dict(code=self.code.value, message=self.message, details=self.details,
+                       source=self.source, write_state=self.write_state)
+        if self.source != "access":
+            payload.update(fault_owner=self.fault_owner, retryable=self.retryable,
+                           has_valid_reward=self.has_valid_reward)
+        return payload
+
+    @classmethod
+    def from_error_payload(cls, payload: Mapping[str, Any]) -> SandboxError:
+        fields = dict(payload)
+        fields.pop("invalidated", None)
+        return cls(ErrorCode(fields.pop("code")), **fields)
+
+
+class RequestRejected(SandboxError):
+    """The entire call was rejected before changing any simulator state."""
+
+    def __init__(self, code: ErrorCode, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(code, message, details=details, write_state="unchanged")
+
+
+def crashed_slots(result: Mapping[str, Any]) -> list[int]:
+    return [
+        i for i, entry in enumerate(result.get("reward_breakdown", ()))
+        if isinstance(entry, Mapping) and entry.get("terminal_reason") == "sim_crash"
+    ]
 
 
 def raise_for_sim_crash(result: Mapping[str, Any]) -> None:
     """Do not aggregate a simulator failure as a policy outcome."""
-    crashed = [
-        i for i, entry in enumerate(result.get("reward_breakdown", ()))
-        if isinstance(entry, Mapping) and entry.get("terminal_reason") == "sim_crash"
-    ]
-    if crashed:
+    if crashed := crashed_slots(result):
         raise SandboxError(
             ErrorCode.SIMULATOR_CRASHED, f"finish reported sim_crash in slots {crashed}",
-            details={"env_ids": crashed},
+            details={"env_ids": crashed}, source="provider", write_state="lost",
         )
 
 
-class ServerRestartedError(ConnectionError):
+class ServerRestartedError(SandboxError):
     """Remote environment restarted mid-session and lost in-memory state."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.CONNECTION_LOST, message, source="transport", write_state="lost")
 
 
 class SandboxStartupError(RuntimeError):
@@ -202,29 +181,14 @@ def classify_exception(exc: BaseException) -> ErrorClassification:
     """Classify any exception raised during a rollout into structured fault metadata."""
     if isinstance(exc, SandboxError):
         return exc.classification
-    if isinstance(
-        exc,
-        (
-            ServerRestartedError,
-            SandboxStartupError,
-            ConnectionError,
-            TimeoutError,
-            OSError,
-        ),
-    ) or type(exc).__module__.startswith("websockets"):
-        return ErrorClassification(
-            fault_owner="infra", retryable=True, has_valid_reward=False, code=None
-        )
-    if isinstance(exc, (ValueError, TypeError, KeyError)):
-        return ErrorClassification(
-            fault_owner="policy", retryable=False, has_valid_reward=False, code=None
-        )
-    return ErrorClassification(
-        fault_owner="sim", retryable=True, has_valid_reward=False, code=None
-    )
+    if isinstance(exc, (SandboxStartupError, ConnectionError, TimeoutError)):
+        return ErrorClassification(fault_owner="infra", retryable=True, has_valid_reward=False)
+    return ErrorClassification(fault_owner=None, retryable=False, has_valid_reward=False)
 
 
 __all__ = [
+    "Diagnostic",
+    "RequestRejected",
     "ERROR_CLASSIFICATION",
     "ErrorClassification",
     "ErrorCode",

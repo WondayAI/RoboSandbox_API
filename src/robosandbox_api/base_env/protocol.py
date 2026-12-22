@@ -8,6 +8,8 @@ from typing import Any, Protocol, runtime_checkable
 from robosandbox_api.base_env.errors import (
     ERROR_CLASSIFICATION,
     VALID_FAULT_OWNERS,
+    Diagnostic,
+    RequestRejected,
     ErrorClassification,
     ErrorCode,
     FaultOwner,
@@ -276,6 +278,8 @@ class AsyncSandboxEnv(Protocol):
 __all__ = [
     "AsyncSandboxEnv",
     "ERROR_CLASSIFICATION",
+    "Diagnostic",
+    "RequestRejected",
     "ErrorClassification",
     "ErrorCode",
     "FaultOwner",

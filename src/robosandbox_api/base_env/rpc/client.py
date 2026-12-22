@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Coroutine, Mapping, Sequence
@@ -22,7 +23,6 @@ from ..session import (
 )
 from robosandbox_api.base_env.protocol import (
     PROTOCOL_VERSION,
-    VALID_FAULT_OWNERS,
     ErrorCode,
     SandboxError,
     ServerRestartedError,
@@ -34,7 +34,6 @@ from robosandbox_api.base_env.rpc.wire import (
     decode_frame,
     encode_frame,
     normalize_keepalive,
-    parse_error_code,
 )
 from robosandbox_api.base_env.source import _reset_params, _session_params
 from robosandbox_api.base_env.observations import SensorConfig, sensor_options
@@ -60,6 +59,7 @@ from robosandbox_api.base_env.types import (
 )
 from robosandbox_api.data_format import ActionSpec, RobotDescription
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _ACTION_FIELDS = {
@@ -113,6 +113,7 @@ class AsyncRpcEnv:
         self.config = config
         self._ws: ClientConnection | None = None
         self._recv_task: asyncio.Task[None] | None = None
+        self._unconfirmed_actions: dict[str, tuple[RpcFrame, str | None]] = {}
         self._pending: dict[str, asyncio.Future[RpcFrame]] = {}
         self._connect_lock = asyncio.Lock()
         self._create_lock = asyncio.Lock()
@@ -292,19 +293,18 @@ class AsyncRpcEnv:
                 self._supports_replay_only = ack.payload.get("supports_replay_only") is True
                 self._supports_creation_ack = ack.payload.get("supports_creation_ack") is True
                 new_id = ack.payload.get("server_instance_id")
-                if (
-                    self._server_instance_id is not None
-                    and new_id is not None
-                    and str(new_id) != self._server_instance_id
-                ):
+                if self._server_instance_id is not None and str(new_id) != self._server_instance_id:
+                    old_id = self._server_instance_id
+                    self._server_instance_id = new_id
+                    self._clear_session()
                     raise ServerRestartedError(
-                        f"server restarted (old={self._server_instance_id}, new={new_id})"
+                        f"server restarted (old={old_id}, new={new_id})"
                     )
                 if new_id is not None:
                     self._server_instance_id = str(new_id)
                 self._handshake_done = True
                 return dict(ack.payload)
-            except (SandboxError, ServerRestartedError) as exc:
+            except SandboxError as exc:
                 await self._teardown_ws(exc)
                 raise
             except Exception as exc:
@@ -319,8 +319,11 @@ class AsyncRpcEnv:
                 await self._teardown_ws(ConnectionError("handshake cancelled"))
                 raise
 
-        raise ConnectionError(
-            f"failed to connect to {self.config.url}: {last_err}"
+        if self._closed:
+            raise ConnectionError("client closed during connect") from last_err
+        raise SandboxError(
+            ErrorCode.CONNECT_FAILED, f"could not connect after {self.config.max_connect_attempts} attempts: {last_err}",
+            source="transport", write_state="unchanged",
         ) from last_err
 
     async def _close_abandoned_session(
@@ -377,14 +380,19 @@ class AsyncRpcEnv:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[RpcFrame] = loop.create_future()
         config, episode = self._session.config, self._session.current
+        instance = self._server_instance_id
+        if frame.request_id in self._pending:
+            raise SandboxError(ErrorCode.SLOT_BUSY, "already waiting for this action result",
+                               write_state="pending", details={"request_id": frame.request_id})
         self._pending[frame.request_id] = fut
         sent = False
         ack_attempted = False
         reply: RpcFrame | None = None
         try:
             async with self._send_lock:
-                await ws.send(encode_frame(frame))
+                data = encode_frame(frame)
                 sent = True
+                await ws.send(data)
             reply = await asyncio.wait_for(asyncio.shield(fut), timeout=timeout_s)
             if confirm and reply.message_type == MessageType.CREATE_SESSION_RESULT:
                 # A write on the server doesn't guarantee the caller received
@@ -397,39 +405,34 @@ class AsyncRpcEnv:
                     ack_attempted = True
                     await ws.send(encode_frame(ack))
         except BaseException as exc:
-            late_cb = (
-                late_action_result.get()
-                if sent and isinstance(exc, asyncio.CancelledError) and frame.message_type in _ACTION_FIELDS
-                else None
-            )
-            if late_cb is not None:
-                expected = REQUEST_RESPONSE_PAIRS.get(frame.message_type)
-                if fut.done():
-                    if not fut.cancelled() and fut.exception() is None:
-                        late_reply = fut.result()
-                        if expected is None or late_reply.message_type == expected:
-                            with suppress(Exception):
-                                late_cb(late_reply.payload)
-                else:
-                    timer = loop.call_later(timeout_s, self._pending.pop, frame.request_id, None)
+            if (sent and isinstance(exc, asyncio.CancelledError) and frame.message_type in _ACTION_FIELDS
+                    and episode is self._session.current and config is self._session.config):
+                # The local task stopped waiting, but the worker may still commit.
+                frame.replay_only = True
+                self._unconfirmed_actions[frame.request_id] = (frame, instance)
+                late_cb = late_action_result.get()
+                timer = loop.call_later(timeout_s, self._pending.pop, frame.request_id, None)
 
-                    def _on_late(done_fut: asyncio.Future[RpcFrame]) -> None:
-                        timer.cancel()
-                        if done_fut.cancelled() or done_fut.exception() is not None:
-                            return
-                        late_reply = done_fut.result()
-                        if expected is None or late_reply.message_type == expected:
-                            with suppress(Exception):
-                                late_cb(late_reply.payload)
+                def on_late(done: asyncio.Future[RpcFrame]) -> None:
+                    timer.cancel()
+                    if done.cancelled() or done.exception() is not None:
+                        return
+                    late = done.result()
+                    if late.message_type == MessageType.ERROR and late.payload.get("write_state") == "pending":
+                        return
+                    if self._unconfirmed_actions.pop(frame.request_id, None) is None:
+                        return
+                    if late_cb is not None and late.message_type == REQUEST_RESPONSE_PAIRS[frame.message_type]:
+                        late_cb(late.payload)
 
-                    fut.add_done_callback(_on_late)
+                fut.add_done_callback(on_late)
             else:
                 self._pending.pop(frame.request_id, None)
                 if not fut.done():
                     fut.cancel()
                 elif not fut.cancelled():
                     fut.exception()
-            if frame.message_type == MessageType.RESET and frame.session_id and self._session.config is config:
+            if sent and frame.message_type == MessageType.RESET and frame.session_id and self._session.config is config:
                 # The server may commit after a disconnect, timeout or cancellation.
                 # A partial reset can retain the batch ID while changing episodes.
                 self._unconfirmed_reset(frame.session_id)
@@ -455,8 +458,10 @@ class AsyncRpcEnv:
             raise SandboxError(
                 ErrorCode.TIMEOUT,
                 f"request {frame.message_type!r} timed out after {timeout_s}s",
-                # The step may already have executed. Never suggest resending it.
-                retryable=frame.message_type not in _ACTION_FIELDS,
+                source="transport", details={"request_id": frame.request_id, "timeout_s": timeout_s},
+                write_state="pending" if sent and frame.message_type in (
+                    *_ACTION_FIELDS, MessageType.FINISH, MessageType.RESET, MessageType.ABORT, MessageType.CREATE_SESSION,
+                ) else None,
             ) from exc
 
         # A later reset or replacement may already have arrived, even with
@@ -465,39 +470,28 @@ class AsyncRpcEnv:
             frame.session_id is not None and frame.session_id == self.session_id
             and frame.session_generation == self._session_generation
             and config is self._session.config and episode is self._session.current
+            and (episode is None or frame.payload.get("episode_id", episode.generation) == episode.generation)
         )
         if reply.message_type == MessageType.ERROR.value:
-            code = parse_error_code(reply.payload.get("code"))
+            error = SandboxError.from_error_payload(reply.payload)
             if current:
-                if reply.payload.get("invalidated") == "session" or code == ErrorCode.SESSION_NOT_FOUND:
+                if reply.payload.get("invalidated") == "session" or error.code == ErrorCode.SESSION_NOT_FOUND:
                     self._clear_session()
                 elif reply.payload.get("invalidated") == "episode":
                     self._end_episode()
-            # A dispatched reset can still commit after the watchdog fires.
-            # Rejection before dispatch leaves the previous episode intact.
             if (frame.message_type == MessageType.RESET and frame.session_id
-                    and code == ErrorCode.ENV_TIMEOUT and self._session.config is config):
-                details = reply.payload.get("details") or {}
-                if "hung_operation" not in details and details.get("operation") != "sim_lock":
-                    self._unconfirmed_reset(frame.session_id)
-            owner = reply.payload.get("fault_owner")
-            retryable = reply.payload.get("retryable")
-            valid = reply.payload.get("has_valid_reward")
-            raise SandboxError(
-                code,
-                str(reply.payload.get("message", "remote RPC error")),
-                details=reply.payload.get("details"),
-                fault_owner=owner if owner in VALID_FAULT_OWNERS else None,
-                retryable=retryable if isinstance(retryable, bool) else None,
-                has_valid_reward=valid if isinstance(valid, bool) else None,
-            )
+                    and error.write_state == "pending" and self._session.config is config):
+                self._unconfirmed_reset(frame.session_id)
+            raise error
 
         expected = REQUEST_RESPONSE_PAIRS.get(frame.message_type)
         if expected is not None and reply.message_type != expected:
             raise SandboxError(
-                ErrorCode.INVALID_FRAME,
+                ErrorCode.INVALID_PROVIDER_RESULT,
                 f"expected reply {expected!r} for {frame.message_type!r}, got {reply.message_type!r}",
             )
+        if frame.message_type in _ACTION_FIELDS and frame.session_generation and not current:
+            raise SandboxError(ErrorCode.STALE_EPISODE, "episode changed before action reply")
         if current and frame.message_type in (MessageType.FINISH, MessageType.ABORT):
             self._end_episode()
         return reply
@@ -518,7 +512,7 @@ class AsyncRpcEnv:
             session_id=session_id,
             session_generation=self._session_generation if owned else None,
             batch_id=batch_id,
-            payload=dict(payload or {}),
+            payload=clone_data(payload) if message_type in _ACTION_FIELDS else dict(payload or {}),
         )
         if message_type in (
             MessageType.TAKE_ACTION, MessageType.TAKE_ACTION_CHUNK, MessageType.CANCEL_CHUNK,
@@ -535,31 +529,107 @@ class AsyncRpcEnv:
         effective_timeout = (
             self.config.request_timeout_s if timeout_s is None else float(timeout_s)
         )
-        # The server's deduplication cache is bounded. Replaying a mutation
-        # after eviction could move the robot twice for one command.
-        for attempt in range(2):
+        if (message_type in _ACTION_FIELDS or message_type == MessageType.FINISH
+                or (message_type == MessageType.SCORE and frame.payload.get("final_check"))):
+            self._require_confirmed_actions(session_id)
+        async with self._connect_lock:
+            await self._ensure_connected_locked()
+            ws = self._ws
+            instance = self._server_instance_id
+        try:
+            return await self._send_once(frame, timeout_s=effective_timeout)
+        except SandboxError as exc:
+            if exc.source == "transport" and exc.code == ErrorCode.TIMEOUT:
+                logger.warning("RPC deadline exceeded", extra=dict(
+                    operation=message_type.value, request_id=frame.request_id, source=exc.source,
+                    code=exc.code.value, elapsed_s=effective_timeout, write_state=exc.write_state,
+                ))
+            if message_type not in _ACTION_FIELDS or exc.write_state != "pending":
+                raise
+        except (ConnectionClosed, ConnectionError, OSError) as exc:
+            logger.warning("RPC connection lost", extra=dict(
+                operation=message_type.value, request_id=frame.request_id, source="transport",
+                code=ErrorCode.CONNECTION_LOST.value,
+            ))
+            async with self._connect_lock:
+                if self._ws is ws:
+                    await self._teardown_ws(ConnectionError("connection dropped"))
+                if not self._closed and message_type not in _ACTION_FIELDS:
+                    await self._ensure_connected_locked()
+            if not self._closed and message_type in (
+                MessageType.HEALTH, MessageType.CAPABILITIES, MessageType.GET_DOC, MessageType.GET_META_INFO,
+                MessageType.GET_ROBOT_DESCRIPTION, MessageType.SESSION_SNAPSHOT, MessageType.GET_OBS,
+            ):
+                try:
+                    return await self._send_once(frame, timeout_s=effective_timeout)
+                except (ConnectionClosed, ConnectionError, OSError) as retry_error:
+                    raise SandboxError(ErrorCode.CONNECTION_LOST, f"lost {message_type.value} reply after reconnect",
+                                       source="transport") from retry_error
+            if message_type not in _ACTION_FIELDS:
+                write = message_type in (MessageType.CREATE_SESSION, MessageType.CLOSE_SESSION,
+                                         MessageType.RESET, MessageType.FINISH, MessageType.ABORT)
+                raise SandboxError(ErrorCode.CONNECTION_LOST, f"lost {message_type.value} reply",
+                                   source="transport", write_state="pending" if write else None) from exc
+        # The original request may still commit. Never send a second mutation.
+        frame.replay_only = True
+        if owned and self._session.current is not episode:
+            raise SandboxError(ErrorCode.STALE_EPISODE, "episode changed while waiting for action")
+        self._unconfirmed_actions[frame.request_id] = (frame, instance)
+        if self._closed:
+            raise SandboxError(ErrorCode.CONNECTION_LOST, "client closed during action", source="transport",
+                               write_state="pending", details={"request_id": frame.request_id})
+        return await self._recover_action(frame, effective_timeout)
+
+    def _require_confirmed_actions(self, session_id: str | None) -> None:
+        for pending, _ in self._unconfirmed_actions.values():
+            if pending.session_id == session_id:
+                raise SandboxError(ErrorCode.SLOT_BUSY, "recover the outstanding action before writing",
+                                   write_state="pending", details={"request_id": pending.request_id})
+
+    async def _recover_action(self, frame: RpcFrame, timeout_s: float) -> RpcFrame:
+        request_id = frame.request_id
+        _, instance = self._unconfirmed_actions[request_id]
+        try:
             async with self._connect_lock:
                 await self._ensure_connected_locked()
-                ws = self._ws
-            if attempt and message_type not in (
-                MessageType.HEALTH, MessageType.CAPABILITIES, MessageType.GET_DOC,
-                MessageType.GET_META_INFO, MessageType.GET_ROBOT_DESCRIPTION,
-                MessageType.SESSION_SNAPSHOT, MessageType.GET_OBS,
-            ):
-                if not self._supports_replay_only or message_type not in _ACTION_FIELDS:
-                    raise ConnectionError(f"lost {message_type.value} reply, refusing to repeat request")
-                frame.replay_only = True
-            try:
-                return await self._send_once(frame, timeout_s=effective_timeout)
-            except ServerRestartedError:
-                raise
-            except (ConnectionClosed, ConnectionError, OSError):
-                async with self._connect_lock:
-                    if self._ws is ws:
-                        await self._teardown_ws(ConnectionError("connection dropped"))
-                if attempt == 1 or self._closed:
-                    raise
-        raise AssertionError("unreachable")
+            if request_id not in self._unconfirmed_actions:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "episode changed before result query")
+            if not instance or instance != self._server_instance_id or not self._supports_replay_only:
+                raise SandboxError(ErrorCode.CONNECTION_LOST, "server cannot verify action delivery",
+                                   source="transport", write_state="pending")
+            result = await self._send_once(frame, timeout_s=timeout_s)
+            if request_id not in self._unconfirmed_actions:
+                raise SandboxError(ErrorCode.STALE_EPISODE, "episode changed during result query")
+        except SandboxError as exc:
+            if exc.write_state == "pending" or exc.code in (ErrorCode.CONNECT_FAILED, ErrorCode.UNAUTHORIZED):
+                exc.write_state = "pending"
+                exc.details["request_id"] = request_id
+                exc.pending_action_id = request_id
+            else:
+                self._unconfirmed_actions.pop(request_id, None)
+            raise
+        except (ConnectionClosed, ConnectionError, OSError) as exc:
+            error = SandboxError(ErrorCode.CONNECTION_LOST, "lost action verification reply",
+                                 source="transport", write_state="pending", details={"request_id": request_id})
+            error.pending_action_id = request_id
+            raise error from exc
+        self._unconfirmed_actions.pop(request_id, None)
+        logger.info("action recovered", extra=dict(operation=frame.message_type, request_id=request_id))
+        return result
+
+    async def recover_action(self, request_id: str) -> TakeActionResult | TakeActionChunkResult:
+        """Query a pending action on its original service, without executing it again."""
+        if request_id not in self._unconfirmed_actions:
+            raise SandboxError(ErrorCode.INVALID_FRAME, f"no pending action for request_id={request_id!r}")
+        frame, _ = self._unconfirmed_actions[request_id]
+        generation = expected_episode.get()
+        if generation is not None and generation != frame.payload.get("episode_id"):
+            raise SandboxError(ErrorCode.STALE_EPISODE, "action belongs to another episode")
+        return (await self._recover_action(frame, self.config.request_timeout_s)).payload
+
+    def _forget_actions(self, sid: str | None) -> None:
+        self._unconfirmed_actions = {key: action for key, action in self._unconfirmed_actions.items()
+                                     if action[0].session_id != sid}
 
     def _resolve_session_id(self, session_id: str | None) -> str:
         sid = session_id if session_id is not None else self.session_id
@@ -640,6 +710,7 @@ class AsyncRpcEnv:
             )
             result = dict(reply.payload)
             result["sensors"] = SensorConfig(**result["sensors"])
+            self._forget_actions(self.session_id)
             self.session_id = result["session_id"]
             self._session_generation = reply.session_generation
             self._unconfirmed_resets.discard(self.session_id)
@@ -655,13 +726,14 @@ class AsyncRpcEnv:
             self._end_episode()
 
     def _end_episode(self) -> None:
+        self._forget_actions(self.session_id)
         self.batch_id = None
         self._session.end()
 
     def _clear_session(self) -> None:
+        self._end_episode()
         self.session_id = None
         self._session_generation = None
-        self._end_episode()
         self._session.config = {}
         self.action_spec = None
         self.task_specs = ()
@@ -708,6 +780,8 @@ class AsyncRpcEnv:
 
         async with self._reset_lock:
             check_binding()
+            if ids is not None and len(ids) != n:
+                self._require_confirmed_actions(sid)
             if sid in self._unconfirmed_resets and ids is not None and ids != list(range(n or 0)):
                 raise SandboxError(ErrorCode.STALE_EPISODE, "reset all slots after an unconfirmed reset")
             reply = await self._request(
@@ -715,6 +789,7 @@ class AsyncRpcEnv:
             )
             check_binding()
             result = ResetResult(**reply.payload)
+            self._forget_actions(sid)
             self._unconfirmed_resets.discard(sid)
             if config is not None:
                 self.batch_id = reply.batch_id
@@ -753,11 +828,8 @@ class AsyncRpcEnv:
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> TakeActionResult:
-        data = await self._episode_request(
+        return await self._episode_request(
             MessageType.TAKE_ACTION, session_id, batch_id, env_ids, actions=actions,
-        )
-        return TakeActionResult(
-            step_counts=data["step_counts"], dones=data["dones"], executed=data["executed"],
         )
 
     async def take_action_chunk(
@@ -768,12 +840,8 @@ class AsyncRpcEnv:
         session_id: str | None = None,
         batch_id: str | None = None,
     ) -> TakeActionChunkResult:
-        data = await self._episode_request(
+        return await self._episode_request(
             MessageType.TAKE_ACTION_CHUNK, session_id, batch_id, env_ids, action_chunks=action_chunks,
-        )
-        return TakeActionChunkResult(
-            step_counts=data["step_counts"], dones=data["dones"],
-            executed_steps=data["executed_steps"], cancelled=data["cancelled"],
         )
 
     async def _session_snapshot(self, generation: str) -> dict[str, Any]:
@@ -979,6 +1047,9 @@ class RpcEnv:
                 action_chunks, env_ids, session_id=session_id, batch_id=batch_id
             )
         )
+
+    def recover_action(self, request_id: str) -> TakeActionResult | TakeActionChunkResult:
+        return self._run(self._async.recover_action(request_id))
 
     def _session_snapshot(self, generation: str) -> dict[str, Any]:
         return self._run(self._async._session_snapshot(generation))

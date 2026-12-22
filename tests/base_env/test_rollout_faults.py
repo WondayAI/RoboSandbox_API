@@ -24,7 +24,7 @@ async def _server(env, **kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason, valid", [("sim_crash", False), ("failed", True), ("timeout", True)])
-async def test_zero_reward_distinguishes_simulator_crash_from_failure(reason, valid):
+async def test_zero_reward_distinguishes_simulator_crash_from_failure(reason, valid, caplog):
     class Provider(FakeRobotEnv):
         def _on_finish(self, *args, **kwargs):
             return {**super()._on_finish(*args, **kwargs), "scores": [0.0], "goal_success": [False],
@@ -37,6 +37,8 @@ async def test_zero_reward_distinguishes_simulator_crash_from_failure(reason, va
                                             max_steps=1, stats=stats)
             assert result.ok is result.has_valid_reward is valid
             assert result.score == 0
+            crashes = [r for r in caplog.records if getattr(r, "code", None) == ErrorCode.SIMULATOR_CRASHED.value]
+            assert len(crashes) == (0 if valid else result.attempts)
             if not valid:
                 assert result.fault_owner == "sim"
                 assert result.error_code == ErrorCode.SIMULATOR_CRASHED.value

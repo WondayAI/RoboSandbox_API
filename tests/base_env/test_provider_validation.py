@@ -47,7 +47,7 @@ def test_malformed_provider_vectors_are_rejected(method, result):
         with patch.object(env, "_on_" + method, return_value={**valid, **result}):
             with pytest.raises(SandboxError) as err:
                 getattr(env, method)()
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
         assert err.value.fault_owner == "sim"
         # A rejected finish must not commit the corrupt result and end the batch.
         assert env.finish()["scores"] == [0.0]
@@ -65,7 +65,7 @@ def test_finish_rejects_invalid_summary(summary):
         with patch.object(env, "_on_finish", return_value={**env._on_finish(env.session_id), "summary": summary}):
             with pytest.raises(SandboxError) as err:
                 env.finish()
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
 
 
 @pytest.mark.parametrize("method, field", [
@@ -81,7 +81,7 @@ def test_provider_must_supply_each_result_field(method, field):
         del result[field]
         with patch.object(env, hook, return_value=result), pytest.raises(SandboxError) as err:
             getattr(env, method)()
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
 
 
 def _assert_validated_slots(link):
@@ -114,11 +114,11 @@ async def test_rpc_link_and_server_validate_slots_and_score_vectors():
                 with patch.object(backend, "_on_score", return_value={"scores": [1, 0], "dones": [0, 1]}):
                     with pytest.raises(SandboxError) as err:
                         await env.score()
-                    assert err.value.code is ErrorCode.INVALID_FRAME
+                    assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
                 with patch.object(backend, "_on_finish", return_value={"scores": [1.0]}):
                     with pytest.raises(SandboxError) as err:
                         await env.finish()
-                    assert err.value.code is ErrorCode.INVALID_FRAME
+                    assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
                 assert (await env.score(env_ids=[1]))["scores"] == [0.0]
                 assert (await env.finish())["scores"] == [0.0, 0.0]
         finally:

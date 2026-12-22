@@ -13,6 +13,7 @@ from robosandbox_api import (
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
+    RequestRejected,
     SandboxError,
     check_action,
     encode_rgb_jpeg,
@@ -205,7 +206,7 @@ class DemoSourceRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         ids = range(len(self._task_names)) if env_ids is None else env_ids
         if not isinstance(actions, list) or len(actions) != len(ids):
-            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected {len(ids)} actions")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"expected {len(ids)} actions")
         active = []
         for i, act in zip(ids, actions):
             if not self._dones[i]:

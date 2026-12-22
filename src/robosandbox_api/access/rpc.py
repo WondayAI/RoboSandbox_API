@@ -27,6 +27,8 @@ class Remote:
         return self.sync._run(self.open())
 
     async def call_async(self, method, payload, *, on_result=None):
+        if method == "recover_action":
+            return await self.client.recover_action(**payload)
         token = None
         if on_result is not None:
             token = late_action_result.set(

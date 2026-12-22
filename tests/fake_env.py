@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from robosandbox_api.base_env.protocol import PROTOCOL_VERSION, ErrorCode, SandboxError
+from robosandbox_api.base_env.protocol import PROTOCOL_VERSION, ErrorCode, RequestRejected, SandboxError
 from robosandbox_api.base_env.source import BaseEnv
 from robosandbox_api.base_env.types import encode_rgb_jpeg
 from robosandbox_api.data_format import DATA_FORMAT_VERSION, joint_spec, pose_spec
@@ -205,14 +205,14 @@ class FakeRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         ids = range(len(self._task_names)) if env_ids is None else env_ids
         if not isinstance(actions, list) or len(actions) != len(ids):
-            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected list of {len(ids)} actions")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"expected list of {len(ids)} actions")
         selected = {
             i: act for i, act in zip(ids, actions)
             if not self._dones[i]
         }
         for i, act in selected.items():
             if act is None:
-                raise SandboxError(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
+                raise RequestRejected(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
         self.step_call_count += 1
         self.step_thread_ids.append(threading.get_ident())
         self.last_actions_by_slot = selected
@@ -242,9 +242,13 @@ class FakeRobotEnv(BaseEnv):
     ) -> dict[str, Any]:
         n = len(self._task_names)
         ids = list(range(n)) if env_ids is None else list(env_ids)
+        for i, commands in zip(ids, action_chunks):
+            if not self._dones[i] and any(command is None for command in commands):
+                raise RequestRejected(ErrorCode.INVALID_ACTION, f"active slot {i} got None action")
         before = list(self._step_counts)
         last_res: dict[str, Any] = {"step_counts": before, "dones": list(self._dones)}
         cancelled = False
+        info = []
         for actions in zip(*action_chunks):
             running = {i: a for i, a in zip(ids, actions) if not self._dones[i]}
             active = [i for i in running if not self.is_cancel_requested(i)]
@@ -254,8 +258,11 @@ class FakeRobotEnv(BaseEnv):
             last_res = self._on_take_action(
                 session_id, [running[i] for i in active], batch_id=batch_id, env_ids=active,
             )
+            info.extend(last_res.get("info", ()))
         last_res["executed_steps"] = [now - prev for now, prev in zip(self._step_counts, before)]
         last_res["cancelled"] = cancelled
+        if info:
+            last_res["info"] = info
         return last_res
 
     def _on_get_obs(

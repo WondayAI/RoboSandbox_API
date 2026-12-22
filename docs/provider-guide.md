@@ -35,6 +35,7 @@ from robosandbox_api import (
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
+    RequestRejected,
     SandboxError,
     check_action,
     field_spec,
@@ -77,7 +78,7 @@ class ButtonEnv(BaseEnv):
         if params.get("num_envs", 1) != 1 or params["auto_reset"]:
             raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "Use one slot and manual reset")
         if params.get("max_steps", 1) != 1:
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
+            raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
         return {"num_envs": 1, "task_specs": [spec], "max_steps_per_env": [1]}
 
     def _observation(self):
@@ -89,7 +90,7 @@ class ButtonEnv(BaseEnv):
 
     def _on_reset(self, session_id, params):
         if params.get("max_steps", 1) != 1:
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
+            raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, "This task takes one step")
         self.pressed = False
         self.steps = 0
         return {"observations": [self._observation()]}
@@ -98,11 +99,11 @@ class ButtonEnv(BaseEnv):
         if self.steps:
             return {"step_counts": [self.steps], "dones": [True], "executed": [False]}
         if not isinstance(actions, list) or len(actions) != 1:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the button")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, "Send one action for the button")
         # BaseEnv resolved self.action_spec from the first slot in task_specs.
         travel = float(check_action(actions[0], self.action_spec)["arm"]["joint_state"][0])
         if travel not in (0.0, PRESS_M):
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Send a plunger travel of 0 or 0.01 m")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, "Send a plunger travel of 0 or 0.01 m")
         self.pressed = travel == PRESS_M
         self.steps = 1
         return {
@@ -233,7 +234,7 @@ Both action hooks receive `env_ids` and the original commands in request order. 
 - **Independent slots** can advance separately. Advertise `supports_independent_step=True` and leave unselected and previously finished slots unchanged. See the [mock robot](../demos/provider/mock_robot.py).
 - **Shared clocks** may require every unfinished slot. Reject incomplete selections with `UNSUPPORTED_OPERATION` before advancing. Arrange commands in simulator order inside the adapter if needed.
 
-Return one entry per session slot in the original session order, even for a subset or a reordered request. The public [`TakeActionResult`](base-env-api.md#take_action) contains only `step_counts`, `dones` and `executed`. The frames stay in the environment for `get_obs()` and new session links.
+Return one entry per session slot in the original session order, even for a subset or a reordered request. The public [`TakeActionResult`](base-env-api.md#take_action) contains `step_counts`, `dones`, `executed` and optional `info`. The frames stay in the environment for `get_obs()` and new session links.
 
 For example, when slot 1 has finished, `env_ids=[2, 0]` maps the first action to slot 2. If both remaining slots move, return `executed=[True, False, True]`. An observation read with the same IDs returns two frames, slot 2 first.
 
@@ -242,9 +243,13 @@ For example, when slot 1 has finished, `env_ids=[2, 0]` maps the first action to
 | `observations` | Optional frames for the internal snapshot. Omitting them or returning an empty list keeps the last frames. Supply fresh frames here if you rely on the default `get_obs()`. |
 | `step_counts` | An integer counting steps since reset. |
 | `dones` | Whether the slot has stopped. |
-| `executed` | Whether the slot executed this action, including the last action before stopping. |
+| `executed` | Whether the slot advanced a control step, including the last step before stopping. |
 
-If the hook omits `executed`, the environment checks whether each step count increased. Supply the flags explicitly whenever the counter can reset during the call or advance without applying the requested action.
+If the hook omits `executed`, the environment checks whether each step count increased. Supply the flags explicitly whenever the counter can reset during the call. A failed target can still advance the control clock.
+
+Raise `RequestRejected` only when the entire call was rejected before changing any slot. This also applies to validation inside `_on_reset`. For a known partial result return the actual progress and `info`, a list of diagnostics with `code`, `message` and `details`. For example, `TargetNotApplied` details include `env_id`, the cumulative one-based `step`, `parts` and `reason`. Preserve every diagnostic across a chunk. Omit `info` when there are none. Never infer IK failure from a stationary arm.
+
+If the operation is still unresolved, raise `SandboxError` with `write_state="pending"`. A stopped action hook without reliable progress retires the episode. For confirmed isolated state loss, supply `write_state="lost"` and `details={"env_ids": affected}`. Isolation requires both independent stepping and independent reset. See [error handling](error-handling.md).
 
 Your adapter decides when to stop. With `terminate_on_success=False`, remember a success even if the robot moves away later and continue to the step limit unless another terminal condition occurs. With `True`, stop the slot on success.
 
@@ -279,7 +284,7 @@ These hooks have defaults. Add a hook when your simulator needs the correspondin
 ## Try your own simulator
 
 1. Run one successful attempt and one failed attempt with `open_source(YourEnv)`. Check the first observation, final score and success flag for each.
-2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action, such as a flat vector or a missing field, and verify that your adapter raises `SandboxError` with `ErrorCode.INVALID_ACTION` before changing the simulator state. Read `env.get_doc()` to check what consumers will see.
+2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action, such as a flat vector or a missing field, and verify that your adapter raises `RequestRejected` with `ErrorCode.INVALID_ACTION` before changing the simulator state. Read `env.get_doc()` to check what consumers will see.
 3. When local calls work, pass an instance of your class to [`serve()`](../demos/provider/serve.py) to [accept RPC clients](../demos/README.md#local-rpc-walkthrough).
 
 ### Serve independent sessions over RPC

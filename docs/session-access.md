@@ -86,16 +86,21 @@ Run [`python demos/consumer/evaluation/demo_policy.py --stagger`](../demos/consu
 | `initial_obs(env_ids=None)` | A list of frames copied from the moment the candidate joined, in requested order. No simulator call. |
 | `get_obs(env_ids=None)` | Fresh `observations`, `step_counts` and `dones` in requested order. |
 | `take_action(actions, env_ids=None)` | One action per requested ID. Returns `step_counts`, `dones` and `executed` for **all slots in session order**. |
-| `take_action_chunk(action_chunks)` | If supported, runs `action_chunks[slot][step]` for all slots. Returns `step_counts`, `dones`, `executed_steps` and one `cancelled` flag. |
+| `take_action_chunk(action_chunks, env_ids=None)` | If supported, runs one sequence per selected slot in request order. Returns `step_counts`, `dones`, `executed_steps` and one `cancelled` flag. |
+| `recover_action(request_id)` | Query a pending RPC action issued through this link. |
 | `cancel_chunk(env_ids=None)` | Requests cancellation at the next step boundary if supported. Check the chunk result for actual progress. |
 | `get_doc()`, `get_meta_info(env_ids=None)`, `get_robot_description(env_ids=None)` | Local documentation and metadata or robot descriptions built from the public specs. |
 | `close()` | Disconnects this link and leaves the session open. A context manager does this on exit. |
 
 `view.num_envs`, `view.task_names`, `view.instructions` and `view.task_specs` describe the session at join time. `view.step_counts`, `view.active_env_ids` and `view.is_done` start from that snapshot and update after this link's action calls. `is_done` means every slot has stopped. If another client moves the robots, read the counts and flags returned by `get_obs()` directly.
 
+Both action methods can include `info`. The link exposes only approved diagnostics, including public action dimensions and the affected slot, step and declared parts for `TargetNotApplied`. Private diagnostic entries are omitted. Hidden failures raise `OperationFailed` with a fixed message and the write state. Provider text, scores, fault attribution and retry advice stay private.
+
+If an action is `pending` and the error includes `details["request_id"]`, call `view.recover_action(request_id)` on that same link. A query checks the original authorization and returns the same filtered result without sending another action. See [error handling](error-handling.md).
+
 For portability, use every ID in `view.active_env_ids` and stop when the list is empty. Only providers with `supports_independent_step` allow omitting an unfinished slot. The link has no `capabilities()` method. RoboTwin has only slot 0. Use distinct integer IDs for actions. Over RPC, explicit IDs require a [compatible server](base-env-api.md#take_action).
 
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. Await `get_obs`, `take_action`, `take_action_chunk`, `cancel_chunk` and an explicit `close`. Properties, `initial_obs`, `get_doc`, `get_meta_info` and `get_robot_description` remain synchronous. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. Await `get_obs`, `take_action`, `take_action_chunk`, `recover_action`, `cancel_chunk` and an explicit `close`. Properties, `initial_obs`, `get_doc`, `get_meta_info` and `get_robot_description` remain synchronous. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
 
 ## What the candidate can see
 

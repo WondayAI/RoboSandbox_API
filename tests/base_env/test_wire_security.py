@@ -209,7 +209,8 @@ async def test_client_rejects_malicious_server_reply(tmp_path: Path) -> None:
     async with websockets.serve(_evil_server, "127.0.0.1", 0) as evil:
         port = evil.sockets[0].getsockname()[1]
         client = connect_rpc_async(f"ws://127.0.0.1:{port}", max_connect_attempts=1)
-        with pytest.raises(ConnectionError):
+        with pytest.raises(SandboxError) as err:
             await client.connect()
+        assert err.value.code == ErrorCode.CONNECT_FAILED
         await client.close()
     assert not marker.exists()

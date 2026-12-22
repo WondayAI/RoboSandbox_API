@@ -396,8 +396,9 @@ async def test_robotwin_native_retry_is_confirmed_by_owner_over_rpc() -> None:
                 async with await link_session_async(auth=grant) as link:
                     with pytest.raises(SandboxError) as err:
                         await link.take_action([_joint_action()])
-                    assert err.value.code is ErrorCode.SIMULATOR_CRASHED
-                    assert not err.value.details
+                    assert err.value.code is ErrorCode.OPERATION_FAILED
+                    assert err.value.write_state == "lost"
+                    assert err.value.fault_owner is None and not err.value.details
                 await revoke_token_async(owner, grant.grant_id)
                 assert env.consume_retry_seed() == 17
                 await owner.abort()
@@ -411,8 +412,8 @@ async def test_robotwin_native_retry_is_confirmed_by_owner_over_rpc() -> None:
             await server.stop()
 
 
-@pytest.mark.parametrize("failure_step,expected", [(2, 0.0), (3, 1.0)])
-def test_robotwin_native_rollout_fault_keeps_verdict_and_public_horizon(failure_step, expected) -> None:
+@pytest.mark.parametrize("failure_step", [2, 3])
+def test_robotwin_native_rollout_fault_never_invents_a_completed_horizon(failure_step) -> None:
     native = _EvaluationTwin("beat_block_hammer")
     original = native.take_action
     calls = []
@@ -427,16 +428,19 @@ def test_robotwin_native_rollout_fault_keeps_verdict_and_public_horizon(failure_
     with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
         env.create_session(tasks=native.task_name, max_steps=4)
         env.reset(seeds=[17])
-        env.take_action_chunk([[_joint_action()] * 4])
-        report = env.finish()
-        assert len(calls) == failure_step
-        assert native.closed
-        assert report["scores"] == [expected]
-        assert report["step_counts"] == [4]
+        with pytest.raises(SandboxError) as failed:
+            env.take_action_chunk([[_joint_action()] * 4])
+        assert len(calls) == failure_step and native.closed
+        assert failed.value.code is ErrorCode.SIMULATOR_CRASHED
+        assert failed.value.write_state == "lost"
+        assert failed.value.details == {"seed": 17, "completed_steps": failure_step - 1}
+        with pytest.raises(SandboxError) as stale:
+            env.finish()
+        assert stale.value.code is ErrorCode.STALE_EPISODE
         assert env.consume_retry_seed() is None
 
 
-def test_robotwin_native_success_survives_a_fault_in_the_same_motion() -> None:
+def test_robotwin_native_fault_during_winning_motion_cannot_earn_reward() -> None:
     native = _EvaluationTwin("beat_block_hammer")
 
     def act(*args):
@@ -448,9 +452,12 @@ def test_robotwin_native_success_survives_a_fault_in_the_same_motion() -> None:
     with RoboTwinEnv(native_evaluation=True, native_factory=lambda _: native) as env:
         env.create_session(tasks=native.task_name, max_steps=3)
         env.reset(seeds=[17])
-        env.take_action_chunk([[_joint_action()] * 3])
+        with pytest.raises(SandboxError) as failed:
+            env.take_action_chunk([[_joint_action()] * 3])
+        assert failed.value.code is ErrorCode.SIMULATOR_CRASHED
+        assert failed.value.details["completed_steps"] == 0
+        assert not failed.value.has_valid_reward
         assert env.consume_retry_seed() is None
-        assert env.finish()["scores"] == [1.0]
 
 
 @pytest.mark.parametrize("max_steps", [1, 3])
@@ -475,9 +482,16 @@ def test_robotwin_native_does_not_require_a_terminal_frame(max_steps) -> None:
             env.take_action([invalid])
         assert err.value.code is ErrorCode.INVALID_ACTION
         assert env.consume_retry_seed() is None
-        env.take_action_chunk([[_joint_action()] * max_steps])
-        assert reads == ([0] if max_steps == 1 else [0, 1])
-        assert env.finish()["scores"] == [0.0]
+        if max_steps == 1:
+            env.take_action_chunk([[_joint_action()]])
+            assert reads == [0]
+            assert env.finish()["scores"] == [0.0]
+        else:
+            with pytest.raises(SandboxError) as failed:
+                env.take_action_chunk([[_joint_action()] * max_steps])
+            assert reads == [0, 1]
+            assert failed.value.details["completed_steps"] == 1
+            assert failed.value.write_state == "lost"
 
 
 def test_robotwin_native_evaluation_uses_rollout_verdict_only() -> None:
@@ -519,8 +533,10 @@ def robotwin_without_assets(tmp_path: Path) -> Path:
 
 def test_robotwin_missing_embodiment_fails_before_simulator_import(robotwin_without_assets) -> None:
     with RoboTwinEnv(repo_root=robotwin_without_assets, native_evaluation=True) as env:
-        with pytest.raises(FileNotFoundError, match="assets/embodiments/aloha-agilex/config.yml"):
+        with pytest.raises(SandboxError) as err:
             env.create_session(tasks="beat_block_hammer", env_cfg_type="arx_x5")
+        assert isinstance(err.value.__cause__, FileNotFoundError)
+        assert "assets/embodiments/aloha-agilex/config.yml" in str(err.value.__cause__)
 
 
 def test_robotwin_chunk_validates_all_arm_pairs_before_the_first_step() -> None:

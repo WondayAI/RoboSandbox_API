@@ -76,14 +76,14 @@ def test_source_env_control_lifecycle_heterogeneous_and_partial_reset() -> None:
 
         res = env.take_action([{"a": 1}, {"a": 2}])
         assert set(res) == TakeActionResult.__required_keys__ == {"step_counts", "dones", "executed"}
-        assert not TakeActionResult.__optional_keys__
+        assert TakeActionResult.__optional_keys__ == {"info"}
         assert res == {"step_counts": [1, 1], "dones": [False, False], "executed": [True, True]}
 
         chunk_res = env.take_action_chunk([[{"a": 1}, {"a": 1}], [{"a": 2}, {"a": 2}]])
         assert set(chunk_res) == TakeActionChunkResult.__required_keys__ == {
             "step_counts", "dones", "executed_steps", "cancelled",
         }
-        assert not TakeActionChunkResult.__optional_keys__
+        assert TakeActionChunkResult.__optional_keys__ == {"info"}
         assert chunk_res == {
             "step_counts": [3, 3], "dones": [True, True], "executed_steps": [2, 2], "cancelled": False,
         }
@@ -193,14 +193,14 @@ def test_step_uses_provider_execution_flags_and_rejects_malformed_flags():
     with SelectiveEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=2)
         env.reset()
-        env.executed = [False, True]
-        assert env.take_action([{}, {}])["executed"] == [False, True]
-        for invalid in ([True], [True, "secret"]):
+        env.executed = [True, True]
+        assert env.take_action([{}, {}])["executed"] == [True, True]
+        for invalid in ([False, True], [True], [True, "secret"]):
             env.reset()
             env.executed = invalid
             with pytest.raises(SandboxError) as error:
                 env.take_action([{}, {}])
-            assert error.value.code is ErrorCode.INVALID_FRAME
+            assert error.value.code is ErrorCode.INVALID_PROVIDER_RESULT
             with pytest.raises(SandboxError) as stale:
                 env.finish()
             assert stale.value.code is ErrorCode.STALE_EPISODE
@@ -220,7 +220,7 @@ def test_get_obs_rejects_misaligned_provider_results(invalid):
         env.reset()
         with pytest.raises(SandboxError) as err:
             env.get_obs(env_ids=[1, 0])
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
 
 
 def test_partial_reset_reports_limits_and_seeds_in_selected_slot_order():
@@ -301,7 +301,7 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
     assert session_task_specs({"task_spec": {"task_name": "t"}, "num_envs": 2}) == []
     assert session_action_spec([{"metadata": {"action_spec": {}}}]) is None
     # Skipping a malformed slot would shift later slots onto other declarations.
-    with pytest.raises(ValueError, match=r"task_specs entries \[1\]"):
+    with pytest.raises(SandboxError, match=r"task_specs entries \[1\]"):
         session_task_specs({"task_specs": [{"task_name": "t"}, None, {"task_name": "u"}]})
 
     class HookSpecEnv(FakeRobotEnv):
@@ -345,16 +345,16 @@ def test_create_session_reports_resolved_slots_with_format_action_specs() -> Non
 
         # A forced replacement that declares a field outside the format leaves no session.
         env.extra_fields = {"locomotion": {"velocity": field_spec(3, mode="velocity")}}
-        with pytest.raises(ValueError, match="locomotion"):
+        with pytest.raises(SandboxError, match="locomotion"):
             env.create_session(tasks="align_blocks", force=True)
         assert env.action_spec is None and len(env.closed) == 1
         env.extra_fields = {}
         env.returned_specs = [None, env._build_task_spec("align_blocks")]
-        with pytest.raises(ValueError, match="not TaskSpec mappings"):
+        with pytest.raises(SandboxError, match="not TaskSpec mappings"):
             env.create_session(tasks={"align_blocks": 2}, force=True)
         assert env.action_spec is None and len(env.closed) == 2
         env.returned_specs = [env._build_task_spec("align_blocks")]
-        with pytest.raises(ValueError, match="one TaskSpec per slot"):
+        with pytest.raises(SandboxError, match="one TaskSpec per slot"):
             env.create_session(tasks="align_blocks", num_envs=2)
         assert env.session_id is None and len(env.closed) == 3
         env.returned_specs = None
@@ -380,7 +380,7 @@ def test_session_uses_effective_settings_and_rejects_incomplete_limits() -> None
         assert result["sensors"] == SensorConfig(calibration=True)
         assert result["auto_reset"] is True
         env.limits = [2]
-        with pytest.raises(ValueError, match="max_steps_per_env"):
+        with pytest.raises(SandboxError, match="max_steps_per_env"):
             env.create_session(tasks="align_blocks", num_envs=2, force=True)
         assert env.session_id is None
 

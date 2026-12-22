@@ -274,11 +274,13 @@ def test_native_ik_failure_skips_only_the_failed_arm(env, action):
 def test_native_validation_rejects_mixed_arm_modes_before_stepping(env, action):
     env.reset()
     mixed = {**action, "left_arm": {"ee_pose": [0, 0, 0, 1, 0, 0, 0]}}
-    with pytest.raises(ValueError, match="cannot mix"):
+    with pytest.raises(SandboxError, match="cannot mix") as rejected:
         env.take_action([mixed], env_ids=[1])
     assert env.env.end_flag == [False, False]
     assert env.env.take_action_cnt == [0, 0]
     env.env.controls.push.assert_not_called()
+    assert rejected.value.write_state == "unchanged"
+    assert env.take_action([action], env_ids=[1])["step_counts"] == [0, 1]
 
 
 def test_native_task_failure_stops_only_the_failed_slot(dojo_cpu, action):

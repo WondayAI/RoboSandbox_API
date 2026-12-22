@@ -10,11 +10,15 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
+from functools import wraps
+import logging
 import threading
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
+from .errors import RequestRejected, crashed_slots, error_source, request_id
 from .session import (
     Episode,
     SessionState,
@@ -23,6 +27,7 @@ from .session import (
     cancel_before_exec,
     check_score,
     chunk_length,
+    invalid_provider_result,
     select_env_ids,
     session_action_spec,
     slot_ids,
@@ -130,6 +135,60 @@ def _reset_params(
     return {key: value for key, value in payload.items() if value is not None}, ids
 
 
+logger = logging.getLogger(__name__)
+
+
+def _operation(fn):
+    """Record the original result before link projection or RPC replay."""
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        start = perf_counter()
+        episode = self._session.current
+        context = dict(operation=fn.__name__, request_id=request_id.get(), session_id=self.session_id,
+                       episode_id=episode.generation if episode else None)
+        try:
+            result = fn(self, *args, **kwargs)
+        except SandboxError as exc:
+            chain = []
+            cause = exc.__cause__
+            while cause is not None and len(chain) < 8:
+                chain.append(type(cause).__name__)
+                cause = cause.__cause__
+            logger.warning("sandbox call failed", extra=dict(
+                context, code=exc.code.value, source=exc.source, write_state=exc.write_state,
+                causes=chain, elapsed_s=perf_counter() - start,
+            ))
+            raise
+        logger.info("sandbox call completed", extra=dict(context, elapsed_s=perf_counter() - start))
+        if fn.__name__ == "finish" and (slots := crashed_slots(result)):
+            logger.warning("simulator crash reported at finish", extra=dict(
+                context, code=ErrorCode.SIMULATOR_CRASHED.value, source="provider", env_ids=slots,
+            ))
+        if fn.__name__ not in ("take_action", "take_action_chunk"):
+            return result
+        for item in result.get("info", ()):
+            details = item["details"]
+            logger.info("action diagnostic", extra=dict(
+                context, code=item["code"], source="provider", env_id=details.get("env_id"),
+                step=details.get("step"), parts=details.get("parts"),
+            ))
+        return result
+    return call
+
+
+def _provider(hook, *args, **kwargs):
+    token = error_source.set("provider")
+    try:
+        return hook(*args, **kwargs)
+    except (SandboxError, InterruptedError):
+        raise
+    except Exception as exc:
+        name = getattr(hook, "__name__", type(hook).__name__)
+        raise SandboxError(ErrorCode.INTERNAL, f"{name} failed: {type(exc).__name__}") from exc
+    finally:
+        error_source.reset(token)
+
+
 class BaseEnv(ABC):
     """Base class for direct source-code environment adapters.
 
@@ -164,7 +223,9 @@ class BaseEnv(ABC):
 
     def control_status(self) -> dict[str, list]:
         """Read committed counters and flags locally without fetching camera frames."""
-        snapshot = self._session.require().snapshot
+        episode = self._session.require()
+        episode.require_slots()
+        snapshot = episode.snapshot
         return {key: list(snapshot[key]) for key in ("step_counts", "dones")}
 
     # ------------------------------------------------------------------
@@ -210,7 +271,7 @@ class BaseEnv(ABC):
         batch_id: str | None = None,
         env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        raise SandboxError(
+        raise RequestRejected(
             ErrorCode.UNSUPPORTED_OPERATION,
             f"{type(self).__name__} does not implement take_action_chunk()",
         )
@@ -306,6 +367,7 @@ class BaseEnv(ABC):
         robot = self._on_get_robot_description(specs[0], self._session.env_cfg_type) if specs else None
         return self._on_get_doc(specs, robot)
 
+    @_operation
     def create_session(
         self,
         *,
@@ -356,29 +418,36 @@ class BaseEnv(ABC):
 
             self._session.end()
             try:
-                res = dict(self._on_create_session(params))
+                raw = _provider(self._on_create_session, params)
+                if not isinstance(raw, Mapping):
+                    raise invalid_provider_result("create_session must return a mapping")
+                res = dict(raw)
                 sid = str(res.setdefault("session_id", f"sess-{uuid4().hex[:12]}"))
                 result = build_session_result(res, params)
                 self._session.create(result, env_cfg_type=env_cfg_type)
                 return clone_data(result)
-            except BaseException:
+            except BaseException as error:
                 # A failed force replacement may already have mutated the provider.
                 self._session.clear()
                 if sid is not None:
-                    with suppress(Exception):
-                        self._on_close_session(sid)
+                    try:
+                        _provider(self._on_close_session, sid)
+                    except SandboxError as cleanup:
+                        raise error from cleanup
                 raise
 
+    @_operation
     def close_session(self, session_id: str | None = None) -> CloseSessionResult:
         with self._write_lock:
             sid = self._resolve_session_id(session_id)
-            res = dict(self._on_close_session(sid))
+            res = dict(_provider(self._on_close_session, sid))
             res.setdefault("ok", True)
             res.setdefault("session_id", sid)
             if res["ok"] is True:
                 self._session.clear()
             return clone_data(res)
 
+    @_operation
     def reset(
         self,
         *,
@@ -399,7 +468,7 @@ class BaseEnv(ABC):
             count = self._session.config["num_envs"]
             if env_ids is not None and self.capabilities().get("supports_independent_reset") is False:
                 if select_env_ids(env_ids, count, code=ErrorCode.INVALID_FRAME) != list(range(count)):
-                    raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "partial reset is unsupported")
+                    raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, "partial reset is unsupported")
                 # A full selection in session order needs no independent reset support.
                 env_ids = None
             params, ids = _reset_params(
@@ -408,30 +477,36 @@ class BaseEnv(ABC):
                 record_video=record_video, hard_reset=hard_reset, video_tag=video_tag, batch_id=batch_id,
             )
 
+            if previous and previous.write_pending and ids is not None and len(ids) != count:
+                raise SandboxError(ErrorCode.SLOT_BUSY, "unconfirmed action requires full reset", write_state="pending")
             # Hide the old generation from lock-free readers before any mutation.
             # Keep its snapshot private only for merging a successful partial reset.
             self._session.end()
-            return self._session.reset(
-                self._on_reset(sid, params), previous=previous, requested_ids=ids,
-            )
+            try:
+                raw = _provider(self._on_reset, sid, params)
+                return self._session.reset(raw, previous=previous, requested_ids=ids)
+            except SandboxError as exc:
+                if exc.write_state == "unchanged":
+                    self._session.current = previous
+                elif exc.write_state is None:
+                    exc.write_state = "lost"
+                raise
 
     @contextmanager
     def _action(self, episode: Episode, *, chunk: bool = False):
         cancel = cancel_before_exec.get()
         if cancel is not None and cancel.is_set():
-            raise SandboxError(ErrorCode.STALE_EPISODE, "action cancelled before execution")
+            raise RequestRejected(ErrorCode.STALE_EPISODE, "action cancelled before execution")
         if chunk:
             episode.clear_cancel()
         try:
-            yield
-        except BaseException as exc:
-            if not chunk or type(self)._on_take_action_chunk is not BaseEnv._on_take_action_chunk:
-                self._action_failed(episode, exc)
-            raise
+            with self._episode_call(episode, advancing=True):
+                yield
         finally:
             if chunk:
                 episode.clear_cancel()
 
+    @_operation
     def take_action(
         self,
         actions: Any,
@@ -443,10 +518,13 @@ class BaseEnv(ABC):
         with self._write_lock:
             episode = self._episode(session_id, batch_id)
             ids = action_env_ids(actions, env_ids, episode.num_envs)
+            episode.require_writable(ids)
             with self._action(episode):
-                res = self._on_take_action(episode.session_id, actions, batch_id=episode.batch_id, env_ids=ids)
-                return self._session.require(episode.generation).take_action(res, env_ids=ids)
+                res = _provider(self._on_take_action, episode.session_id, actions,
+                                batch_id=episode.batch_id, env_ids=ids)
+                return self._session.require(episode.generation).record_steps(res, ids, 1, chunk=False)
 
+    @_operation
     def take_action_chunk(
         self,
         action_chunks: Any,
@@ -459,32 +537,53 @@ class BaseEnv(ABC):
             episode = self._episode(session_id, batch_id)
             ids = action_env_ids(action_chunks, env_ids, episode.num_envs)
             steps = chunk_length(action_chunks)
+            episode.require_writable(ids)
             with self._action(episode, chunk=True):
-                res = self._on_take_action_chunk(
-                    episode.session_id, action_chunks, batch_id=episode.batch_id, env_ids=ids,
+                res = _provider(
+                    self._on_take_action_chunk, episode.session_id, action_chunks, batch_id=episode.batch_id, env_ids=ids,
                 )
-                return self._session.require(episode.generation).take_action_chunk(res, env_ids=ids, steps=steps)
+                return self._session.require(episode.generation).record_steps(res, ids, steps, chunk=True)
 
-    def _action_failed(self, episode: Episode, exc: BaseException) -> None:
-        """Keep a rejected call retryable only if the provider confirms no motion."""
-        if self._session.current is not episode:
-            return
-        if isinstance(exc, SandboxError) and exc.code in (
-            ErrorCode.INVALID_ACTION, ErrorCode.UNSUPPORTED_OPERATION, ErrorCode.INVALID_FRAME,
-        ):
-            # A cached observation cannot confirm that the provider has not advanced.
-            with suppress(Exception):
-                live = None
-                if "observations" in episode.snapshot:
-                    live = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=None)
-                if live is None and exc.code == ErrorCode.INVALID_ACTION:
-                    live = self._on_score(episode.session_id, batch_id=episode.batch_id, final_check=False)
-                if live is not None and step_status(live, episode.num_envs) == (
-                    episode.snapshot["step_counts"], episode.snapshot["dones"]
-                ):
-                    return
-        self._session.retire_for_abort(episode)
+    @contextmanager
+    def _episode_call(self, episode: Episode, *, advancing: bool = False):
+        """Keep an episode only while its committed progress is trustworthy."""
+        try:
+            yield
+        except SandboxError as exc:
+            if exc.write_state == "unchanged" or (not advancing and exc.write_state is None):
+                raise
+            if exc.write_state is None and exc.code in (
+                ErrorCode.INVALID_ACTION, ErrorCode.UNSUPPORTED_OPERATION, ErrorCode.INVALID_FRAME,
+            ):
+                # Observation frames can predate a failed step. Compare live counters
+                # with the snapshot, including any prefix the provider committed.
+                try:
+                    live = _provider(self._on_score, episode.session_id, batch_id=episode.batch_id,
+                                     final_check=False, env_ids=None)
+                    counts, dones = step_status(live, episode.num_envs)
+                except SandboxError as check_error:
+                    self._session.retire_for_abort(episode)
+                    exc.write_state = "lost"
+                    raise exc from check_error
+                if counts == episode.snapshot["step_counts"] and dones == episode.snapshot["dones"]:
+                    raise
+            if exc.write_state == "pending":
+                episode.write_pending = True
+                raise
+            affected = exc.details.get("env_ids") if exc.write_state == "lost" else None
+            caps = self.capabilities() if affected else {}
+            if caps.get("supports_independent_reset") and caps.get("supports_independent_step"):
+                episode.unavailable.update(affected)
+            else:
+                self._session.retire_for_abort(episode)
+                exc.write_state = "lost"
+            raise
+        except BaseException:
+            if advancing:
+                self._session.retire_for_abort(episode)
+            raise
 
+    @_operation
     def cancel_chunk(
         self,
         *,
@@ -497,6 +596,7 @@ class BaseEnv(ABC):
         episode.request_cancel(slot_ids(env_ids, episode.num_envs))
         return {"ok": True}
 
+    @_operation
     def get_obs(
         self,
         *,
@@ -508,10 +608,13 @@ class BaseEnv(ABC):
         # run while take_action / take_action_chunk is executing on another thread.
         episode = self._episode(session_id, batch_id)
         resolved_ids = slot_ids(env_ids, episode.num_envs)
-        res = self._on_get_obs(episode.session_id, batch_id=episode.batch_id, env_ids=resolved_ids)
+        episode.require_slots(resolved_ids)
+        with self._episode_call(episode):
+            res = _provider(self._on_get_obs, episode.session_id, batch_id=episode.batch_id, env_ids=resolved_ids)
         self._session.require(episode.generation)
         return clone_data(episode.get_obs(resolved_ids, res))
 
+    @_operation
     def score(
         self,
         *,
@@ -523,12 +626,17 @@ class BaseEnv(ABC):
         with self._write_lock:
             episode = self._episode(session_id, batch_id)
             ids = select_env_ids(env_ids, episode.num_envs)
-            raw = self._on_score(
-                episode.session_id, batch_id=episode.batch_id, final_check=final_check, env_ids=ids,
-            )
+            if final_check:
+                episode.require_writable(ids)
+            else:
+                episode.require_slots(ids)
+            with self._episode_call(episode):
+                raw = _provider(self._on_score, episode.session_id, batch_id=episode.batch_id,
+                                final_check=final_check, env_ids=ids)
             check_score(raw, episode.num_envs if ids is None else len(ids))
             return clone_data({key: raw[key] for key in ScoreResult.__annotations__})
 
+    @_operation
     def finish(
         self,
         *,
@@ -537,11 +645,14 @@ class BaseEnv(ABC):
     ) -> FinishResult:
         with self._write_lock:
             episode = self._episode(session_id, batch_id)
-            raw = self._on_finish(episode.session_id, batch_id=episode.batch_id)
+            episode.require_writable()
+            with self._episode_call(episode):
+                raw = _provider(self._on_finish, episode.session_id, batch_id=episode.batch_id)
             check_score(raw, episode.num_envs, final=True)
             self._session.end()
             return clone_data({key: raw[key] for key in FinishResult.__annotations__ if key in raw})
 
+    @_operation
     def abort(
         self,
         *,
@@ -564,7 +675,7 @@ class BaseEnv(ABC):
                 raise SandboxError(ErrorCode.STALE_EPISODE, "inactive batch")
             if episode is not None:
                 self._session.retire_for_abort(episode)
-            res = dict(self._on_abort(sid, batch_id=bid, reason=str(reason)))
+            res = dict(_provider(self._on_abort, sid, batch_id=bid, reason=str(reason)))
             self._session.end()
             return clone_data(res)
 

@@ -105,9 +105,10 @@ def test_provider_cannot_report_execution_for_skipped_slots() -> None:
         env.reset()
         with pytest.raises(SandboxError) as exc:
             env.take_action([{}], env_ids=[0])
-        assert exc.value.code == ErrorCode.INVALID_FRAME
-        with link_session(env=env) as view:
-            assert view.step_counts == [0, 0]
+        assert exc.value.code == ErrorCode.INVALID_PROVIDER_RESULT
+        assert exc.value.write_state == "lost"
+        with pytest.raises(SandboxError, match="no longer active"):
+            link_session(env=env)
 
 
 @pytest.fixture

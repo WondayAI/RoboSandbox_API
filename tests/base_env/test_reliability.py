@@ -66,8 +66,8 @@ def test_error_classification_covers_all_error_codes() -> None:
         cls = classify_error_code(code)
         assert isinstance(cls, ErrorClassification)
         assert cls.code is code
-        assert cls.fault_owner in ("infra", "sim", "policy")
-        assert cls.has_valid_reward is False
+        assert (cls.fault_owner is None) == (code == ErrorCode.OPERATION_FAILED)
+        assert cls.has_valid_reward == (code == ErrorCode.TARGET_NOT_APPLIED)
 
     # Spot-check key fault boundaries for RL trainers.
     assert classify_error_code(ErrorCode.INVALID_ACTION) == ErrorClassification(
@@ -116,10 +116,10 @@ def test_sandbox_error_defaults_overrides_and_classify_exception() -> None:
     assert classify_exception(ServerRestartedError("restarted")).retryable is True
     assert classify_exception(SandboxStartupError("docker failed")).fault_owner == "infra"
     assert classify_exception(TimeoutError("socket timeout")).fault_owner == "infra"
-    assert classify_exception(ValueError("bad shape")).fault_owner == "policy"
+    assert classify_exception(ValueError("bad shape")).fault_owner is None
     assert classify_exception(ValueError("bad shape")).retryable is False
-    assert classify_exception(RuntimeError("unexpected cuda error")).fault_owner == "sim"
-    assert classify_exception(RuntimeError("unexpected cuda error")).retryable is True
+    assert classify_exception(RuntimeError("unexpected cuda error")).fault_owner is None
+    assert classify_exception(RuntimeError("unexpected cuda error")).retryable is False
 
 
 @pytest.mark.asyncio
@@ -298,7 +298,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
                 await env.take_action(["hang"])
             assert timeout_exc.value.code is ErrorCode.ENV_TIMEOUT
             assert timeout_exc.value.fault_owner == "sim"
-            assert timeout_exc.value.retryable is False
+            assert timeout_exc.value.write_state == "pending"
             assert timeout_exc.value.has_valid_reward is False
             assert cancel_seen.is_set()
 
@@ -312,7 +312,7 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
 
             with pytest.raises(SandboxError) as fast_fail:
                 await env.take_action([{"a": 1}])
-            assert fast_fail.value.code is ErrorCode.ENV_TIMEOUT
+            assert fast_fail.value.code is ErrorCode.SLOT_BUSY
             assert fast_fail.value.retryable is True
 
             # Release the blocked sim thread -> health and sim calls recover cleanly!
@@ -329,6 +329,8 @@ async def test_sim_call_timeout_watchdog_raises_env_timeout_and_recovers() -> No
                 await asyncio.sleep(0.03)
             assert recovered, "Server did not recover after hung call completed"
 
+            recovered_step = await env.recover_action(timeout_exc.value.details["request_id"])
+            assert recovered_step["step_counts"] == [1]
             ok_step = await env.take_action([{"a": 1}])
             assert ok_step["step_counts"][0] >= 2
             await env.close_session()
@@ -446,9 +448,9 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
                 await env.take_action(["hang"])
             assert exc.value.code is ErrorCode.ENV_TIMEOUT
             assert exc.value.fault_owner == "sim"
-            assert exc.value.retryable is False
+            assert exc.value.write_state == "pending"
             unblock.set()
-            await asyncio.sleep(0.15)
+            assert (await env.recover_action(exc.value.details["request_id"]))["step_counts"] == [1]
             ok = await env.take_action([{"a": 1}])
             assert ok["step_counts"][0] >= 2
             await env.close_session()

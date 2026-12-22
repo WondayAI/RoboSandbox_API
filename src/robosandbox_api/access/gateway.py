@@ -8,7 +8,7 @@ from uuid import uuid4
 from ..base_env.errors import ErrorCode, SandboxError
 from ..base_env.observations import sensor_options
 from ..base_env.session import Episode, SessionState
-from .policy import OPERATIONS, ObservationPolicy, initial_data, public_result
+from .policy import OPERATIONS, ObservationPolicy, initial_data, public_error, public_result
 
 
 def denied() -> SandboxError:
@@ -76,6 +76,9 @@ class SessionGateway:
         episode = self.check()
         snapshot = episode.snapshot if data is None else data
         return initial_data(snapshot, episode.config, self.sensors, self._policy)
+
+    def error(self, exc: SandboxError) -> SandboxError:
+        return public_error(exc, self._policy)
 
     def project(self, data, *, env_ids=None):
         self.check()

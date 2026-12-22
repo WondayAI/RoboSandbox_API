@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from robosandbox_api.base_env.errors import raise_for_sim_crash
 from demos.common.robot_harness import Agent, Episode
 from demos.common.robot_harness.sglang import SGLangModel
 
@@ -25,7 +26,9 @@ async def rollout(env, agent, *, seed, sampling_params=None):
         episode_id=reset["episode_id"],
         sampling_params=sampling_params,
     )
-    return episode, env.finish()["scores"][0]
+    result = env.finish()
+    raise_for_sim_crash(result)
+    return episode, result["scores"][0]
 
 
 def pack_trajectory(episode: Episode):

@@ -25,6 +25,7 @@ from robosandbox_api import (
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
+    RequestRejected,
     SandboxError,
     check_action,
     encode_rgb_jpeg,
@@ -47,7 +48,7 @@ def _action(action: Mapping, spec: Mapping) -> dict[str, np.ndarray]:
     for part, fields in check_action(action, spec).items():
         for field, value in fields.items():
             if spec[part][field]["unit"] == "normalized" and not 0 <= value[0] <= 1:
-                raise SandboxError(ErrorCode.INVALID_ACTION, f"{part}/{field} must be in [0, 1], got {value[0]}")
+                raise RequestRejected(ErrorCode.INVALID_ACTION, f"{part}/{field} must be in [0, 1], got {value[0]}")
             key = f"{part.split('_')[0]}_ee_pose" if field == "ee_pose" else f"{part}_joint_state"
             native[key] = value
     return native
@@ -80,13 +81,13 @@ class _Layouts:
         if layouts is None:
             seeds, layouts = [0] * count, seeds
         if len(seeds) != count or len(layouts) != count:
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"expected {count} slots, got {seeds=}, {layouts=}")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, f"expected {count} slots, got {seeds=}, {layouts=}")
         active = [i for i, layout in enumerate(layouts) if layout is not None]
         if not active:
-            raise SandboxError(ErrorCode.INVALID_FRAME, "RoboDojo requires at least one active layout")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, "RoboDojo requires at least one active layout")
         first = active[0]
         if interactive and any(seeds[i] != seeds[first] for i in active):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"interactive task requires one seed group, got {seeds}")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, f"interactive task requires one seed group, got {seeds}")
         scenes = {}
         indices = [None] * count
         for i in active:
@@ -96,7 +97,7 @@ class _Layouts:
                 if not scenes[i]:
                     raise ValueError("empty scene")
             except (OSError, ValueError) as exc:
-                raise SandboxError(ErrorCode.RESET_FAILED, f"slot {i}, {group=}, {layout=}: {exc}") from exc
+                raise RequestRejected(ErrorCode.RESET_FAILED, f"slot {i}, {group=}, {layout=}: {exc}") from exc
         # Native reset requests scenes in slot order, including padded slots.
         # The same seed index can refer to different groups in one batch.
         self.pending = (scenes.get(i, scenes[first]) for i in range(count))
@@ -158,10 +159,10 @@ def _step_limit(value: int | list[int] | dict[str, int], task: str, count: int) 
         value = value[task]
     if isinstance(value, list):
         if len(value) != count or len(set(value)) != 1:
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, f"RoboDojo requires one shared step limit, got {value}")
+            raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, f"RoboDojo requires one shared step limit, got {value}")
         value = value[0]
     if value <= 0:
-        raise SandboxError(ErrorCode.INVALID_FRAME, f"max_steps must be positive, got {value}")
+        raise RequestRejected(ErrorCode.INVALID_FRAME, f"max_steps must be positive, got {value}")
     return value
 
 
@@ -332,14 +333,15 @@ class RoboDojoEnv(BaseEnv):
 
         ids = list(range(self.env.num_envs))
         if params["record_video"]:
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "RoboDojo Sandbox recording is disabled")
+            raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, "RoboDojo Sandbox recording is disabled")
         if params.get("env_ids", ids) != ids:
-            raise SandboxError(ErrorCode.UNSUPPORTED_OPERATION, "RoboDojo requires a full reset")
+            raise RequestRejected(ErrorCode.UNSUPPORTED_OPERATION, "RoboDojo requires a full reset")
         layouts = params.get("layout_ids")
         seeds = params.get("seeds", ids if layouts is None else [0] * self.env.num_envs)
         interactive = getattr(self.env, "interact", False)
+        limit = _step_limit(params.get("max_steps", self._limit), self.env.task_name, self.env.num_envs)
         self.env.eval_seed, indices = self.env.seed_manager.prepare(seeds, layouts, interactive)
-        self.env.step_lim = _step_limit(params.get("max_steps", self._limit), self.env.task_name, self.env.num_envs)
+        self.env.step_lim = limit
         try:
             self.env.reset(seed=indices)
         except UnStableError as exc:
@@ -435,19 +437,26 @@ class RoboDojoEnv(BaseEnv):
         origin = self.env.scene_manager.env_origins[slot]
         return pose_matrix(np.r_[to_numpy(position) - to_numpy(origin), to_numpy(quat)])
 
+    def _prepare_action(self, action, spec):
+        native = _action(action, spec)
+        try:
+            return self.env.validate_action_dict(native)
+        except (ValueError, TypeError) as exc:
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"RoboDojo rejected action: {exc}") from exc
+
     def _on_take_action(self, session_id, actions, *, batch_id=None, env_ids=None):
         if not isinstance(actions, (list, tuple)):
-            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected a list of actions, got {type(actions).__name__}")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"expected a list of actions, got {type(actions).__name__}")
         ids = range(self.env.num_envs) if env_ids is None else env_ids
         spec = self.action_spec
-        active = {i: _action(a, spec) for i, a in zip(ids, actions) if not self.env.end_flag[i]}
+        active = {i: self._prepare_action(a, spec) for i, a in zip(ids, actions) if not self.env.end_flag[i]}
         return self._step(list(active.values()), list(active))
 
     def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None, env_ids=None):
         ids = list(range(self.env.num_envs)) if env_ids is None else env_ids
         spec = self.action_spec
         prepared = [
-            [self.env.validate_action_dict(_action(a, spec)) for a in commands]
+            [self._prepare_action(a, spec) for a in commands]
             if not self.env.end_flag[i] else commands
             for i, commands in zip(ids, action_chunks)
         ]

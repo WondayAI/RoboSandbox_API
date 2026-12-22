@@ -7,6 +7,7 @@ from robosandbox_api import (
     PROTOCOL_VERSION,
     BaseEnv,
     ErrorCode,
+    RequestRejected,
     SandboxError,
     check_action,
     field_spec,
@@ -71,7 +72,7 @@ class ReachTargetEnv(BaseEnv):
     def _on_reset(self, session_id, params):
         max_steps = params.get("max_steps", self.step_limit)
         if not isinstance(max_steps, int) or max_steps < 1:
-            raise SandboxError(ErrorCode.INVALID_FRAME, "Use a positive integer for max_steps")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, "Use a positive integer for max_steps")
         self.max_steps = max_steps
         self.position_cm = 0
         self.steps = 0
@@ -83,13 +84,13 @@ class ReachTargetEnv(BaseEnv):
         if self.done:
             if env_ids is not None:
                 return {"step_counts": [self.steps], "executed": [False], "dones": [True]}
-            raise SandboxError(ErrorCode.STALE_EPISODE, "Reset before taking another step")
+            raise RequestRejected(ErrorCode.STALE_EPISODE, "Reset before taking another step")
         if not isinstance(actions, list) or len(actions) != 1:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Send one action for the slider")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, "Send one action for the slider")
         delta_m = float(check_action(actions[0], self.slider_action_spec)["arm"]["joint_state"][0])
         move = round(delta_m / STEP_M)
         if move not in (-1, 0, 1) or abs(delta_m - move * STEP_M) > 1e-9:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "Move by -0.01, 0 or 0.01 m")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, "Move by -0.01, 0 or 0.01 m")
 
         self.position_cm += move
         self.steps += 1
@@ -104,7 +105,7 @@ class ReachTargetEnv(BaseEnv):
 
     def _on_score(self, session_id, *, batch_id=None, final_check=False, env_ids=None):
         if env_ids is not None and list(env_ids) != [0]:
-            raise SandboxError(ErrorCode.INVALID_ACTION, f"invalid env_ids {env_ids!r}")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"invalid env_ids {env_ids!r}")
         score = float(self.reached)
         return {
             "scores": [score],

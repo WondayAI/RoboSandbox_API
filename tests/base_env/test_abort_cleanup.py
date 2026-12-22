@@ -38,8 +38,9 @@ def test_abort_waiting_for_failed_chunk_runs_cleanup_once():
         chunk = executor.submit(env.take_action_chunk, [[{}, {}]])
         assert env.started.wait(3)
         result = env.abort(batch_id="reused")
-        with pytest.raises(RuntimeError, match="failed after motion"):
+        with pytest.raises(SandboxError) as failed:
             chunk.result()
+        assert str(failed.value.__cause__) == "chunk failed after motion"
         assert result["aborted_batch_id"] == "reused"
         assert env.aborted == ["reused"]
         assert env._session.current is None
@@ -64,8 +65,9 @@ def test_old_abort_cannot_clean_up_failed_successor_reusing_batch_id():
             abort = executor.submit(env.abort, batch_id="reused")
             assert old.cancel.wait(3)
             env.reset()
-            with pytest.raises(RuntimeError, match="new failure"):
+            with pytest.raises(SandboxError) as failed:
                 env.take_action_chunk([[{}]])
+            assert str(failed.value.__cause__) == "new failure"
         with pytest.raises(SandboxError) as stale:
             abort.result()
         assert stale.value.code is ErrorCode.STALE_EPISODE
@@ -138,7 +140,7 @@ def test_abort_hook_failure_keeps_only_cleanup_rights_until_retry():
     with CleanupFailsOnce() as env:
         env.create_session(tasks="align_blocks")
         env.reset()
-        with pytest.raises(RuntimeError, match="cleanup failed"):
+        with pytest.raises(SandboxError, match="_on_abort failed"):
             env.abort(batch_id="reused")
         with pytest.raises(SandboxError) as stale:
             env.get_obs()

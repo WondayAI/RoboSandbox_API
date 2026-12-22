@@ -10,14 +10,12 @@ from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from ..data_format import check_action_spec
-from .errors import ErrorCode, SandboxError
+from .errors import ERROR_CLASSIFICATION, Diagnostic, ErrorCode, RequestRejected, SandboxError
 from .observations import SensorConfig, sensor_options
 from .types import (
     CreateSessionResult,
     GetObsResult,
     ResetResult,
-    TakeActionChunkResult,
-    TakeActionResult,
     clone_data,
 )
 
@@ -31,7 +29,7 @@ cancel_before_exec: ContextVar[Event | None] = ContextVar("cancel_before_exec", 
 
 def invalid_provider_result(message: str) -> SandboxError:
     """Malformed hook output belongs to the simulator, even before policy inference."""
-    return SandboxError(ErrorCode.INVALID_FRAME, message, fault_owner="sim")
+    return SandboxError(ErrorCode.INVALID_PROVIDER_RESULT, message, source="provider")
 
 
 def _is_list(value: Any) -> bool:
@@ -46,10 +44,10 @@ def slot_ids(
     if env_ids is None:
         return None
     if not isinstance(env_ids, Sequence) or isinstance(env_ids, (str, bytes, bytearray, memoryview)):
-        raise SandboxError(code, "env_ids must be a sequence of integers")
+        raise RequestRejected(code, "env_ids must be a sequence of integers")
     ids = list(env_ids)
     if any(type(i) is not int or i < 0 or (num_envs is not None and i >= num_envs) for i in ids):
-        raise SandboxError(code, "env_ids must contain valid session slot IDs")
+        raise RequestRejected(code, "env_ids must contain valid session slot IDs")
     return ids
 
 
@@ -60,7 +58,7 @@ def select_env_ids(
     """Validate a nonempty, duplicate-free sequence of session slot IDs."""
     ids = slot_ids(env_ids, num_envs, code=code)
     if ids is not None and (not ids or len(set(ids)) != len(ids)):
-        raise SandboxError(code, "env_ids must be nonempty and unique")
+        raise RequestRejected(code, "env_ids must be nonempty and unique")
     return ids
 
 
@@ -79,18 +77,18 @@ def validate_reset(
                 continue
             if isinstance(values, Mapping):
                 if any(type(k) is not str or type(v) is not int for k, v in values.items()):
-                    raise SandboxError(ErrorCode.INVALID_FRAME, "max_steps must map task names to integers")
+                    raise RequestRejected(ErrorCode.INVALID_FRAME, "max_steps must map task names to integers")
                 continue
         if (
             not _is_list(values) or isinstance(values, (bytearray, memoryview))
             or (count is not None and len(values) != count)
         ):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"{key} must match the selected slots")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, f"{key} must match the selected slots")
         allowed = (int, str, type(None)) if key == "layout_ids" else (int,)
         if any(type(value) not in allowed for value in values):
-            raise SandboxError(ErrorCode.INVALID_FRAME, f"invalid {key} entry")
+            raise RequestRejected(ErrorCode.INVALID_FRAME, f"invalid {key} entry")
     if ids is not None and not has_episode and num_envs is not None and ids != list(range(num_envs)):
-        raise SandboxError(ErrorCode.STALE_EPISODE, "reset all slots before a partial reset")
+        raise RequestRejected(ErrorCode.STALE_EPISODE, "reset all slots before a partial reset")
     return ids
 
 
@@ -101,18 +99,18 @@ def action_env_ids(
     ids = select_env_ids(env_ids, num_envs)
     if ids is None:
         if num_envs is not None and isinstance(actions, (list, tuple)) and len(actions) != num_envs:
-            raise SandboxError(ErrorCode.INVALID_ACTION, f"expected {num_envs} actions")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, f"expected {num_envs} actions")
         return None
     if not isinstance(actions, (list, tuple)) or len(actions) != len(ids):
-        raise SandboxError(ErrorCode.INVALID_ACTION, "expected one action per selected slot")
+        raise RequestRejected(ErrorCode.INVALID_ACTION, "expected one action per selected slot")
     return ids
 
 
 def chunk_length(chunks: Sequence[Sequence[Any]]) -> int:
     if not _is_list(chunks) or not all(_is_list(row) for row in chunks):
-        raise SandboxError(ErrorCode.INVALID_ACTION, "expected a nonempty action chunk per slot")
+        raise RequestRejected(ErrorCode.INVALID_ACTION, "expected a nonempty action chunk per slot")
     if any(len(row) != len(chunks[0]) for row in chunks):
-        raise SandboxError(ErrorCode.INVALID_ACTION, "action chunks must have equal length")
+        raise RequestRejected(ErrorCode.INVALID_ACTION, "action chunks must have equal length")
     return len(chunks[0])
 
 
@@ -134,7 +132,7 @@ def session_task_specs(result: Mapping[str, Any]) -> list[dict[str, Any]]:
         specs = result["task_specs"]
         invalid = [slot for slot, spec in enumerate(specs) if not isinstance(spec, Mapping)]
         if invalid:
-            raise ValueError(f"task_specs entries {invalid} are not TaskSpec mappings")
+            raise invalid_provider_result(f"task_specs entries {invalid} are not TaskSpec mappings")
         return [dict(spec) for spec in specs]
     return []
 
@@ -151,25 +149,28 @@ def build_session_result(
     """Publish the provider's effective settings and resolved slots."""
     sid = result.get("session_id")
     if not isinstance(sid, str) or not sid:
-        raise ValueError("session_id must be a nonempty string")
+        raise invalid_provider_result("session_id must be a nonempty string")
     task_specs = session_task_specs(result)
-    count = result["num_envs"]
+    count = result.get("num_envs")
     if type(count) is not int or not task_specs or len(task_specs) != count:
-        raise ValueError("task_specs must contain one TaskSpec per slot in num_envs")
+        raise invalid_provider_result("task_specs must contain one TaskSpec per slot in num_envs")
     limits = result.get("max_steps_per_env")
     if not isinstance(limits, list) or len(limits) != count or any(
         type(n) is not int for n in limits
     ):
-        raise ValueError("max_steps_per_env must provide one integer per slot")
+        raise invalid_provider_result("max_steps_per_env must provide one integer per slot")
 
     for spec in task_specs:
         if action_spec := (spec.get("metadata") or {}).get("action_spec"):
-            check_action_spec(action_spec)
+            try:
+                check_action_spec(action_spec)
+            except ValueError as exc:
+                raise invalid_provider_result(str(exc)) from exc
 
     auto_reset = result.get("auto_reset", params["auto_reset"])
     terminate = result.get("terminate_on_success", params["terminate_on_success"])
     if not isinstance(auto_reset, bool) or not isinstance(terminate, bool):
-        raise ValueError("auto_reset and terminate_on_success must be booleans")
+        raise invalid_provider_result("auto_reset and terminate_on_success must be booleans")
     return CreateSessionResult(
         session_id=sid,
         num_envs=count,
@@ -181,7 +182,7 @@ def build_session_result(
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class Episode:
     session_id: str
     batch_id: str
@@ -192,6 +193,19 @@ class Episode:
     cancel: Event = field(default_factory=Event)
     cancel_lock: Lock = field(default_factory=Lock)
     cancel_env_ids: set[int] = field(default_factory=set)
+    write_pending: bool = False
+    unavailable: set[int] = field(default_factory=set)
+
+    def require_slots(self, ids: list[int] | None = None) -> None:
+        blocked = self.unavailable if ids is None else self.unavailable.intersection(ids)
+        if blocked:
+            raise SandboxError(ErrorCode.STALE_EPISODE, f"reset unavailable slots {sorted(blocked)}",
+                               write_state="lost", details={"env_ids": sorted(blocked)})
+
+    def require_writable(self, ids: list[int] | None = None) -> None:
+        self.require_slots(ids)
+        if self.write_pending:
+            raise SandboxError(ErrorCode.SLOT_BUSY, "action progress is unconfirmed", write_state="pending")
 
     def clear_cancel(self) -> None:
         with self.cancel_lock:
@@ -208,9 +222,9 @@ class Episode:
         with self.cancel_lock:
             return self.cancel.is_set() if env_id is None else env_id in self.cancel_env_ids
 
-    def _record_steps(
+    def record_steps(
         self, result: Mapping[str, Any], env_ids: list[int] | None, steps: int, *, chunk: bool,
-    ) -> list[Any]:
+    ) -> dict[str, Any]:
         """Commit only progress covered by this call, in session order."""
         counts, dones = step_status(result, self.num_envs)
         if result.get("env_ids") and result["env_ids"] != list(range(self.num_envs)):
@@ -237,34 +251,36 @@ class Episode:
                 if ran or counts[i] != previous[i] or dones[i] != done:
                     raise invalid_provider_result(f"provider advanced skipped slot {i}")
                 continue
-            # A shared clock can tick once even when a command was skipped.
-            if not chunk and not ran and counts[i] == previous[i] + 1:
-                continue
             # With auto-reset a counter can restart inside this call.
             if counts[i] != previous[i] + ran and not (self.config["auto_reset"] and counts[i] <= ran):
                 raise invalid_provider_result(f"step count disagrees with {key} for slot {i}")
+        out = {"step_counts": list(counts), "dones": list(dones), key: list(executed)}
+        if chunk:
+            cancelled = result.get("cancelled", False)
+            if type(cancelled) is not bool:
+                raise invalid_provider_result("cancelled must be a bool")
+            out["cancelled"] = cancelled
+        info = result.get("info", [])
+        if not isinstance(info, list):
+            raise invalid_provider_result("action info must be a list of diagnostics")
+        if info:
+            out["info"] = [self._diagnostic(item, previous, executed) for item in info]
         self.update(result)
-        return list(executed)
+        return out
 
-    def take_action(
-        self, result: Mapping[str, Any], *, env_ids: list[int] | None = None
-    ) -> TakeActionResult:
-        executed = self._record_steps(result, env_ids, 1, chunk=False)
-        return TakeActionResult(
-            step_counts=list(result["step_counts"]), dones=list(result["dones"]), executed=executed
-        )
-
-    def take_action_chunk(
-        self, result: Mapping[str, Any], *, steps: int, env_ids: list[int] | None = None,
-    ) -> TakeActionChunkResult:
-        cancelled = result.get("cancelled", False) if isinstance(result, Mapping) else None
-        if type(cancelled) is not bool:
-            raise invalid_provider_result("cancelled must be a bool")
-        executed = self._record_steps(result, env_ids, steps, chunk=True)
-        return TakeActionChunkResult(
-            step_counts=list(result["step_counts"]), dones=list(result["dones"]),
-            executed_steps=executed, cancelled=cancelled,
-        )
+    def _diagnostic(self, item: Diagnostic, previous: list[int], executed: list[int]) -> Diagnostic:
+        if (not isinstance(item, Mapping) or not isinstance(item.get("code"), str) or item["code"] not in ERROR_CLASSIFICATION
+                or not isinstance(item.get("message"), str) or not isinstance(item.get("details"), dict)):
+            raise invalid_provider_result("diagnostic requires a known code, message and details")
+        details = item["details"]
+        if item["code"] == ErrorCode.TARGET_NOT_APPLIED:
+            slot, step, parts = details.get("env_id"), details.get("step"), details.get("parts")
+            if (type(slot) is not int or not 0 <= slot < self.num_envs or type(step) is not int
+                    or not previous[slot] < step <= previous[slot] + executed[slot]
+                    or not isinstance(parts, list) or not parts or not all(isinstance(p, str) for p in parts)
+                    or not isinstance(details.get("reason"), str)):
+                raise invalid_provider_result(f"invalid TargetNotApplied at env_id={slot!r}, step={step!r}")
+        return Diagnostic(code=ErrorCode(item["code"]).value, message=item["message"], details=clone_data(details))
 
     def update(self, result: Mapping[str, Any]) -> None:
         frames = result.get("observations")
@@ -428,6 +444,8 @@ class SessionState:
         self.current = Episode(
             self.config["session_id"], str(batch_id), uuid4().hex, self.config, num_envs, current
         )
+        if partial and previous is not None:
+            self.current.unavailable = previous.unavailable.difference(ids)
         return ResetResult(
             episode_id=self.current.generation,
             is_partial=partial,

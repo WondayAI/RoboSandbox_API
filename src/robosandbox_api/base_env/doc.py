@@ -20,10 +20,12 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
     ("get_obs", "get_obs(*, env_ids=None)", None,
      "read `observations`, `step_counts` and `dones` in requested ID order without advancing"),
     ("take_action", "take_action(actions, env_ids=None)", None,
-     "apply one action per ID and return `step_counts`, `dones` and `executed` for all slots in session order"),
+     "apply one action per ID and return `step_counts`, `dones` and `executed` for all slots in session order, plus optional `info` diagnostics"),
     ("take_action_chunk", "take_action_chunk(action_chunks, env_ids=None)",
      "supports_action_chunk", "run one action sequence per ID and report `executed_steps`, "
-     "`step_counts`, `dones` and one `cancelled` flag for all slots in session order"),
+     "`step_counts`, `dones` and one `cancelled` flag for all slots in session order, plus optional `info` diagnostics"),
+    ("recover_action", "recover_action(request_id)", None,
+     "query an outstanding RPC action on this link without executing it again"),
     ("cancel_chunk", "cancel_chunk(*, env_ids=None)", "supports_cancel_chunk",
      "request a stop for selected slots at the next chunk step boundary"),
     ("get_doc", "get_doc()", None,
@@ -43,9 +45,9 @@ OPERATIONS: tuple[tuple[str, str, str | None, str], ...] = (
     ("abort", "abort(*, reason='')", None, "end the batch without a score"),
     ("close_session", "close_session(session_id=None)", None, "release the slots"),
 )
-ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS)
+ENV_OPERATIONS = tuple(name for name, *_ in OPERATIONS if name != "recover_action")
 LINK_OPERATIONS = (
-    "get_obs", "take_action", "take_action_chunk", "cancel_chunk", "get_doc",
+    "get_obs", "take_action", "take_action_chunk", "recover_action", "cancel_chunk", "get_doc",
     "get_meta_info", "get_robot_description",
 )
 

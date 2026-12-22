@@ -21,6 +21,7 @@ class Local:
     def __init__(self, env, sensors):
         state = env._session
         gateway = SessionGateway(state, state.require(), sensors)
+        self._pending: set[str] = set()
         self.key = uuid4().hex
         _bindings[self.key] = (weakref.ref(env), gateway)
         weakref.finalize(self, _bindings.pop, self.key, None)
@@ -50,6 +51,11 @@ class Local:
         env, gate = self._binding()
         if isinstance(payload.get("env_ids"), list):
             payload["env_ids"] = tuple(payload["env_ids"])
+        if method == "recover_action":
+            gate.check()
+            if payload["request_id"] not in self._pending:
+                raise SandboxError(ErrorCode.INVALID_FRAME, "unknown action request")
+            return gate, env.recover_action, payload
         gate.authorize(method, env_ids=payload.get("env_ids"))
         return (
             gate,
@@ -57,14 +63,24 @@ class Local:
             dict(payload, session_id=gate.session_id, batch_id=gate.batch_id),
         )
 
+    def _public_error(self, gate, exc):
+        public = gate.error(exc)
+        if request_id := exc.pending_action_id:
+            self._pending.add(request_id)
+            public.details["request_id"] = request_id
+        return public
+
     def call(self, method, payload):
         gate, fn, params = self._prepare(method, payload)
         token = expected_episode.set(gate.generation)
         try:
             ids = params.get("env_ids") if method == "get_obs" else None
-            return gate.project(fn(**params), env_ids=ids)
+            result = fn(**params)
+            if method == "recover_action":
+                self._pending.discard(params["request_id"])
+            return gate.project(result, env_ids=ids)
         except SandboxError as exc:
-            raise SandboxError(exc.code, "operation failed") from None
+            raise self._public_error(gate, exc) from None
         finally:
             expected_episode.reset(token)
 
@@ -106,9 +122,12 @@ class Local:
                 lambda raw: on_result(gate.project(raw, env_ids=ids))
             )
         try:
-            return gate.project(await fn(**params), env_ids=ids)
+            result = await fn(**params)
+            if method == "recover_action":
+                self._pending.discard(params["request_id"])
+            return gate.project(result, env_ids=ids)
         except SandboxError as exc:
-            raise SandboxError(exc.code, "operation failed") from None
+            raise self._public_error(gate, exc) from None
         finally:
             if late_token is not None:
                 late_action_result.reset(late_token)

@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict
 import numpy as np
 
 from ..data_format.types import EpisodeMetadata, Observation
+from .errors import Diagnostic
 from .observations import SensorConfig
 
 ImageEncoding = Literal["raw", "jpeg"]
@@ -130,13 +131,17 @@ class ResetResult(TypedDict):
     seeds: list[int]
 
 
-class TakeActionResult(TypedDict):
+class _ActionFeedback(TypedDict, total=False):
+    info: list[Diagnostic]
+
+
+class TakeActionResult(_ActionFeedback):
     step_counts: list[int]
     dones: list[bool]
     executed: list[bool]
 
 
-class TakeActionChunkResult(TypedDict):
+class TakeActionChunkResult(_ActionFeedback):
     step_counts: list[int]
     dones: list[bool]
     executed_steps: list[int]

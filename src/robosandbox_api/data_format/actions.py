@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from ..base_env.errors import ErrorCode, SandboxError
+from ..base_env.errors import ErrorCode, RequestRejected
 from .specs import field_shape, field_size, spec_paths
 from .types import Action, ActionSpec
 from .vocabulary import ACTION_MODES, POSE_DIM, POSE_FIELDS, is_action_field, part_kind
@@ -231,18 +231,21 @@ def hold_action(
     return action
 
 
-def _invalid(message: str) -> SandboxError:
-    return SandboxError(ErrorCode.INVALID_ACTION, message)
+def _invalid(message: str) -> RequestRejected:
+    return RequestRejected(ErrorCode.INVALID_ACTION, message)
 
 
 def _values(path: str, value: Any, field: Mapping[str, Any]) -> np.ndarray:
     try:
         array = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise _invalid(f"action/{path} must be numeric: {exc}") from None
+        raise _invalid(f"action/{path} must be numeric: {exc}") from exc
     shape = field_shape(field)
     if array.size != field_size(field):
-        raise _invalid(f"action/{path} expects shape {shape}, got {list(array.shape)}")
+        raise RequestRejected(
+            ErrorCode.INVALID_ACTION, f"action/{path} expects shape {shape}, got {list(array.shape)}",
+            details={"path": path, "expected_shape": list(shape), "actual_shape": list(array.shape)},
+        )
     if not np.isfinite(array).all():
         raise _invalid(f"action/{path} contains NaN or Inf")
     return array.reshape(shape)

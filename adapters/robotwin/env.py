@@ -42,6 +42,7 @@ from robosandbox_api import (
     PROTOCOL_VERSION,
     ErrorCode,
     RobotDescription,
+    RequestRejected,
     SandboxError,
     TaskSpec,
     check_action,
@@ -125,7 +126,7 @@ def action_to_robotwin_flat(
     left_field = next(iter(checked["left_arm"]))
     right_field = next(iter(checked["right_arm"]))
     if left_field != right_field or left_field not in _NATIVE_MODES:
-        raise SandboxError(
+        raise RequestRejected(
             ErrorCode.INVALID_ACTION,
             "RoboTwin requires both arms to use the same control field (joint_state or ee_pose)",
         )
@@ -142,7 +143,7 @@ def action_to_robotwin_flat(
         ]
     )
     if np.any(np.abs(flat) > np.finfo(np.float32).max) or not np.isfinite(flat).all():
-        raise SandboxError(ErrorCode.INVALID_ACTION, "RoboTwin targets must fit finite float32 values")
+        raise RequestRejected(ErrorCode.INVALID_ACTION, "RoboTwin targets must fit finite float32 values")
     return flat.astype(np.float32), native_type
 
 
@@ -277,7 +278,6 @@ class RoboTwinEnv(BaseEnv):
         self._check_stop = check_stop or (lambda: None)
         self._retry_seed: int | None = None
         self._pre_action_errors = 0
-        self._rollout_failed = False
         self._seed_attempts = 0
         self._next_seed = 0
 
@@ -660,7 +660,6 @@ class RoboTwinEnv(BaseEnv):
         self._next_seed = 0
         self._retry_seed = None
         self._pre_action_errors = 0
-        self._rollout_failed = False
         self._scene_initialized = False
         self._actual_seed = None
         self._native_env = self._instantiate_native(task_name)
@@ -813,19 +812,20 @@ class RoboTwinEnv(BaseEnv):
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "native RoboTwin env is not initialized")
         env_ids = params.get("env_ids")
         if env_ids is not None and list(env_ids) != [0]:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.UNSUPPORTED_OPERATION,
                 f"RoboTwin only supports full reset of slot [0], got env_ids={env_ids!r}",
             )
 
         seeds = params.get("seeds")
         seed = int(seeds[0]) if seeds else self._next_seed
+        if not 0 <= seed < 2**32:
+            raise RequestRejected(ErrorCode.INVALID_FRAME, f"Invalid RoboTwin seed {seed}")
         self._step_count = 0
         self._done = False
         self._success = False
         self._actual_seed = None
         self._retry_seed = None
-        self._rollout_failed = False
         self._base_pose = None
         with self._obs_lock:
             self._obs_snapshot = None
@@ -878,11 +878,11 @@ class RoboTwinEnv(BaseEnv):
         if self._native_env is None:
             raise SandboxError(ErrorCode.SESSION_NOT_FOUND, "native RoboTwin env is not initialized")
         if env_ids is not None and list(env_ids) != [0]:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.INVALID_ACTION, f"invalid env_ids {env_ids!r} for single-slot RoboTwin"
             )
         if not isinstance(actions, (list, tuple)) or len(actions) != 1:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.INVALID_ACTION,
                 f"RoboTwin expects a 1-element action list, got {type(actions).__name__}",
             )
@@ -902,7 +902,7 @@ class RoboTwinEnv(BaseEnv):
         return self._execute_action(flat_action, native_mode)
 
     def _execute_action(self, flat_action: np.ndarray, native_mode: str) -> dict[str, Any]:
-        if not self._scene_initialized and not self._rollout_failed:
+        if not self._scene_initialized:
             raise SandboxError(ErrorCode.STALE_EPISODE, "RoboTwin must reset before acting")
         self._check_stop()
         action_ns = time.time_ns()
@@ -918,15 +918,14 @@ class RoboTwinEnv(BaseEnv):
 
         self._check_stop()
         if obs is None:
-            # A terminal step needs no renderer read. If the simulator is
-            # unavailable, finish the public grant using the last valid frame.
+            # The terminal step needs no further renderer read.
             with self._obs_lock:
                 if self._obs_snapshot is None:
                     raise SandboxError(ErrorCode.STALE_EPISODE, "RoboTwin has no observation")
                 obs = self._obs_snapshot[0]
         self._step_count += 1
         at_limit = self._step_count >= self._max_steps
-        self._done = ((self._success or self._rollout_failed) and self._terminate_on_success) or at_limit
+        self._done = (self._success and self._terminate_on_success) or at_limit
 
         with self._obs_lock:
             self._obs_snapshot = (obs, self._step_count, self._done)
@@ -941,8 +940,6 @@ class RoboTwinEnv(BaseEnv):
         self, flat_action: np.ndarray, native_mode: str, action_ns: int
     ) -> dict[str, Any] | None:
         """Treat native rollout faults according to the number of completed motions."""
-        if self._rollout_failed:
-            return None
         acted = False
         try:
             succeeded = self._take_native_action(flat_action, native_mode)
@@ -968,14 +965,13 @@ class RoboTwinEnv(BaseEnv):
                     ErrorCode.SIMULATOR_CRASHED, "RoboTwin failed before completing the first action",
                     details={"retry_seed": True},
                 ) from exc
-            self._rollout_failed = True
-            self._pre_action_errors = 0
             self._close_failed_scene()
-            logging.getLogger(__name__).warning(
-                "Stopping native RoboTwin rollout for seed %s after %s actions: %s",
-                self._actual_seed, self._step_count + int(acted), exc,
-            )
-            return None
+            completed = self._step_count + int(acted)
+            raise SandboxError(
+                ErrorCode.SIMULATOR_CRASHED,
+                f"RoboTwin stopped after {completed} completed actions at seed={self._actual_seed}: {exc}",
+                details={"seed": self._actual_seed, "completed_steps": completed}, write_state="lost",
+            ) from exc
 
     def _observation(self, raw_obs: Mapping[str, Any], action_ns: int | None = None) -> dict[str, Any]:
         return robotwin_obs_to_v2(
@@ -1011,8 +1007,8 @@ class RoboTwinEnv(BaseEnv):
             self._check_stop()
             succeeded = succeeded or (self._native_evaluation and self._success) or bool(check_fn())
             if self._native_evaluation and succeeded:
-                # The native evaluator ends here. A fault during the rest of
-                # this hidden fixed-length motion cannot undo the verdict.
+                # Track whether a fault interrupted a winning substep before
+                # deciding if a fresh first-action attempt is appropriate.
                 self._success = True
             return False
 
@@ -1036,16 +1032,16 @@ class RoboTwinEnv(BaseEnv):
         env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         if env_ids is not None and list(env_ids) != [0]:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.INVALID_ACTION, f"invalid env_ids {env_ids!r} for single-slot RoboTwin"
             )
         if not isinstance(action_chunks, (list, tuple)) or len(action_chunks) != 1:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.INVALID_ACTION, "RoboTwin expects a 1-element action_chunks list"
             )
         seq = action_chunks[0]
         if not isinstance(seq, (list, tuple)) or not seq:
-            raise SandboxError(ErrorCode.INVALID_ACTION, "action chunk must be a non-empty list of actions")
+            raise RequestRejected(ErrorCode.INVALID_ACTION, "action chunk must be a non-empty list of actions")
         # The shared spec permits different control fields for each arm.
         # RoboTwin requires matching pairs, including later steps in a chunk.
         prepared = [] if self._done else [
@@ -1097,7 +1093,7 @@ class RoboTwinEnv(BaseEnv):
         env_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         if env_ids is not None and list(env_ids) != [0]:
-            raise SandboxError(
+            raise RequestRejected(
                 ErrorCode.INVALID_ACTION, f"invalid env_ids {env_ids!r} for single-slot RoboTwin"
             )
         if final_check and self._native_env is not None and not self._native_evaluation:

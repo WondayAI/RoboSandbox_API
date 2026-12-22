@@ -62,7 +62,7 @@ def test_provider_reset_failure_retires_the_old_episode_until_full_reset(failure
         env.reset()
         with link_session(env=env) as old:
             old.take_action([{}, {}])
-            with pytest.raises(RuntimeError if failure == "exception" else SandboxError):
+            with pytest.raises(SandboxError):
                 env.reset(env_ids=[1])
             for op in (old.get_obs, old.cancel_chunk, env.get_obs, env.score):
                 with pytest.raises(SandboxError) as err:
@@ -191,7 +191,7 @@ def test_bad_single_step_after_motion_invalidates_links_and_scoring(reply):
         env.create_session(tasks="align_blocks", max_steps=1)
         env.reset()
         with link_session(env=env) as link:
-            with pytest.raises(RuntimeError if reply is None else SandboxError):
+            with pytest.raises(SandboxError):
                 env.take_action([{}])
             assert env.step_call_count == 1
             for op in (link.get_obs, env.get_obs, env.score, env.finish):
@@ -215,7 +215,7 @@ def test_chunk_cannot_report_more_steps_than_requested_or_inconsistent_progress(
         env.reset()
         with pytest.raises(SandboxError) as err:
             env.take_action_chunk([[{}]])
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
         with pytest.raises(SandboxError) as stale:
             env.finish()
         assert stale.value.code is ErrorCode.STALE_EPISODE
@@ -241,6 +241,10 @@ def test_chunk_hook_receives_compact_commands_in_request_order():
 @pytest.mark.parametrize("failure", ["exception", "late_rejection", "bad_reply", "bad_counts", "bad_dones"])
 def test_chunk_failure_after_motion_cannot_leave_a_stale_snapshot(failure):
     class BrokenChunk(FakeRobotEnv):
+        def _on_get_obs(self, *args, **kwargs):
+            # The provider failed before publishing a new observation.
+            return self._session.require().snapshot
+
         def _on_take_action_chunk(self, session_id, action_chunks, *, batch_id=None, env_ids=None):
             self._on_take_action(session_id, [action_chunks[0][0]], batch_id=batch_id, env_ids=env_ids)
             if failure == "late_rejection":
@@ -256,7 +260,7 @@ def test_chunk_failure_after_motion_cannot_leave_a_stale_snapshot(failure):
     with BrokenChunk() as env:
         env.create_session(tasks="align_blocks")
         env.reset()
-        with pytest.raises(RuntimeError if failure == "exception" else SandboxError):
+        with pytest.raises(SandboxError):
             env.take_action_chunk([[{}, {}]])
         with pytest.raises(SandboxError) as err:
             env.get_obs()

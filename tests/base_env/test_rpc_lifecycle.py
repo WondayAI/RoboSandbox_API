@@ -73,7 +73,7 @@ async def test_unencodable_finish_returns_nonretryable_error_and_keeps_connectio
     async with _client(BadArtifacts()) as env:
         with pytest.raises(SandboxError) as err:
             await env.finish()
-        assert err.value.code is ErrorCode.INVALID_FRAME
+        assert err.value.code is ErrorCode.INVALID_PROVIDER_RESULT
         assert err.value.fault_owner == "sim"
         assert not err.value.retryable and not err.value.has_valid_reward
         assert not err.value.details and "private" not in err.value.message
@@ -278,7 +278,8 @@ async def test_delayed_cancel_cannot_signal_new_generation(method):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["take_action", "take_action_chunk"])
 @pytest.mark.parametrize("mode", ["cached", "evicted", "legacy"])
-async def test_dropped_action_reply_must_not_reexecute(method, mode):
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_dropped_action_reply_must_not_reexecute(method, mode, disconnect):
     class DropReply(RpcEnvServer):
         dropped = False
 
@@ -294,7 +295,9 @@ async def test_dropped_action_reply_must_not_reexecute(method, mode):
                 self.dropped = True
                 if mode != "cached":
                     await observer.health()  # Evict the only cached reply.
-                await ws.close()
+                if disconnect:
+                    await ws.close()
+                return None
             return reply
 
     backend = FakeRobotEnv()
@@ -304,20 +307,69 @@ async def test_dropped_action_reply_must_not_reexecute(method, mode):
         async with connect_rpc_async(server.url) as env, connect_rpc_async(server.url) as observer:
             await env.create_session(tasks="align_blocks", max_steps=4)
             await env.reset()
+            env.config.request_timeout_s = 0.15
             op = getattr(env, method)([{}] if method == "take_action" else [[{}]])
             if mode == "cached":
                 assert (await op)["step_counts"] == [1]
-            elif mode == "legacy":
-                with pytest.raises(ConnectionError):
-                    await op
             else:
-                with pytest.raises(SandboxError) as stale:
+                with pytest.raises(SandboxError) as lost:
                     await op
-                assert stale.value.code == ErrorCode.STALE_EPISODE and not stale.value.retryable
+                assert lost.value.code == ErrorCode.CONNECTION_LOST
+                assert lost.value.write_state == "pending"
+                with pytest.raises(SandboxError) as blocked:
+                    await env.take_action([{}])
+                assert blocked.value.code == ErrorCode.SLOT_BUSY
             assert backend.step_call_count == 1
             assert (await env.get_obs())["step_counts"] == [1]
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_timeout_lookup_preserves_partial_chunk_error(monkeypatch):
+    class InterruptedChunk(FakeRobotEnv):
+        def _on_take_action_chunk(self, session_id, action_chunks, **kwargs):
+            result = super()._on_take_action_chunk(session_id, [action_chunks[0][:2]], **kwargs)
+            self._session.require().update(result)
+            raise SandboxError(ErrorCode.INVALID_ACTION, "step rejected",
+                               details={"executed_steps": result["executed_steps"]})
+
+    dispatch = RpcEnvServer._handle_decoded_frame
+
+    async def drop_first_reply(server, frame, ws):
+        reply = await dispatch(server, frame, ws)
+        if frame.message_type != MessageType.TAKE_ACTION_CHUNK or frame.replay_only:
+            return reply
+
+    monkeypatch.setattr(RpcEnvServer, "_handle_decoded_frame", drop_first_reply)
+    async with _client(InterruptedChunk()) as env:
+        env.config.request_timeout_s = 0.15
+        with pytest.raises(SandboxError) as error:
+            await env.take_action_chunk([[{}, {}, {}]])
+        assert error.value.code == ErrorCode.INVALID_ACTION
+        assert error.value.details == {"executed_steps": [2]}
+        assert (await env.take_action([{}]))["step_counts"] == [3]
+
+
+@pytest.mark.asyncio
+async def test_timeout_lookup_cannot_return_steps_from_a_previous_episode(monkeypatch):
+    async with _client(FakeRobotEnv()) as env:
+        dispatch = RpcEnvServer._handle_decoded_frame
+
+        async def reset_during_lookup(server, frame, ws):
+            reply = await dispatch(server, frame, ws)
+            if frame.message_type == MessageType.TAKE_ACTION:
+                if not frame.replay_only:
+                    return None
+                await env.reset()
+            return reply
+
+        monkeypatch.setattr(RpcEnvServer, "_handle_decoded_frame", reset_during_lookup)
+        env.config.request_timeout_s = 0.15
+        with pytest.raises(SandboxError) as stale:
+            await env.take_action([{}])
+        assert stale.value.code == ErrorCode.STALE_EPISODE
+        assert (await env.get_obs())["step_counts"] == [0]
 
 
 @pytest.mark.asyncio
@@ -504,7 +556,7 @@ async def test_reconnect_keeps_episode_identity_across_partial_reset():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["take_action", "take_action_chunk"])
-async def test_client_timeout_after_motion_is_not_retryable(method, monkeypatch):
+async def test_client_timeout_after_motion_recovers_only_the_original_request(method, monkeypatch):
     backend = FakeRobotEnv()
     async with _client(backend) as env:
         dispatch = RpcEnvServer._handle_decoded_frame
@@ -523,7 +575,9 @@ async def test_client_timeout_after_motion_is_not_retryable(method, monkeypatch)
                 await getattr(env, method)([{}] if method == "take_action" else [[{}]])
         finally:
             release.set()
-        assert error.value.code == ErrorCode.TIMEOUT and not error.value.retryable
+        assert error.value.code == ErrorCode.TIMEOUT and error.value.write_state == "pending"
+        recovered = await env.recover_action(error.value.details["request_id"])
+        assert recovered["step_counts"] == [1]
         assert backend.step_call_count == 1
         assert (await env.get_obs())["step_counts"] == [1]
 

@@ -315,7 +315,9 @@ async def test_policy_exception_is_not_retried(asynchronous):
         assert "policy failed" in result.error
         assert stats.policy_failures == stats.dropped_invalid_reward == 1
         assert stats.sim_retries == stats.infra_retries == 0
-        await assert_released(pool)
+        assert stats.retained_episodes == 1
+        async with pool.lease() as slot:
+            assert (await slot.client.take_action([{}]))["step_counts"] == [1]
         assert (await rollout(pool, max_steps=1)).ok
 
 
@@ -506,7 +508,7 @@ async def test_pool_default_action_checks_joint_order_only_when_used():
         assert res2.ok and res2.has_valid_reward and res2.steps == 1
 
 
-async def test_pool_fails_over_after_server_action_timeout():
+async def test_pool_preserves_pending_action_without_restarting_rollout():
     unblock = threading.Event()
 
     class HangingPod(FakeRobotEnv):
@@ -526,8 +528,10 @@ async def test_pool_fails_over_after_server_action_timeout():
                 res = await pool.run_rollout(
                     episode_idx=0, task_name="align_blocks", max_steps=1, max_attempts=2, stats=stats
                 )
-                assert res.ok and res.has_valid_reward and res.pod_url == s1.url
-                assert stats.sim_retries == 1
+                assert not res.ok and not res.has_valid_reward and res.pod_url == s0.url
+                assert res.write_state == "pending" and res.request_id
+                assert stats.pending == stats.retained_episodes == 1
+                assert stats.sim_retries == stats.dropped_invalid_reward == b1.step_call_count == 0
             finally:
                 # Unblock the hung Pod before pool.close() cleans up its pending session.
                 unblock.set()

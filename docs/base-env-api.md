@@ -422,15 +422,14 @@ obs = env.get_obs()["observations"][0]
 | --- | --- | --- |
 | `step_counts` | `list[int]` | Cumulative control steps since each slot's latest reset. |
 | `dones` | `list[bool]` | Whether the slot has stopped after this call. |
-| `executed` | `list[bool]` | Whether the slot ran its action on this call, including a hold command. |
+| `executed` | `list[bool]` | Whether the control step advanced, including a hold command. |
+| `info` | optional `list[Diagnostic]` | Local issues such as `TargetNotApplied`. Each entry has `code`, `message` and `details`. |
 
 An action that ends the episode has `executed=True` and `done=True`. A previously stopped slot skipped by the adapter has `executed=False` and `done=True`. Invalid actions can raise `SandboxError`. Read fresh frames with `get_obs()` and episode scores with `score()` or `finish()`.
 
 The [Provider hook](provider-guide.md#reset-and-take-action) can supply frames for the internal snapshot. Validate each selected active slot's action with `check_action` and your bounds before moving any robot. With `env_ids`, callers can omit finished slots. With a full batch, follow the adapter's rules for placeholders such as `None`.
 
-Local examiners can read `BaseEnv.control_status()` for the last confirmed `step_counts` and `dones` without copying camera frames. An action failure that leaves motion uncertain invalidates the episode. Abort it or perform a full reset.
-
-After a disconnect the RPC client can retrieve a cached or pending action result from a compatible server. If the result is unavailable, the call fails. Repeating the command manually may move the robot twice.
+Local examiners can read `BaseEnv.control_status()` for the last confirmed `step_counts` and `dones` without copying camera frames. A step can advance even when a part failed to reach its target. Inspect `info` for the affected slot, step and parts. See [Errors](#errors) for recovery after a failed call.
 
 ### `take_action_chunk()`
 
@@ -445,9 +444,9 @@ _on_take_action_chunk(session_id: str, action_chunks: Any, *,
 
 Requires an active batch. Check `supports_action_chunk`. The default hook raises `UNSUPPORTED_OPERATION`. Pass one list of `K >= 1` actions per selected slot, ordered by [slot then time](#slot-order). For a single slot use `env.take_action_chunk([[a, b, c]])`. A provider supporting subsets receives the same selection for the whole chunk. Use repeated `take_action` calls to change the selection between steps.
 
-Validate every command before moving. If a failed hook may have executed a prefix, the SDK retires the episode to prevent further actions against a stale snapshot. The owner can recover with a full reset.
+Validate the entire chunk before moving. If the hook stops with known progress, return the actual prefix length and its diagnostics. A completed prefix must never be sent twice.
 
-All four fields are required. The lists follow session slot order.
+The four progress fields are required. The progress lists follow session slot order.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -455,6 +454,7 @@ All four fields are required. The lists follow session slot order.
 | `dones` | `list[bool]` | Whether each slot has stopped after this call. |
 | `executed_steps` | `list[int]` | Actions each slot ran during this call. A slot that was already done runs zero actions. |
 | `cancelled` | `bool` | `True` if a cancellation request stopped the chunk. Finishing early on its own leaves this `False`. |
+| `info` | optional `list[Diagnostic]` | All reported issues across the executed prefix, with actual slot IDs and cumulative one-based control steps. |
 
 Read current frames with `get_obs()`. The Provider hook can supply the last frames for the internal snapshot. If the hook omits `cancelled`, `BaseEnv` supplies `False`.
 
@@ -667,10 +667,15 @@ Catch `SandboxError` and inspect `exc.code` (an `ErrorCode`), `exc.message` and 
 | `INVALID_ACTION` | Invalid slot IDs, wrong action count, missing field, flat vector, bad shape or invalid value | Match each action to its slot ID and that slot's `action_spec`. |
 | `UNSUPPORTED_OPERATION` | Missing a required running slot, unsupported RPC selection, unavailable sensor, reward mode or optional hook | Check `capabilities()`, [RPC compatibility](#take_action) and the Provider's supported combinations. |
 
-For training, inspect `fault_owner`, `retryable` and `has_valid_reward` before using a failed rollout. See [error definitions](../src/robosandbox_api/base_env/errors.py) and [parallel rollouts](../demos/consumer/rl/parallel_rollouts.py).
+Use `exc.source` to locate the reporting layer. `exc.write_state` describes the effect of a write.
 
-- **Timeouts & cancellation**: Dispatched `take_action` / `take_action_chunk` calls that hit `TIMEOUT` or `ENV_TIMEOUT` report `retryable=False` because the robot may already have moved; pre-dispatch timeouts (`sim_lock` or `hung_operation`) remain `retryable=True`. Cancelling an async action before it starts prevents execution (0 steps); cancelling an already-transmitted action preserves late replies on `AsyncSessionLink`.
-- **`AsyncPodPool`**: Rejects duplicate Pod URLs at construction, reuses a single-slot session only when `(task_name, env_cfg_type, image_encoding, max_steps)` matches, fails over across Pods on retryable/timeout faults, and requires a confirmed terminal step with matching final counts for a valid reward. Closing the pool wakes waiting borrowers, stops new leases, and retries pending session releases.
+- `unchanged` means the call was rejected before mutation, including `QUEUE_TIMEOUT`. Correct the request or wait for capacity.
+- `pending` means the action may still commit. The RPC client automatically queries the original request once after a timeout or disconnect. If a request ID is available, call `env.recover_action(exc.details["request_id"])` on the same RPC client. The query never dispatches another action. A missing reply can leave the episode paused until explicit cleanup.
+- `lost` requires explicit cleanup or reset of the affected slots. A failed read alone leaves the episode active.
+
+An omitted `write_state` gives no guarantee that an action had zero effect. A provider can commit part of a chunk and then raise `INVALID_ACTION`. Check confirmed progress before continuing.
+
+For training, `fault_owner`, `retryable` and `has_valid_reward` describe the rollout. `AsyncPodPool` retains a usable episode after a rejected action and reports pending writes without starting a replacement rollout. A diagnostic on a valid result preserves reward eligibility. A terminal `sim_crash` invalidates it. See [error handling](error-handling.md) and [error definitions](../src/robosandbox_api/base_env/errors.py).
 
 ## Robot Data Format v2.0
 

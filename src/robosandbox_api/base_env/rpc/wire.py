@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import sys
 from collections.abc import Mapping
@@ -307,11 +308,9 @@ def decode_frame(raw: bytes | bytearray | memoryview) -> RpcFrame:
     return RpcFrame.from_wire_dict(decoded)
 
 
-def parse_error_code(raw_code: Any) -> ErrorCode:
-    try:
-        return ErrorCode(str(raw_code))
-    except ValueError:
-        return ErrorCode.INTERNAL
+def payload_digest(payload: Mapping[str, Any]) -> bytes:
+    """Bind a replay to the original content without retaining action arrays."""
+    return hashlib.sha256(msgpack.packb(payload, default=_encode_value, use_bin_type=True)).digest()
 
 
 __all__ = [
@@ -322,6 +321,6 @@ __all__ = [
     "decode_frame",
     "encode_frame",
     "normalize_keepalive",
-    "parse_error_code",
+    "payload_digest",
     "utc_now_iso",
 ]
