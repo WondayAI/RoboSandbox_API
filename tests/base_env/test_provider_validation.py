@@ -111,12 +111,11 @@ async def test_rpc_link_and_server_validate_slots_and_score_vectors():
                 await env.reset()
                 async with await link_session_async(auth=await issue_token_async(env)) as link:
                     _assert_validated_slots(link)
-                # Simulate an RPC backend bypassing BaseEnv's normalization.
-                with patch.object(backend, "score", return_value={"scores": [1, 0], "dones": [0, 1]}):
+                with patch.object(backend, "_on_score", return_value={"scores": [1, 0], "dones": [0, 1]}):
                     with pytest.raises(SandboxError) as err:
                         await env.score()
                     assert err.value.code is ErrorCode.INVALID_FRAME
-                with patch.object(backend, "finish", return_value={"scores": [1.0]}):
+                with patch.object(backend, "_on_finish", return_value={"scores": [1.0]}):
                     with pytest.raises(SandboxError) as err:
                         await env.finish()
                     assert err.value.code is ErrorCode.INVALID_FRAME

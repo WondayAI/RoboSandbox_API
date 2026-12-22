@@ -203,7 +203,7 @@ For policies that choose a model by task and robot, include `bench_name` and the
 
 Return `num_envs`, one `TaskSpec` per slot in `task_specs` and each slot's effective limit in `max_steps_per_env`. `BaseEnv` fills in `sensors`, `auto_reset` and `terminate_on_success` from the request unless the hook reports different settings. It builds the [seven-field public result](base-env-api.md#create_session) and discards extra top-level keys.
 
-Low-level RPC handlers should explicitly report `terminate_on_success` and the captured `sensors`. To preserve session access restrictions, a missing early-stop flag defaults to `True` and missing sensor settings default to disabled. RPC encodes `sensors` as a dictionary of booleans and the Python client returns a `SensorConfig` instance.
+RPC encodes `sensors` as a dictionary of booleans and the Python client returns a `SensorConfig` instance.
 
 If you allocate resources per session, handle replacement too. With `force=True`, `BaseEnv` can call `_on_create_session` again without calling `_on_close_session` first.
 
@@ -269,6 +269,14 @@ All nine hooks have defaults. Add a hook when your simulator needs the correspon
 1. Run one successful attempt and one failed attempt with `open_source(YourEnv)`. Check the first observation, final score and success flag for each.
 2. Call `reset()` again in the same session. Check that the previous score and step count are gone. Send an invalid action, such as a flat vector or a missing field, and verify that your adapter raises `SandboxError` with `ErrorCode.INVALID_ACTION` before changing the simulator state. Read `env.get_doc()` to check what consumers will see.
 3. When local calls work, pass an instance of your class to [`serve()`](../demos/provider/serve.py) to [accept RPC clients](../demos/README.md#local-rpc-walkthrough).
+
+### Serve independent sessions over RPC
+
+`serve(YourEnv())` exposes one `BaseEnv` instance. It can host one active session with multiple slots. Use this form when the simulator requires exclusive access to the process or a local examiner also controls the environment.
+
+`serve(YourEnv)` takes a zero-argument factory. Each new session gets an independent `BaseEnv` instance. Use this form only when several instances can coexist in the process. `RpcEnvServer` routes requests by `session_id` and closes each instance when its session is released or the server stops. A forced replacement reuses the targeted instance. Let `BaseEnv` generate session IDs or return IDs unique among live sessions.
+
+Both forms serialize simulator mutations on one thread. Independent sessions share that thread and its timeout watchdog. Use separate processes for parallel simulation or fault isolation.
 
 ---
 

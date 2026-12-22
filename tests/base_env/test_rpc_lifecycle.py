@@ -12,8 +12,12 @@ import pytest
 
 from robosandbox_api import ErrorCode, SandboxError, connect_rpc, connect_rpc_async
 from robosandbox_api.access import issue_token_async
-from robosandbox_api.base_env.rpc import MainThreadDispatcher, MessageType, RpcEnvServer, ServerConfig
-from robosandbox_api.base_env.rpc.server import SimEnvHandler
+from robosandbox_api.base_env.rpc import (
+    MainThreadDispatcher,
+    MessageType,
+    RpcEnvServer,
+    ServerConfig,
+)
 from tests.fake_env import FakeRobotEnv
 
 
@@ -88,49 +92,39 @@ async def test_rpc_does_not_coerce_invalid_slot_ids(method):
         assert (await env.get_obs(env_ids=(0, 0)))["step_counts"] == [0, 0]
 
 
-def _handler():
-    handler = Mock(spec=SimEnvHandler)
-    handler.create_session.return_value = {
-        "session_id": "session",
-        "num_envs": 1,
-        "task_specs": [{"task_name": "align_blocks"}],
-        "max_steps_per_env": [10],
-    }
-    handler.reset.return_value = {
-        "batch_id": "reused",
-        "observations": [{"time": {"sim_step": 0}}],
-    }
-    handler.cancel_chunk = Mock(return_value={"ok": True})
-    handler.abort.return_value = {"ok": True}
-    return handler
+class ReusedIDs(FakeRobotEnv):
+    def _on_create_session(self, params):
+        return {**super()._on_create_session(params), "session_id": "session"}
+
+    def _on_reset(self, sid, params):
+        return {**super()._on_reset(sid, params), "batch_id": "reused"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", [MessageType.RESET, MessageType.CANCEL_CHUNK])
-async def test_raw_invalid_slot_rejected_before_calling_low_level_handler(method):
-    handler = _handler()
-    async with _client(handler) as env:
+async def test_raw_invalid_slot_preserves_episode(method):
+    backend = ReusedIDs()
+    async with _client(backend) as env:
         with pytest.raises(SandboxError) as err:
             await env._request(method, {"env_ids": [1]}, session_id=env.session_id)
         assert err.value.code is ErrorCode.INVALID_FRAME
-        handler.reset.assert_called_once()
-        handler.cancel_chunk.assert_not_called()
+        assert not backend.is_cancel_requested()
         assert (await env.get_obs())["step_counts"] == [0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["reset", "force"])
-async def test_low_level_failed_replacement_retires_previous_snapshot(operation):
-    handler = _handler()
-    async with _client(handler) as env:
+async def test_rpc_failed_replacement_retires_previous_snapshot(operation):
+    backend = ReusedIDs()
+    async with _client(backend) as env:
         sid = env.session_id
         failure = SandboxError(ErrorCode.RESET_FAILED, "provider changed state then failed")
         with pytest.raises(SandboxError) as err:
             if operation == "reset":
-                handler.reset.side_effect = failure
+                backend._on_reset = Mock(side_effect=failure)
                 await env.reset()
             else:
-                handler.create_session.side_effect = failure
+                backend._on_create_session = Mock(side_effect=failure)
                 await env.create_session(tasks="align_blocks", force=True)
         assert err.value.code is ErrorCode.RESET_FAILED
         assert env.batch_id is env._session.current is None
@@ -142,25 +136,29 @@ async def test_low_level_failed_replacement_retires_previous_snapshot(operation)
 
 @pytest.mark.asyncio
 async def test_abort_does_not_end_replacement_episode_with_reused_batch_id():
-    handler = _handler()
-    async with _client(handler) as env:
-        async def cancel_then_reset(*args, **kwargs):
-            await env.reset()
+    backend = ReusedIDs()
+    async with _client(backend) as env:
+        loop = asyncio.get_running_loop()
+
+        def cancel_then_reset(**kwargs):
+            asyncio.run_coroutine_threadsafe(env.reset(), loop).result(timeout=2)
             return {"ok": True}
 
-        handler.cancel_chunk = cancel_then_reset
+        backend.cancel_chunk = cancel_then_reset
+        backend._on_abort = Mock()
         with pytest.raises(SandboxError) as err:
             await env.abort()
         assert err.value.code is ErrorCode.STALE_EPISODE
-        handler.abort.assert_not_called()
+        backend._on_abort.assert_not_called()
         assert (await env.get_obs())["step_counts"] == [0]
 
 
 @pytest.mark.parametrize("failure", ["stop", "timeout"])
 def test_main_thread_server_propagates_shutdown_failures(monkeypatch, failure):
-    handler = _handler()
+    backend = ReusedIDs()
     dispatcher = MainThreadDispatcher()
-    server = RpcEnvServer(handler, ServerConfig(port=0), dispatcher=dispatcher)
+    backend.close = Mock(wraps=backend.close)
+    server = RpcEnvServer(backend, ServerConfig(port=0), dispatcher=dispatcher)
     # Ensure the IO thread has started before asking it to stop.
     monkeypatch.setattr(dispatcher, "run_forever", server.request_stop)
     if failure == "stop":
@@ -184,7 +182,7 @@ def test_main_thread_server_propagates_shutdown_failures(monkeypatch, failure):
         expected = TimeoutError
     with pytest.raises(expected):
         server.serve_forever_main_thread(install_signal_handlers=False)
-    handler.shutdown.assert_called_once()
+    backend.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -202,10 +200,10 @@ async def test_session_link_validates_initial_and_live_reads_consistently():
 
 
 @pytest.mark.asyncio
-async def test_low_level_chunk_failure_retires_cached_snapshot():
-    handler = _handler()
-    handler.take_action_chunk.side_effect = SandboxError(ErrorCode.INTERNAL, "failed at step 2")
-    async with _client(handler) as env:
+async def test_rpc_chunk_failure_retires_cached_snapshot():
+    backend = ReusedIDs()
+    backend._on_take_action_chunk = Mock(side_effect=SandboxError(ErrorCode.INTERNAL, "failed at step 2"))
+    async with _client(backend) as env:
         with pytest.raises(SandboxError) as failure:
             await env.take_action_chunk([[{}, {}]])
         assert failure.value.code is ErrorCode.INTERNAL
@@ -370,9 +368,9 @@ async def test_lost_partial_reset_requires_full_reset_before_further_control(can
 
 @pytest.mark.asyncio
 async def test_unconfirmed_close_can_be_retried():
-    handler = _handler()
-    handler.close_session.side_effect = [{"ok": False}, {"ok": True}]
-    async with _client(handler) as env:
+    backend = ReusedIDs()
+    backend._on_close_session = Mock(side_effect=[{"ok": False}, {"ok": True}])
+    async with _client(backend) as env:
         assert not (await env.close_session())["ok"]
         assert (await env.get_obs())["step_counts"] == [0]
         assert (await env.close_session())["ok"]
@@ -421,10 +419,8 @@ async def test_late_reset_after_watchdog_timeout_cannot_grant_control(partial):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["finish", "abort", "close_session"])
 async def test_delayed_terminal_reply_cannot_clear_new_reset_with_reused_id(method, monkeypatch):
-    handler = _handler()
-    handler.finish.return_value = {"scores": [0.0]}
-    handler.close_session.return_value = {"ok": True}
-    async with _client(handler) as env:
+    backend = ReusedIDs()
+    async with _client(backend) as env:
         dispatch = RpcEnvServer._handle_decoded_frame
 
         async def delay(server, frame, ws):
@@ -453,8 +449,9 @@ async def test_queued_reset_cannot_target_replacement_with_same_session_id(monke
             await release.wait()
         return reply
 
-    handler = _handler()
-    async with _client(handler) as env:
+    backend = ReusedIDs()
+    backend._on_reset = Mock(wraps=backend._on_reset)
+    async with _client(backend) as env:
         monkeypatch.setattr(RpcEnvServer, "_handle_decoded_frame", delay)
         first = asyncio.create_task(env.reset())
         await asyncio.wait_for(committed.wait(), 1)
@@ -467,7 +464,7 @@ async def test_queued_reset_cannot_target_replacement_with_same_session_id(monke
         results = await asyncio.gather(first, queued, return_exceptions=True)
         assert all(isinstance(e, SandboxError) and e.code == ErrorCode.STALE_EPISODE for e in results)
         assert env.batch_id is None
-        assert handler.reset.call_count == 2  # Initial reset and the old in-flight reset.
+        assert backend._on_reset.call_count == 2  # Initial reset and the old in-flight reset.
         await env.reset()
         assert (await env.get_obs())["step_counts"] == [0]
 

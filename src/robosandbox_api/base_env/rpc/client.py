@@ -577,7 +577,8 @@ class AsyncRpcEnv:
         return dict((await self._request(MessageType.HEALTH)).payload)  # type: ignore[return-value]
 
     async def capabilities(self) -> Capabilities:
-        return dict((await self._request(MessageType.CAPABILITIES)).payload)  # type: ignore[return-value]
+        reply = await self._request(MessageType.CAPABILITIES, session_id=self.session_id)
+        return dict(reply.payload)  # type: ignore[return-value]
 
     async def get_doc(self) -> str:
         reply = await self._request(MessageType.GET_DOC, {}, session_id=self.session_id)

@@ -3,13 +3,11 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from unittest.mock import Mock
 
 import pytest
 
 from robosandbox_api import ErrorCode, SandboxError, connect_rpc_async
 from robosandbox_api.base_env.rpc import RpcEnvServer, ServerConfig
-from robosandbox_api.base_env.rpc.server import SimEnvHandler
 from tests.fake_env import FakeRobotEnv
 
 
@@ -76,36 +74,16 @@ def test_old_abort_cannot_clean_up_failed_successor_reusing_batch_id():
         assert env.aborted == ["reused"]
 
 
-@pytest.mark.parametrize("variant", ["source", "signal_after_failure", "low_level"])
+@pytest.mark.parametrize("variant", ["source", "signal_after_failure"])
 async def test_rpc_abort_waiting_for_failed_chunk_keeps_cleanup_rights(variant):
-    if variant == "low_level":
-        started, stop = Event(), Event()
+    class DelayedSignal(FailingChunk):
+        def cancel_chunk(self, **kwargs):
+            self._cancel_event.set()
+            # The step fails while the cancellation RPC is still in flight.
+            with self._write_lock:
+                return super().cancel_chunk(**kwargs)
 
-        def fail(*args, **kwargs):
-            started.set()
-            assert stop.wait(3)
-            raise RuntimeError("failed after motion")
-
-        backend = Mock(spec=SimEnvHandler)
-        backend.create_session.return_value = {
-            "session_id": "s", "num_envs": 1, "task_specs": [{"task_name": "align_blocks"}],
-            "max_steps_per_env": [4],
-        }
-        backend.reset.return_value = {"batch_id": "reused", "observations": [{"time": {"sim_step": 0}}]}
-        backend.take_action_chunk.side_effect = fail
-        backend.cancel_chunk = Mock(side_effect=lambda *args, **kwargs: stop.set())
-        backend.abort.return_value = {"ok": True, "aborted_batch_id": "reused"}
-    else:
-        class DelayedSignal(FailingChunk):
-            def cancel_chunk(self, **kwargs):
-                self._cancel_event.set()
-                # The step fails while the cancellation RPC is still in flight.
-                with self._write_lock:
-                    return super().cancel_chunk(**kwargs)
-
-        backend = DelayedSignal() if variant == "signal_after_failure" else FailingChunk()
-        started = backend.started
-
+    backend = DelayedSignal() if variant == "signal_after_failure" else FailingChunk()
     server = RpcEnvServer(backend, ServerConfig(port=0, auth_token="control"))
     await server.start()
     try:
@@ -113,17 +91,14 @@ async def test_rpc_abort_waiting_for_failed_chunk_keeps_cleanup_rights(variant):
             await env.create_session(tasks="align_blocks")
             await env.reset()
             chunk = asyncio.create_task(env.take_action_chunk([[{}, {}]]))
-            assert await asyncio.to_thread(started.wait, 3)
+            assert await asyncio.to_thread(backend.started.wait, 3)
             response, failure = await asyncio.gather(env.abort(reason="test"), chunk, return_exceptions=True)
             assert isinstance(failure, SandboxError) and failure.code is ErrorCode.INTERNAL
             assert isinstance(response, dict), response
             assert response["aborted_batch_id"] == "reused"
             assert env.batch_id is None
-            if variant == "low_level":
-                backend.abort.assert_called_once_with("s", batch_id="reused", reason="test")
-            else:
-                assert backend.aborted == ["reused"]
-                assert backend._active_batch_id is None
+            assert backend.aborted == ["reused"]
+            assert backend._active_batch_id is None
             await env.reset()
             assert (await env.get_obs())["step_counts"] == [0]
     finally:

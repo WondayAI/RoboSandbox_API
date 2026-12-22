@@ -18,7 +18,6 @@ from robosandbox_api.base_env.rpc.server import (
     MainThreadDispatcher,
     RpcEnvServer,
     ServerConfig,
-    SimEnvHandler,
     resolve_server_auth_token,
     serve,
 )
@@ -44,7 +43,6 @@ __all__ = [
     "RpcEnvServer",
     "RpcFrame",
     "ServerConfig",
-    "SimEnvHandler",
     "connect_rpc",
     "connect_rpc_async",
     "decode_frame",

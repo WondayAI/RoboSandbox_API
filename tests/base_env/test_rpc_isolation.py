@@ -1,17 +1,16 @@
 """RPC requests affect only the session and generation that actually ran."""
 
 import asyncio
-from contextlib import asynccontextmanager
 import threading
+from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
 import pytest
 
 from robosandbox_api import ErrorCode, SandboxError, connect_rpc_async
+from robosandbox_api.access import issue_token_async, link_session_async
 from robosandbox_api.base_env.rpc import RpcEnvServer, ServerConfig
-from robosandbox_api.base_env.rpc.server import SimEnvHandler
 from tests.fake_env import FakeRobotEnv
-
 
 pytestmark = pytest.mark.asyncio
 
@@ -26,26 +25,82 @@ async def running(backend, **kwargs):
         await server.stop()
 
 
-def several_sessions():
-    handler = Mock(spec=SimEnvHandler)
-    handler.close_session.return_value = {"ok": True}
-    handler.reset.return_value = {"observations": [{"time": {"sim_step": 0}}]}
+async def test_factory_routes_sessions_and_closes_instances_on_the_simulator_thread():
+    created, closed = [], []
 
-    def create(params):
+    class TrackedEnv(FakeRobotEnv):
+        def __init__(self):
+            super().__init__()
+            created.append((self, threading.get_ident()))
+
+        def _on_close(self):
+            closed.append((self, threading.get_ident()))
+
+    async with running(TrackedEnv, auth_token="control") as server, \
+            connect_rpc_async(server.url, auth_token="control") as a, \
+            connect_rpc_async(server.url, auth_token="control") as b:
+        assert not created
+        assert (await a.capabilities())["max_slots"] == 8
+        assert "align_blocks" in await a.get_doc()
+        await a.create_session(tasks="align_blocks", env_cfg_type="first", num_envs=2)
+        await b.create_session(tasks="cover_blocks", env_cfg_type="second")
+        assert a.session_id != b.session_id
+        assert (await b.capabilities())["max_slots"] == 8
+        assert len(created) == 2
+        assert (await b.health())["details"]["active_sessions"] == 2
+        created[0][0].crashed = True
+        assert not (await b.health())["ready"]
+        created[0][0].crashed = False
+        assert created[0][1] == created[1][1] != threading.get_ident()
+        assert (await a.get_meta_info())[1]["robot_spec"]["name"] == "first"
+        assert (await b.get_robot_description())[0]["name"] == "second"
+        assert "## Task `cover_blocks`" in await b.get_doc()
+        await asyncio.gather(a.reset(seeds=[1, 2]), b.reset(seeds=[3]))
+        async with await link_session_async(auth=await issue_token_async(a)) as link:
+            await link.take_action([{}], env_ids=[1])
+            assert (await a.get_obs())["step_counts"] == [0, 1]
+            assert (await b.get_obs())["step_counts"] == [0]
+            await a.close_session()
+            with pytest.raises(SandboxError):
+                await link.get_obs()
+        assert closed == created[:1]
+        assert (await b.take_action_chunk([[{}, {}]]))["step_counts"] == [2]
+        assert (await b.score())["step_counts"] == [2]
+        assert (await b.finish())["step_counts"] == [2]
+        assert created[1][0].step_thread_ids == [created[1][1]] * 2
+    assert closed == created
+
+
+async def test_factory_closes_unbound_instance_and_failed_allocations():
+    created = []
+
+    def factory():
+        env = FakeRobotEnv()
+        created.append(env)
+        return env
+
+    async with running(factory) as server, connect_rpc_async(server.url) as client:
+        with pytest.raises(SandboxError) as err:
+            await client.create_session(tasks="unknown")
+        assert err.value.code is ErrorCode.TASK_NOT_FOUND
+        assert created[0]._closed
+        await client.capabilities()
+        assert len(created) == 2 and not created[1]._closed
+    assert created[1]._closed
+
+
+class NamedEnv(FakeRobotEnv):
+    def _on_create_session(self, params):
         task = params["tasks"]
         if task == "unknown":
             raise SandboxError(ErrorCode.TASK_NOT_FOUND, "missing")
-        return {"session_id": task, "task_specs": [{"task_name": task}],
-                "num_envs": 1, "max_steps_per_env": [3]}
-
-    handler.create_session.side_effect = create
-    return handler
+        result = super()._on_create_session({**params, "tasks": "align_blocks"})
+        return {**result, "session_id": task}
 
 
 @pytest.mark.parametrize("replacement", ["unknown", "new", "a"])
 async def test_force_never_retires_unrelated_sessions(replacement):
-    handler = several_sessions()
-    async with running(handler) as server, connect_rpc_async(server.url) as a, connect_rpc_async(server.url) as b:
+    async with running(NamedEnv) as server, connect_rpc_async(server.url) as a, connect_rpc_async(server.url) as b:
         await a.create_session(tasks="a")
         await b.create_session(tasks="b")
         await b.reset()
@@ -57,20 +112,16 @@ async def test_force_never_retires_unrelated_sessions(replacement):
             await a.create_session(tasks=replacement, force=True)
             await a.reset()
             assert (await a.get_obs())["step_counts"] == [0]
-            if replacement == "a":
-                handler.close_session.assert_not_called()
-            else:
-                handler.close_session.assert_called_once_with("a")
         assert (await b.get_obs())["step_counts"] == [0]
-        assert all(call.args != ("b",) for call in handler.close_session.call_args_list)
+        if replacement != "a":
+            assert "a" not in server._sessions
+            assert "a" not in server._active_sessions
 
 
 @pytest.mark.parametrize("operation", ["force", "reset", "abort", "take_action_chunk"])
 async def test_blocked_simulator_rejects_before_retiring_a_session_or_episode(operation):
-    handler = several_sessions()
     unblock = threading.Event()
-    handler.score.side_effect = lambda *a, **kw: unblock.wait(5)
-    async with running(handler, sim_call_timeout_s=0.1) as server, \
+    async with running(NamedEnv, sim_call_timeout_s=0.1) as server, \
             connect_rpc_async(server.url) as a, connect_rpc_async(server.url) as b:
         try:
             await a.create_session(tasks="a")
@@ -78,6 +129,7 @@ async def test_blocked_simulator_rejects_before_retiring_a_session_or_episode(op
             await b.create_session(tasks="b")
             await b.reset()
             old = b.batch_id
+            server._env("a")._on_score = Mock(side_effect=lambda *a, **kw: unblock.wait(5))
             with pytest.raises(SandboxError) as hung:
                 await a.score()
             assert hung.value.code is ErrorCode.ENV_TIMEOUT
@@ -89,9 +141,7 @@ async def test_blocked_simulator_rejects_before_retiring_a_session_or_episode(op
                 else:
                     await getattr(b, operation)()
             assert error.value.code is ErrorCode.ENV_TIMEOUT
-            assert handler.create_session.call_count == handler.reset.call_count == 2
-            handler.take_action_chunk.assert_not_called()
-            handler.abort.assert_not_called()
+            assert set(server._sessions) == {"a", "b"}
             assert b.batch_id == old
             assert (await b.get_obs())["step_counts"] == [0]
         finally:
@@ -100,34 +150,26 @@ async def test_blocked_simulator_rejects_before_retiring_a_session_or_episode(op
 
 @pytest.mark.parametrize("failure", ["invalid", "collision", "timeout", "late_error"])
 async def test_force_failure_releases_replaced_and_unclaimed_ids(failure):
-    handler = several_sessions()
-    create = handler.create_session.side_effect
     release, cleaned = threading.Event(), threading.Event()
-    live = set()
 
-    def allocate(params):
-        result = create(params)
-        if params.get("force"):
-            if failure in ("timeout", "late_error"):
-                assert release.wait(3)
-            if failure == "late_error":
-                raise SandboxError(ErrorCode.TASK_NOT_FOUND, "missing")
-            if failure == "invalid":
-                result["max_steps_per_env"] = []
-            if failure == "collision":
-                result["session_id"] = "b"
-        live.add(result["session_id"])
-        return result
+    class Provider(NamedEnv):
+        def _on_create_session(self, params):
+            result = super()._on_create_session(params)
+            if params.get("force"):
+                if failure in ("timeout", "late_error"):
+                    assert release.wait(3)
+                if failure == "late_error":
+                    raise SandboxError(ErrorCode.TASK_NOT_FOUND, "missing")
+                if failure == "invalid":
+                    result["max_steps_per_env"] = []
+                if failure == "collision":
+                    result["session_id"] = "b"
+            return result
 
-    def close(sid):
-        live.remove(sid)
-        if live == {"b"}:
+        def _on_close(self):
             cleaned.set()
-        return {"ok": True}
 
-    handler.create_session.side_effect = allocate
-    handler.close_session.side_effect = close
-    async with running(handler, sim_call_timeout_s=0.1) as server, \
+    async with running(Provider, sim_call_timeout_s=0.1) as server, \
             connect_rpc_async(server.url) as a, connect_rpc_async(server.url) as b:
         await a.create_session(tasks="a")
         await b.create_session(tasks="b")
@@ -138,16 +180,20 @@ async def test_force_failure_releases_replaced_and_unclaimed_ids(failure):
         finally:
             release.set()
         assert await asyncio.to_thread(cleaned.wait, 2)
-        assert live == {"b"}
+        assert set(server._sessions) == {"b"}
         assert a.session_id is None
         assert (await b.get_obs())["step_counts"] == [0]
 
 
-async def test_low_level_invalid_action_result_retires_snapshot_but_allows_abort():
-    handler = several_sessions()
-    handler.take_action.return_value = {"step_counts": [1], "dones": [True], "observations": [None]}
-    handler.abort.return_value = {"ok": True}
-    async with running(handler) as server, connect_rpc_async(server.url) as client:
+async def test_invalid_action_result_retires_snapshot_but_allows_abort():
+    backend = NamedEnv()
+
+    def move_then_fail(sid, actions, **kwargs):
+        NamedEnv._on_take_action(backend, sid, actions, **kwargs)
+        return {"step_counts": [1], "dones": [True], "observations": [None]}
+
+    backend._on_take_action = move_then_fail
+    async with running(backend) as server, connect_rpc_async(server.url) as client:
         await client.create_session(tasks="a")
         await client.reset()
         with pytest.raises(SandboxError):
@@ -158,34 +204,25 @@ async def test_low_level_invalid_action_result_retires_snapshot_but_allows_abort
         assert (await client.abort())["ok"]
 
 
-async def test_unconfirmed_handler_close_preserves_live_session():
-    handler = several_sessions()
-    handler.close_session.side_effect = [{"ok": False}, {"ok": True}]
-    async with running(handler) as server, connect_rpc_async(server.url) as client:
-        await client.create_session(tasks="a")
-        await client.reset()
-        assert not (await client.close_session())["ok"]
-        assert (await client.get_obs())["step_counts"] == [0]
-        assert (await client.close_session())["ok"]
-
-
 async def test_idle_reaper_counts_only_confirmed_closes():
-    handler = several_sessions()
-    handler.close_session.side_effect = [{"ok": False}, {"ok": True}]
-    async with running(handler) as server, connect_rpc_async(server.url) as client:
+    async with running(NamedEnv) as server, connect_rpc_async(server.url) as client:
         await client.create_session(tasks="a")
+        backend = server._env("a")
+        backend._on_close_session = Mock(side_effect=[{"ok": False}, {"ok": True}])
         await server._reap_idle_session("a", 0)
         assert "a" in server._active_sessions and not server._reaped_sessions_count
+        assert not backend._closed
         await server._reap_idle_session("a", 0)
         assert "a" not in server._active_sessions and server._reaped_sessions_count == 1
+        assert backend._closed
 
 
 async def test_watchdog_is_not_blocked_by_cancel_hook():
-    handler = several_sessions()
+    backend = NamedEnv()
     release = threading.Event()
-    handler.take_action.side_effect = lambda *a, **kw: release.wait(3)
-    handler.cancel_chunk = Mock(side_effect=handler.take_action.side_effect)
-    async with running(handler, sim_call_timeout_s=0.05) as server, \
+    backend._on_take_action = Mock(side_effect=lambda *a, **kw: release.wait(3))
+    backend.cancel_chunk = Mock(side_effect=backend._on_take_action.side_effect)
+    async with running(backend, sim_call_timeout_s=0.05) as server, \
             connect_rpc_async(server.url, request_timeout_s=0.6) as client:
         await client.create_session(tasks="a")
         await client.reset()
@@ -193,7 +230,7 @@ async def test_watchdog_is_not_blocked_by_cancel_hook():
             with pytest.raises(SandboxError) as err:
                 await client.take_action([{}])
             assert err.value.code is ErrorCode.ENV_TIMEOUT
-            handler.cancel_chunk.assert_called_once()
+            backend.cancel_chunk.assert_called_once()
         finally:
             release.set()
 
@@ -241,21 +278,18 @@ async def test_unclaimed_session_retries_an_unconfirmed_close():
         assert backend.session_id is None
 
 
-async def test_low_level_shared_clock_chunk_allows_explicit_full_selection():
-    handler = several_sessions()
+async def test_shared_clock_chunk_allows_explicit_full_selection():
+    class SharedClock(NamedEnv):
+        def _on_take_action_chunk(self, sid, chunks, *, batch_id=None):
+            return {"step_counts": [1], "executed_steps": [1], "dones": [False]}
 
-    def chunk(sid, chunks, *, batch_id=None):
-        return {"step_counts": [1], "executed_steps": [1], "dones": [False]}
-
-    handler.take_action_chunk = chunk
-    async with running(handler) as server, connect_rpc_async(server.url) as client:
+    async with running(SharedClock) as server, connect_rpc_async(server.url) as client:
         await client.create_session(tasks="a")
         await client.reset()
         assert (await client.take_action_chunk([[{}]], env_ids=[0]))["executed_steps"] == [1]
 
 
-@pytest.mark.parametrize("handler", [False, True])
-async def test_second_reset_failure_discards_the_first_result_even_if_queued(handler):
+async def test_second_reset_failure_discards_the_first_result_even_if_queued():
     started, release = threading.Event(), threading.Event()
 
     def reset(sid, params):
@@ -266,12 +300,8 @@ async def test_second_reset_failure_discards_the_first_result_even_if_queued(han
             raise SandboxError(ErrorCode.RESET_FAILED, "second reset failed")
         return {"observations": [{"time": {"sim_step": 0}}], "batch_id": "same"}
 
-    backend = several_sessions() if handler else FakeRobotEnv()
-    if handler:
-        backend.reset.side_effect = reset
-        backend.abort.return_value = {"ok": True}
-    else:
-        backend._on_reset = reset
+    backend = FakeRobotEnv()
+    backend._on_reset = reset
     async with running(backend) as server, connect_rpc_async(server.url) as client:
         await client.create_session(tasks="align_blocks")
         await client.reset()
@@ -284,7 +314,7 @@ async def test_second_reset_failure_discards_the_first_result_even_if_queued(han
         with pytest.raises(SandboxError) as failed:
             await second
         assert failed.value.code is ErrorCode.RESET_FAILED
-        assert server._state(client.session_id).current is None
+        assert backend._session.current is None
         assert client.batch_id is client._session.current is None
         assert (await client.abort())["ok"]
         await client.reset()
@@ -358,23 +388,25 @@ async def test_force_timeout_releases_old_and_undelivered_sessions_before_retry(
 
 
 async def test_timed_out_create_leaves_another_pending_read_intact():
-    handler = several_sessions()
-    create = handler.create_session.side_effect
     started, release = threading.Event(), threading.Event()
+    closed = []
 
-    def delayed_create(params):
-        if params["tasks"] == "slow":
-            started.set()
+    class Delayed(NamedEnv):
+        def _on_create_session(self, params):
+            if params["tasks"] == "slow":
+                started.set()
+                assert release.wait(3)
+            return super()._on_create_session(params)
+
+        def _on_get_obs(self, *args, **kwargs):
             assert release.wait(3)
-        return create(params)
+            return super()._on_get_obs(*args, **kwargs)
 
-    async def delayed_read(*args, **kwargs):
-        assert await asyncio.to_thread(release.wait, 3)
-        return {"observations": [{"time": {"sim_step": 0}}], "step_counts": [0], "dones": [False]}
+        def _on_close_session(self, sid):
+            closed.append(sid)
+            return super()._on_close_session(sid)
 
-    handler.create_session.side_effect = delayed_create
-    handler.get_obs = delayed_read
-    async with running(handler) as server, connect_rpc_async(server.url, request_timeout_s=0.25) as client:
+    async with running(Delayed) as server, connect_rpc_async(server.url, request_timeout_s=0.25) as client:
         await client.create_session(tasks="live")
         await client.reset()
         create_task = asyncio.create_task(client.create_session(tasks="slow"))
@@ -390,24 +422,31 @@ async def test_timed_out_create_leaves_another_pending_read_intact():
         assert (await read)["step_counts"] == [0]
         assert (await client.get_obs())["step_counts"] == [0]
         await client.close_session()
-        handler.close_session.assert_any_call("slow")
+        assert "slow" in closed
 
 
 async def test_disconnected_creator_does_not_close_id_delivered_to_reconnect():
     import websockets
-    from robosandbox_api.base_env.rpc.wire import MessageType, RpcFrame, decode_frame, encode_frame
+
+    from robosandbox_api.base_env.rpc.wire import (
+        MessageType,
+        RpcFrame,
+        decode_frame,
+        encode_frame,
+    )
 
     started, release = threading.Event(), threading.Event()
-    handler = several_sessions()
-    create = handler.create_session.side_effect
+    backend = NamedEnv()
+    create = backend._on_create_session
 
     def delayed_create(params):
         started.set()
         assert release.wait(3)
         return create(params)
 
-    handler.create_session.side_effect = delayed_create
-    async with running(handler) as server, websockets.connect(server.url) as ws1, \
+    backend._on_create_session = Mock(side_effect=delayed_create)
+    backend._on_close_session = Mock()
+    async with running(backend) as server, websockets.connect(server.url) as ws1, \
             websockets.connect(server.url) as ws2:
         for i, ws in enumerate((ws1, ws2)):
             await ws.send(encode_frame(RpcFrame(MessageType.HELLO, f"hello-{i}")))
@@ -430,8 +469,8 @@ async def test_disconnected_creator_does_not_close_id_delivered_to_reconnect():
         assert result.session_id == "a"
         await ws2.send(encode_frame(RpcFrame(MessageType.RESET, "reset", session_id="a")))
         assert decode_frame(await ws2.recv()).message_type == MessageType.RESET_RESULT
-        handler.create_session.assert_called_once()
-        handler.close_session.assert_not_called()
+        backend._on_create_session.assert_called_once()
+        backend._on_close_session.assert_not_called()
 
 
 async def test_cancelled_creation_ack_does_not_strand_server_session():

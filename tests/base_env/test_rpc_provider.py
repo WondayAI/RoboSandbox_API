@@ -19,6 +19,7 @@ import pytest
 import websockets
 
 from robosandbox_api import (
+    BaseEnv,
     CreateSessionResult,
     ErrorCode,
     GetObsResult,
@@ -30,6 +31,7 @@ from robosandbox_api import (
     connect_rpc_async,
     joint_spec,
 )
+from robosandbox_api.access import exam_view, exam_view_async, issue_token_async
 from robosandbox_api.base_env.rpc import (
     MainThreadDispatcher,
     MessageType,
@@ -40,7 +42,6 @@ from robosandbox_api.base_env.rpc import (
     encode_frame,
     resolve_server_auth_token,
 )
-from robosandbox_api.access import exam_view, exam_view_async, issue_token_async
 from tests.fake_env import FakeRobotEnv
 
 
@@ -172,11 +173,22 @@ async def test_rpc_sanitizes_internal_exceptions_and_detects_restart() -> None:
         backend.close()
 
 
-def test_sync_rpc_and_main_thread_dispatcher() -> None:
-    backend = FakeRobotEnv()
+@pytest.mark.parametrize("factory", [False, True])
+def test_sync_rpc_and_main_thread_dispatcher(factory: bool) -> None:
+    instances = []
+    closed = []
+
+    class TrackedEnv(FakeRobotEnv):
+        def __init__(self):
+            super().__init__()
+            instances.append(self)
+
+        def _on_close(self):
+            closed.append(threading.get_ident())
+
     dispatcher = MainThreadDispatcher()
     server = RpcEnvServer(
-        backend,
+        TrackedEnv if factory else TrackedEnv(),
         ServerConfig(host="127.0.0.1", port=0, auth_token="sync-tok"),
         dispatcher=dispatcher,
     )
@@ -204,12 +216,14 @@ def test_sync_rpc_and_main_thread_dispatcher() -> None:
             view = exam_view(env=env)
             res = view.take_action([{"a": 1}])
             assert "rewards" not in res
-            assert backend.step_thread_ids == [owner_tid[0]]
+            assert instances[0].step_thread_ids == owner_tid
             fin = env.finish()
             assert fin["step_counts"] == [1]
     finally:
         server.request_stop()
         t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert closed == owner_tid
 
 
 def test_wire_frame_matches_wondersim_schema() -> None:
@@ -309,12 +323,11 @@ async def test_rpc_request_id_dedup_replay_and_reuse_rejection() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
-    class LowLevelHandler:
-        def get_health(self) -> dict[str, Any]:
-            return {"ok": True, "ready": True, "status": "ready"}
-        def get_capabilities(self) -> dict[str, Any]:
+async def test_rpc_serves_committed_observations_and_task_specs() -> None:
+    class CommittedEnv(BaseEnv):
+        def capabilities(self):
             return {"task_ids": ["demo"], "max_slots": 1}
+
         def _task_spec(
             self,
             task_name: str,
@@ -327,7 +340,8 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                     "action_spec": {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}},
                 },
             }
-        def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+
+        def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
             # One task spec is returned for the single slot.
             return {
                 "session_id": "ll-1",
@@ -337,9 +351,8 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 "task_specs": [self._task_spec("demo")],
                 "action_spec": {"arm": {"joint_state": joint_spec(["stale"], mode="absolute")}},
             }
-        def close_session(self, session_id: str) -> dict[str, Any]:
-            return {"ok": True, "session_id": session_id}
-        def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+
+        def _on_reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
             return {
                 "batch_id": "b-1",
                 "observations": [
@@ -355,7 +368,8 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                     }
                 ],
             }
-        def take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+
+        def _on_take_action(self, session_id: str, actions: Any, *, batch_id: str | None = None) -> dict[str, Any]:
             return {
                 "observations": [
                     {
@@ -373,22 +387,17 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 "dones": [True],
                 "step_counts": [1],
             }
-        def take_action_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None) -> dict[str, Any]:
-            return {**self.take_action(session_id, action_chunks, batch_id=batch_id), "executed_steps": [1]}
-        def score(self, session_id: str, *, batch_id: str | None = None, final_check: bool = False) -> dict[str, Any]:
-            return {"scores": [1.0]}
-        def finish(self, session_id: str, *, batch_id: str | None = None) -> dict[str, Any]:
-            return {"scores": [1.0]}
-        def abort(self, session_id: str, *, batch_id: str | None = None, reason: str = "") -> dict[str, Any]:
-            return {"ok": True}
-        def shutdown(self) -> None:
-            return None
 
-    server = RpcEnvServer(LowLevelHandler(), ServerConfig(port=0, auth_token="control"))
+        def _on_take_action_chunk(self, session_id: str, action_chunks: Any, *, batch_id: str | None = None) -> dict[str, Any]:
+            return {**self._on_take_action(session_id, action_chunks, batch_id=batch_id), "executed_steps": [1]}
+
+        def _on_score(self, session_id: str, *, batch_id: str | None = None, final_check: bool = False) -> dict[str, Any]:
+            return {"scores": [1.0]}
+
+    server = RpcEnvServer(CommittedEnv(), ServerConfig(port=0, auth_token="control"))
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:
-            # Without get_doc() or get_robot_description(), the server derives both from the active session.
             assert "Tasks: `demo`." in await env.get_doc()
             with pytest.raises(SandboxError) as err:
                 await env.get_robot_description()
@@ -439,7 +448,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
                 assert set(public["observations"][0]["vision"]["cam_head"]) == {"color"}
                 assert "seeds" not in public
                 assert "rewards" not in await exam.take_action([{}])
-            # Even a handler without get_obs() can share its latest committed step.
+            # The local view sees the latest committed step.
             async with await exam_view_async(env=env) as local:
                 assert local.step_counts == [1] and local.is_done
                 assert set((await local.get_obs())["observations"][0]["vision"]["cam_head"]) == {"color"}
@@ -449,7 +458,7 @@ async def test_rpc_server_accepts_low_level_sim_env_handler() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rpc_server_passes_standard_handler_payloads_without_conversion() -> None:
+async def test_rpc_server_passes_standard_payloads_without_conversion() -> None:
     action_spec = {"arm": {"joint_state": joint_spec(["j1"], mode="absolute")}}
     task_spec = {
         "task_name": "demo",
@@ -494,16 +503,11 @@ async def test_rpc_server_passes_standard_handler_payloads_without_conversion() 
         },
     }
 
-    class StandardHandler:
-        _session = None
-
-        def get_health(self) -> dict[str, Any]:
-            return {"ok": True, "ready": True, "status": "ready"}
-
-        def get_capabilities(self) -> dict[str, Any]:
+    class StandardEnv(BaseEnv):
+        def capabilities(self):
             return {"task_ids": ["demo"], "max_slots": 1}
 
-        def create_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        def _on_create_session(self, params: dict[str, Any]) -> dict[str, Any]:
             return {
                 "session_id": "standard-1",
                 "num_envs": 1,
@@ -512,27 +516,17 @@ async def test_rpc_server_passes_standard_handler_payloads_without_conversion() 
                 "terminate_on_success": False,
             }
 
-        def close_session(self, session_id: str) -> dict[str, Any]:
-            return {"ok": True, "session_id": session_id}
-
-        def reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        def _on_reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
             return {"batch_id": "batch-1", "observations": [frame]}
 
-        def get_obs(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {
-                "observations": [frame],
-                "step_counts": [0],
-                "dones": [False],
-            }
-
-        def take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
+        def _on_take_action(self, session_id: str, actions: Any, **kwargs: Any) -> dict[str, Any]:
             return {
                 "observations": [frame],
                 "step_counts": [1],
                 "dones": [False],
             }
 
-        def take_action_chunk(self, session_id: str, action_chunks: Any, **kwargs: Any) -> dict[str, Any]:
+        def _on_take_action_chunk(self, session_id: str, action_chunks: Any, **kwargs: Any) -> dict[str, Any]:
             return {
                 "observations": [frame],
                 "step_counts": [1],
@@ -540,19 +534,10 @@ async def test_rpc_server_passes_standard_handler_payloads_without_conversion() 
                 "executed_steps": [1],
             }
 
-        def score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+        def _on_score(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
             return {"scores": [0.0], "goal_success": [False], "dones": [False], "step_counts": [1]}
 
-        def finish(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {"scores": [0.0], "goal_success": [False], "dones": [False], "step_counts": [1]}
-
-        def abort(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-            return {"ok": True}
-
-        def shutdown(self) -> None:
-            return None
-
-    server = RpcEnvServer(StandardHandler(), ServerConfig(port=0, auth_token="control"))
+    server = RpcEnvServer(StandardEnv(), ServerConfig(port=0, auth_token="control"))
     await server.start()
     try:
         async with connect_rpc_async(server.url, auth_token="control") as env:

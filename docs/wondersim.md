@@ -103,13 +103,11 @@ Set `WONDERSIM_TASK` and `WONDERSIM_ROBOT` to values reported by `capabilities()
 
 ### Provider data contract
 
-The WonderSim provider converts its native task descriptions and observations to Robot Data Format v2.0 before returning them to `RpcEnvServer`. The RPC server only validates the standard task and action specs, records episode snapshots and applies access-policy filtering. It does not inspect WonderSim field names or camera conventions.
+The WonderSim provider converts its native task descriptions and observations to Robot Data Format v2.0 before returning them to `RpcEnvServer`. `BaseEnv` validates the task and action specs and records episode snapshots. The RPC server routes requests to the corresponding environment and applies access-policy filtering.
 
 The provider must return the effective session `task_specs` directly in the format. Each slot includes a complete `metadata.action_spec`, `metadata.state_spec` and `metadata.robot_spec`, including `robot_spec.is_mobile` and `base_link` when applicable. Each part declares its supported control fields, and a consumer selects one mutually exclusive field per part in each action.
 
 Every observation, including `infos[*].final_observation`, uses the same standard metadata vocabulary. Camera frames carry standard color and depth buffers. Calibrated `extrinsics` use OpenCV axes and are only included when the provider can publish the session-authorized reference frame. The provider must return copies when converting native observations so simulator-owned state is not mutated.
-
-A handler that does not return standard Robot Data Format v2.0 payloads is invalid for `RpcEnvServer`. Conversion belongs in the provider implementation, where the native task and camera semantics are available.
 
 ## Choose a deployment
 
