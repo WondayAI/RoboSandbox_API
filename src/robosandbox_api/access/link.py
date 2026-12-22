@@ -53,7 +53,9 @@ class _Snapshot:
 
     @property
     def max_steps_per_env(self) -> list[int]:
-        return list(self._data["max_steps_per_env"])
+        if "max_steps_per_env" in self._data:
+            return list(self._data["max_steps_per_env"])
+        return [spec["max_steps"] for spec in self._data["task_specs"]]
 
     @property
     def task_specs(self):
