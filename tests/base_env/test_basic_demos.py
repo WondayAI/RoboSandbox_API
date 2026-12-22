@@ -91,8 +91,8 @@ def test_slider_keeps_success_until_reset_in_a_fixed_length_episode():
 
 def test_slime_recipe_points_to_importable_demo_hooks():
     recipe = ROOT / "demos/consumer/rl/slime_recipe.yaml"
-    hooks = yaml.safe_load(recipe.read_text())["slime_hooks"]
-    for key in ("custom_generate_function_path", "custom_rm_path", "dynamic_sampling_filter_path"):
+    hooks = yaml.safe_load(recipe.read_text())
+    for key in ("custom_generate_function_path", "custom_rm_path"):
         module_name, function_name = hooks[key].rsplit(".", 1)
         assert callable(getattr(importlib.import_module(module_name), function_name))
 
@@ -105,10 +105,10 @@ def test_slime_recipe_points_to_importable_demo_hooks():
         ("consumer/basic/take_action_chunk.py", "Executed steps [3]"),
         ("consumer/evaluation/local_exam.py", "Examiner scores [1.0]"),
         ("consumer/evaluation/examiner.py", "Candidate steps [2]\nExaminer scores [0.5]"),
-        ("consumer/inference/run_inference.py", '"mode": "infer_eval"'),
+        ("consumer/inference/run_inference.py", '"stop_reason": "agent_finish"'),
         ("consumer/rl/parallel_rollouts.py", "succeeded=6/6"),
-        ("consumer/rl/train_slime.py", '"backend": "mock_cpu_grpo"'),
-        ("consumer/deployment/rpc_sessions.py", "Examiner report"),
+        ("consumer/rl/slime_rollout.py", "Reward 1.0 Assistant tokens"),
+        ("consumer/deployment/rpc_sessions.py", "Executed [True, True]"),
         (
             "consumer/inference/tool_calling.py",
             "Stopped agent_finish\nExaminer scores [0.5]",
@@ -144,7 +144,7 @@ def test_docker_and_replay_entry_points_without_external_services():
     assert "--renderer ovrtx" in preview
     assert "/tmp:rw,noexec,nosuid,size=8g" in preview
     assert "--env_cfg_type pi_x5_mobile" in preview
-    assert "--verify-nop" in run_demo("consumer/expert_replay/replay.py", "--help")
+    assert "--trace" in run_demo("consumer/wondersim.py", "--help")
 
 
 def test_wondersim_preview_mounts_external_robots_read_only(tmp_path):
@@ -161,3 +161,32 @@ def test_wondersim_preview_mounts_external_robots_read_only(tmp_path):
     assert "--renderer ovrtx" in preview
     assert "/tmp:rw,noexec,nosuid,size=8g" in preview
     assert "--env_cfg_type dual_yam" in preview
+
+
+def test_local_pool_runs_the_requested_task():
+    script = "consumer/rl/parallel_rollouts.py"
+    output = run_demo(script, "--task", "cover_blocks", "--rollouts", "1", "--steps", "2")
+    assert "cover_blocks 0" in output and "steps 2" in output
+    result = subprocess.run(
+        [sys.executable, f"demos/{script}", "--task", "unknown_task", "--rollouts", "1"],
+        cwd=ROOT, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode != 0
+    assert "unknown task: unknown_task" in result.stderr
+
+
+async def test_rpc_inference_preserves_existing_session():
+    with DemoSourceRobotEnv() as env:
+        server = RpcEnvServer(env, ServerConfig(port=0))
+        await server.start()
+        try:
+            session = env.create_session(tasks="align_blocks")
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "demos/consumer/inference/run_inference.py", "--provider", "rpc", "--url", server.url],
+                cwd=ROOT, capture_output=True, text=True, timeout=20,
+            )
+            assert result.returncode != 0 and "active session" in result.stderr
+            assert env.health()["active_session_id"] == session["session_id"]
+        finally:
+            await server.stop()

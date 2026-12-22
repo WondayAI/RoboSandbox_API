@@ -48,7 +48,7 @@ Omit `--run` to verify readiness and task discovery without loading a scene.
 | Connect via RPC or Docker | [Connect to an environment](consumer/README.md#connect-to-an-environment) |
 | Run model tool-calling / inference | [Run inference](consumer/README.md#run-inference) |
 | Evaluate a candidate privately | [Evaluate a candidate](consumer/README.md#evaluate-a-candidate) |
-| Collect parallel rollouts or train with Slime | [RL training](consumer/README.md#rl-training) |
+| Collect parallel rollouts or prepare Slime samples | [RL training](consumer/README.md#rl-training) |
 | Replay recorded trajectories | [Expert replay](consumer/README.md#expert-replay) |
 
 ### Provider demos ([`demos/provider/`](provider/README.md))
@@ -61,7 +61,7 @@ Omit `--run` to verify readiness and task discovery without loading a scene.
 
 ### Shared harness ([`demos/common/`](common/README.md))
 
-- Shared environment factory (`env_factory.py`), rollout helpers (`episode_loops.py`), and the LLM tool-calling harness (`robot_harness/`). See [common README](common/README.md).
+[Run a model with three robot tools](common/README.md) explains how to replace the scripted model and use the same agent in inference and training.
 
 ---
 

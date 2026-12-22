@@ -139,7 +139,7 @@ with connect_rpc(
     print(caps.get("available_env_cfgs", []))
 ```
 
-Choose a task and robot configuration supported by the service. Example configurations include `dual_yam`, `tianji_wujihand2` and `pi_x5_mobile`. Use a free instance for the [inference demo](../demos/consumer/inference/run_inference.py), which requests `force=True` and can replace an existing session.
+Choose a task and robot configuration supported by the service. Example configurations include `dual_yam`, `tianji_wujihand2` and `pi_x5_mobile`. Use a free instance for the [inference demo](../demos/consumer/inference/run_inference.py), which leaves active sessions untouched.
 
 ## Start a local container
 
@@ -198,12 +198,7 @@ python demos/consumer/wondersim.py --dry-run \
 
 The [Docker rollout demo](../demos/consumer/deployment/docker_rollouts.py) uses the same WonderSim launch configuration. Use it to run two parallel environments on a supported task or choose another robot with `--env-cfg-type`. The quick start uses the recorded `pi_x5_mobile` robot and one slot.
 
-The [inference and replay scripts](../demos/consumer/README.md) use `--provider docker` with different flags. Replay reads the robot configuration from the trace unless you supply `--env-cfg-type`.
-
-| Setting | Deployment demo | Inference and replay |
-| --- | --- | --- |
-| External robot models | `--robots-dir /data/wondersim/shared_assets/Robots` | `--docker-volume /data/wondersim/shared_assets/Robots:/opt/wondersim/builtin_shared_assets/Robots:ro` |
-| OVRTX rendering | `--renderer ovrtx` | `--docker-renderer ovrtx` |
+Use `wondersim.py --run --trace /path/to/trace.json` for another recording or `--hold` for a baseline with the same seed and action budget. The [inference demo](../demos/consumer/README.md#run-inference) accepts an existing RPC service. To manage a container directly, pass the environment from `open_docker` to `run_infer_episode`.
 
 ## Run parallel episodes
 

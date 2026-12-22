@@ -1,207 +1,58 @@
-"""The four model-facing tools, their JSON schemas and their call trace."""
+"""Model tools use the SDK's batch order and complete native actions."""
 
-from __future__ import annotations
+import numpy as np
 
-import time
-from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from robosandbox_api import check_action, encode_rgb_jpeg
 
 
-@dataclass(frozen=True)
-class ToolSpec:
-    """Model-visible JSON-schema declaration for one Robot Harness tool."""
-
-    name: str
-    description: str
-    input_schema: dict[str, Any]
-
-
-@dataclass
-class ToolOutput:
-    """Structured result returned by executing one Robot Harness tool."""
-
-    tool_name: str
-    ok: bool
-    data: dict[str, Any]
-    images: list[bytes] = field(default_factory=list)
-    latency_ms: float = 0.0
+def function(name, description, **properties):
+    return {
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    }
 
 
-class RobotHarnessTools(ABC):
-    """Implement the robot operations in an adapter. The harness owns finish()."""
+TOOLS = [
+    function("get_obs", "Read active slot IDs, states and RGB images in camera index order."),
+    function(
+        "take_action",
+        "Send one complete action per active slot in get_obs order.",
+        actions={
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Map every part to its target field and numeric array per action_spec.",
+        },
+    ),
+    function("finish", "Stop the agent when you have completed the task."),
+]
 
-    def __init__(self) -> None:
-        self.step_count = 0
-        self.env_done: bool = False
-        self.agent_finished: bool = False
-        self.finish_status: str | None = None
-        self.finish_summary: str = ""
-        self.step_rewards: list[float] = []
-        self._tool_trace: list[dict[str, Any]] = []
 
-    @abstractmethod
-    def describe_robot(self) -> ToolOutput: ...
+def get_obs(env, ids):
+    frame = env.get_obs(env_ids=ids)
+    slots, images = [], []
+    for i, obs in zip(ids, frame["observations"], strict=True):
+        cameras = {}
+        for name, camera in obs["vision"].items():
+            if "color" in camera:
+                rgb = camera["color"]
+                cameras[name] = len(images)
+                images.append(encode_rgb_jpeg(rgb) if isinstance(rgb, np.ndarray) else rgb)
+        slots.append({"env_id": i, "state": obs["state"], "cameras": cameras})
+    return slots, images
 
-    @abstractmethod
-    def get_obs(self, *, cameras: Sequence[str] | None = None) -> ToolOutput: ...
 
-    @abstractmethod
-    def act(
-        self,
-        *,
-        action: Mapping[str, Sequence[float]] | None = None,
-        delta: Mapping[str, Sequence[float]] | None = None,
-        steps: int = 1,
-    ) -> ToolOutput: ...
-
-    @property
-    def tool_trace(self) -> list[dict[str, Any]]:
-        return list(self._tool_trace)
-
-    def declarations(self) -> tuple[ToolSpec, ...]:
-        """Return model-visible tool declarations for the 4 basic robot tools."""
-        return (
-            ToolSpec(
-                name="describe_robot",
-                description=(
-                    "Inspect the robot embodiment, available cameras, action mode (ee/joint), "
-                    "action and observation signatures with units and frames, and current state."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
-            ),
-            ToolSpec(
-                name="get_obs",
-                description=(
-                    "Capture the latest RGB camera views and proprioceptive robot state from "
-                    "the environment."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "cameras": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Optional list of camera names to include.",
-                        }
-                    },
-                    "required": [],
-                },
-            ),
-            ToolSpec(
-                name="act",
-                description=(
-                    "Execute a robot control action in the environment. Provide `delta` "
-                    "(offsets added to the current values, recommended for small adjustments) "
-                    "or `action` (target values) as {part: {field: [floats]}} using the "
-                    "action paths from describe_robot(), e.g. "
-                    '{"left_arm": {"joint_state": [...]}}. Omitted absolute targets hold '
-                    "their current values."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "delta": {
-                            "type": "object",
-                            "description": "{part: {field: [float offsets]}} added to the current values.",
-                        },
-                        "action": {
-                            "type": "object",
-                            "description": "{part: {field: [float target values]}}.",
-                        },
-                        "steps": {
-                            "type": "integer",
-                            "description": "Number of consecutive control steps to execute (1-8).",
-                            "default": 1,
-                        },
-                    },
-                    "required": [],
-                },
-            ),
-            ToolSpec(
-                name="finish",
-                description=(
-                    "Declare that the task is finished (or cannot proceed) and stop the episode."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "status": {
-                            "type": "string",
-                            "enum": ["completed", "failed"],
-                            "description": "Whether the agent believes the task succeeded.",
-                            "default": "completed",
-                        },
-                        "summary": {
-                            "type": "string",
-                            "description": "Brief summary of what was accomplished.",
-                            "default": "",
-                        },
-                    },
-                    "required": ["status"],
-                },
-            ),
-        )
-
-    def finish(self, *, status: str = "completed", summary: str = "") -> ToolOutput:
-        t0 = time.perf_counter()
-        self.agent_finished = True
-        self.finish_status = str(status or "completed")
-        self.finish_summary = str(summary or "")
-        return ToolOutput(
-            tool_name="finish",
-            ok=True,
-            data={
-                "accepted": True,
-                "status": self.finish_status,
-                "summary": self.finish_summary,
-                "step_count": self.step_count,
-            },
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        )
-
-    def execute(self, name: str, arguments: Mapping[str, Any] | None = None) -> ToolOutput:
-        """Dispatch a tool call by name and record structured trace telemetry."""
-        args = dict(arguments or {})
-        if name == "describe_robot":
-            out = self.describe_robot()
-        elif name == "get_obs":
-            out = self.get_obs(cameras=args.get("cameras"))
-        elif name == "act":
-            out = self.act(
-                action=args.get("action"),
-                delta=args.get("delta"),
-                steps=args.get("steps", 1),
-            )
-        elif name == "finish":
-            out = self.finish(
-                status=str(args.get("status", "completed")),
-                summary=str(args.get("summary", "")),
-            )
-        else:
-            out = ToolOutput(
-                tool_name=name,
-                ok=False,
-                data={
-                    "error": (
-                        f"Unknown tool {name!r}. Available tools: "
-                        "describe_robot, get_obs, act, finish."
-                    )
-                },
-            )
-        self._tool_trace.append(
-            {
-                "tool": name,
-                "args": args,
-                "ok": out.ok,
-                "num_images": len(out.images),
-                "latency_ms": out.latency_ms,
-                "error": out.data.get("error") if not out.ok else None,
-            }
-        )
-        return out
+def take_action(env, ids, actions):
+    spec = env.action_spec
+    for action in actions:
+        check_action(action, spec)
+    result = env.take_action(actions, env_ids=ids)
+    skipped = [i for i in ids if not result["executed"][i]]
+    if skipped:
+        raise RuntimeError(f"Environment skipped actions for active slots {skipped}")
+    return result

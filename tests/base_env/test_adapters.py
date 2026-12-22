@@ -510,10 +510,15 @@ def test_robotwin_native_evaluation_fixed_length_exam_hides_success() -> None:
         assert env.finish()["scores"] == [1.0]
 
 
-def test_robotwin_missing_embodiment_fails_before_simulator_import(tmp_path: Path) -> None:
+@pytest.fixture
+def robotwin_without_assets(tmp_path: Path) -> Path:
     root = Path(__file__).resolve().parents[2] / "third_party" / "RoboTwin"
     (tmp_path / "env_cfg").symlink_to(root / "env_cfg", target_is_directory=True)
-    with RoboTwinEnv(repo_root=tmp_path, native_evaluation=True) as env:
+    return tmp_path
+
+
+def test_robotwin_missing_embodiment_fails_before_simulator_import(robotwin_without_assets) -> None:
+    with RoboTwinEnv(repo_root=robotwin_without_assets, native_evaluation=True) as env:
         with pytest.raises(FileNotFoundError, match="assets/embodiments/aloha-agilex/config.yml"):
             env.create_session(tasks="beat_block_hammer", env_cfg_type="arx_x5")
 
@@ -553,7 +558,7 @@ def test_robotwin_rejects_unknown_robot_before_native_setup() -> None:
         assert err.value.code is ErrorCode.INVALID_FRAME
 
 
-def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
+def test_robotwin_real_submodule_discovery_and_lifecycle(robotwin_without_assets) -> None:
     created: list[_FakeNativeRoboTwinTask] = []
 
     def _factory(task_name: str) -> _FakeNativeRoboTwinTask:
@@ -561,7 +566,7 @@ def test_robotwin_real_submodule_discovery_and_lifecycle() -> None:
         created.append(inst)
         return inst
 
-    with RoboTwinEnv(native_factory=_factory) as env:
+    with RoboTwinEnv(repo_root=robotwin_without_assets, native_factory=_factory) as env:
         assert isinstance(env, SandboxEnv)
         caps = env.capabilities()
         assert caps["backend"] == "robotwin"
@@ -1337,8 +1342,8 @@ def test_robodojo_robot_description_and_doc_use_installed_robot_assets(tmp_path:
         assert "`left_arm/joint_state`" in link_doc and "reset(" not in link_doc
 
 
-def test_robotwin_robot_description_and_doc_without_assets() -> None:
-    with RoboTwinEnv(native_factory=lambda name: _FakeNativeRoboTwinTask(name)) as env:
+def test_robotwin_robot_description_and_doc_without_assets(robotwin_without_assets) -> None:
+    with RoboTwinEnv(repo_root=robotwin_without_assets, native_factory=_FakeNativeRoboTwinTask) as env:
         env.create_session(tasks="beat_block_hammer")
         robot = env.get_robot_description()[0]
         assert robot["name"] == "aloha-agilex" and "urdf" not in robot

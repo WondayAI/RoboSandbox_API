@@ -4,7 +4,7 @@
    and wire round-trip over RPC.
 2. Server-side zombie session idle auto-reaper (`session_idle_timeout_s`).
 3. Server-side sim-call timeout watchdog (`sim_call_timeout_s` -> `ENV_TIMEOUT`).
-4. Multi-Pod async RL worker pool (`demos/consumer/rl/parallel_rollouts.py`) and Slime error metadata.
+4. Multi-Pod async RL worker pool (`demos/consumer/rl/parallel_rollouts.py`) and rollout errors.
 """
 
 from __future__ import annotations
@@ -19,10 +19,11 @@ from typing import Any
 
 import pytest
 
-from demos.consumer.rl.parallel_rollouts import AsyncPodPool, PoolStats
-from demos.consumer.rl.slime_hooks import FallbackSlimeSample, generate_rollout
+from demos.consumer.rl.slime_hooks import rollout
 from robosandbox_api import (
     ERROR_CLASSIFICATION,
+    AsyncPodPool,
+    PoolStats,
     ErrorClassification,
     ErrorCode,
     SandboxError,
@@ -460,36 +461,19 @@ async def test_sim_call_timeout_with_main_thread_dispatcher() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slime_generate_rollout_attaches_fault_classification_on_error() -> None:
+async def test_slime_rollout_preserves_reset_error() -> None:
     class _BrokenEnv(FakeRobotEnv):
         def _on_reset(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
             raise SandboxError(ErrorCode.RESET_FAILED, "physics reset diverged")
 
-    class _Args:
-        task_name = "align_blocks"
-        env_cfg_type = "arx_x5"
-        image_encoding = "raw"
-        max_steps = 3
-        max_turns = 2
-        reuse_session = True
-        _session_ready = False
-
-    args = _Args()
-    env = _BrokenEnv()
-    try:
-        sample = FallbackSlimeSample(metadata={"task": "align_blocks", "seed": 1, "rollout_id": "r1"})
-        out = await generate_rollout(args, sample, {}, env=env, model=object())  # type: ignore[arg-type]
-        assert len(out) == 1
-        stub = out[0]
-        assert stub.remove_sample is True
-        assert stub.metadata["error_code"] == ErrorCode.RESET_FAILED.value
-        assert stub.metadata["fault_owner"] == "sim"
-        assert stub.metadata["retryable"] is True
-        assert stub.metadata["has_valid_reward"] is False
-        # Session-ready flag must be cleared on infra/sim failure so next rollout recreates cleanly.
-        assert args._session_ready is False
-    finally:
-        env.close()
+    with _BrokenEnv() as env:
+        env.create_session(tasks="align_blocks")
+        with pytest.raises(SandboxError, match="physics reset diverged") as error:
+            await rollout(env, agent=None, seed=1)
+        assert error.value.code == ErrorCode.RESET_FAILED
+        assert error.value.fault_owner == "sim"
+        assert error.value.retryable is True
+        assert error.value.has_valid_reward is False
 
 
 def test_module_split_and_statefulset_url_helper() -> None:
@@ -570,12 +554,9 @@ async def test_rpc_client_fails_fast_on_graceful_ws_close_1001() -> None:
 
 
 def test_pool_default_action_holds_readings_and_tools_reject_malformed_numbers() -> None:
-    """Pool hold actions follow the action spec, and RoboSandboxAdapter.act()
-    returns a recoverable tool error on malformed model arrays.
-    """
     import numpy as np
 
-    from demos.common.robot_harness import RoboSandboxAdapter
+    from demos.common.robot_harness.tools import take_action
     from robosandbox_api import field_spec, gripper_spec, pose_spec
     from robosandbox_api.base_env.rpc.pool import _default_action
     from tests.fake_env import FakeRobotEnv
@@ -610,10 +591,9 @@ def test_pool_default_action_holds_readings_and_tools_reject_malformed_numbers()
     with FakeRobotEnv() as env:
         env.create_session(tasks="align_blocks", num_envs=1, terminate_on_success=True)
         env.reset(seeds=[0])
-        tools = RoboSandboxAdapter(env)
-        bad = tools.act(delta={"left_arm": {"joint_state": [[0.1, 0.2], 0.3]}})  # type: ignore[dict-item]
-        assert bad.ok is False
-        assert "expects numeric floats" in bad.data["error"]
+        malformed = {"left_arm": {"joint_state": [[0.1, 0.2], 0.3]}}
+        with pytest.raises(SandboxError, match="action/left_arm/joint_state must be numeric"):
+            take_action(env, [0], [malformed])
 
 
 @pytest.mark.asyncio

@@ -8,21 +8,20 @@ from robosandbox_api import open_source
 from robosandbox_api.access import exam_view
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from demos.common.robot_harness import Harness, MockReActModel, build_context
+from demos.common.robot_harness import Agent, MockModel
 from demos.provider.mock_robot import DemoSourceRobotEnv
 
 
 async def main():
-    harness = Harness(MockReActModel(action_turns=2))
+    agent = Agent(MockModel())
     with open_source(DemoSourceRobotEnv) as env:
         env.create_session(tasks="align_blocks", max_steps=4)
         try:
-            env.reset(seeds=[42])
+            episode = env.reset(seeds=[42])
             with exam_view(env=env) as view:
-                ctx = build_context(view)
-                result = await harness.run_turn(ctx)
-            print("Task", result.instruction)
-            print("Tools", " -> ".join(call["tool"] for call in result.tool_trace))
+                print("Task", view.instructions[0])
+                result = await agent.run(view, episode_id=episode["episode_id"])
+            print("Tools", " -> ".join(result.tool_trace))
             print("Stopped", result.stop_reason)
             print("Examiner scores", env.finish()["scores"])
         finally:

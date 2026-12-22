@@ -30,7 +30,7 @@ Chunk step 2/2  env_ids=[0, 2]  counts=[4, 4, 4]
 Examiner scores [1.0, 1.0, 1.0]
 ```
 
-The second run uses one robot and end-effector poses. Expect `Examiner scores [1.0]`. Use `--action-horizon 1` to predict on every step. The [consumer guide](../../docs/consumer-guide.md#drive-a-batch-policy) explains how to replace the policy and read the effective session settings.
+The second run holds one robot at its current joint positions. Expect `Examiner scores [1.0]`. Use `--action-horizon 1` to predict on every step. The [consumer guide](../../docs/consumer-guide.md#drive-a-batch-policy) explains how to replace the policy and read the effective session settings.
 
 To exercise JPEG transport on the same CPU, install the RPC dependencies for Pillow and run
 
@@ -55,8 +55,8 @@ For one robot, `take_action([action])` executes one action. In parallel runs, us
 
 | I have… | Run this first | When I need more |
 | --- | --- | --- |
-| A running RPC service | [connect_rpc.py](basic/connect_rpc.py) runs one action on `align_blocks`. Try the [two-terminal walkthrough](../README.md#local-rpc-walkthrough). | [rpc_sessions.py](deployment/rpc_sessions.py) starts its own server by default and demonstrates batched tasks, async clients and candidate credentials. |
-| A Docker image | [inspect_docker.py](basic/inspect_docker.py) starts the image, prints a task description and removes the container. | [docker_rollouts.py](deployment/docker_rollouts.py) supports mounted packages, multi-slot rollouts and container reuse. |
+| A running RPC service | [connect_rpc.py](basic/connect_rpc.py) runs one action on `align_blocks`. Try the [two-terminal walkthrough](../README.md#local-rpc-walkthrough). | [rpc_sessions.py](deployment/rpc_sessions.py) runs two slots with an async client and starts its own server by default. |
+| A Docker image | [inspect_docker.py](basic/inspect_docker.py) starts the image, prints a task description and removes the container. | [docker_rollouts.py](deployment/docker_rollouts.py) runs two WonderSim slots. Add `--persistent` to connect a candidate with an episode grant. |
 
 Try the advanced RPC example and preview the Docker command on a CPU.
 
@@ -78,32 +78,46 @@ python demos/consumer/inference/run_inference.py
 
 Both use a scripted model that takes two actions. The mock robot scores two of four steps in the first script (`0.5`) and two of twenty in the second (`0.1`). See [how the model loop works](../common/README.md) to replace the model.
 
+To exercise the same loop on [RoboTwin](../../adapters/README.md#robotwin), run the following command in the simulator environment with assets installed under `third_party/RoboTwin/assets/`. The task configuration selects the robot. The scripted hold policy checks observation, action and scoring calls. A zero task score is expected.
+
+```bash
+python demos/consumer/inference/run_inference.py --provider robotwin \
+  --task beat_block_hammer --seed 0 --max-steps 4
+```
+
 Start `python demos/provider/serve.py` in a separate terminal. Then run the inference demo against the local RPC service.
 
 ```bash
 python demos/consumer/inference/run_inference.py --provider rpc --url ws://127.0.0.1:19100
 ```
 
-**Use an idle instance.** The inference demo calls `create_session` with `force=True`, which can replace an active session.
+Use an idle instance. Session creation fails if another session is active.
 
 For a simulator with its own dependencies, see [how to start RoboDojo or RoboTwin and connect a client](../../adapters/README.md#run-the-simulator-as-an-rpc-service).
 
 <details>
 <summary>Use a deployed model with SGLang and WonderSim</summary>
 
-For a deployed model, set `SANDBOX_URL` to the WebSocket address, `TOKEN_FILE` to the control credential file, `MODEL_DIR` to the model directory and `SANDBOX_IMAGE` to your OVRTX-enabled WonderSim image. The examples below use WonderSim and Qwen3.5. They require a running SGLang service and compatible versions of `aiohttp`, `torch` and `transformers`.
+For a deployed model, set `SANDBOX_URL` to the WebSocket address, `TOKEN_FILE` to the control credential file, and `MODEL_DIR` to the model directory. The examples below use WonderSim and Qwen3.5. They require a running SGLang service and compatible versions of `aiohttp`, `torch` and `transformers`.
 
 ```bash
 python demos/consumer/inference/run_inference.py \
   --provider rpc --url "$SANDBOX_URL" --token-file "$TOKEN_FILE" \
   --env-cfg-type dual_yam --max-turns 5 \
   --sglang-url http://127.0.0.1:30100 --model-dir "$MODEL_DIR"
+```
 
-python demos/consumer/inference/run_inference.py \
-  --provider docker --image "$SANDBOX_IMAGE" --docker-renderer ovrtx \
-  --wspkg-dir /data/wondersim --gpu 0 \
-  --env-cfg-type dual_yam --max-turns 5 \
-  --sglang-url http://127.0.0.1:30100 --model-dir "$MODEL_DIR"
+For a managed Docker container, use the same episode function inside `open_docker`. The [Docker example](deployment/docker_rollouts.py) shows how to configure mounts and start the container.
+
+```python
+import asyncio
+from robosandbox_api import DockerConfig, open_docker
+from demos.common.robot_harness import MockModel
+from demos.consumer.inference.run_inference import run_infer_episode
+
+with open_docker(DockerConfig(image="my-simulator:latest")) as env:
+    task = env.capabilities()["task_ids"][0]
+    print(asyncio.run(run_infer_episode(env, model=MockModel(), task_name=task)))
 ```
 
 See [WonderSim deployment](../../docs/wondersim.md#check-the-mounts-before-launch) for external robot models and OVRTX rendering.
@@ -125,64 +139,40 @@ Untrusted code also needs process and file isolation. See [session access](../..
 
 ## RL training
 
-The [Slime hooks](rl/slime_hooks.py) use the [shared model loop](../common/README.md) to record sampled tokens and their probabilities on each turn. The trainer gets rewards from `score()` and `finish()`. See the [Slime configuration](rl/slime_recipe.yaml) for a cluster example.
+Run both examples on a CPU after installing the RPC extras.
 
 ```bash
-# Start two local RPC services and run rollouts in parallel.
-python demos/consumer/rl/parallel_rollouts.py
-
-# Simulate two training steps on a CPU with a scripted model.
-python demos/consumer/rl/train_slime.py
+python demos/consumer/rl/slime_rollout.py
+python demos/consumer/rl/parallel_rollouts.py --task cover_blocks
 ```
 
-[parallel_rollouts.py](rl/parallel_rollouts.py) runs six rollouts on two local servers. [train_slime.py](rl/train_slime.py) uses a scripted policy and simulated training metrics by default.
+[slime_rollout.py](rl/slime_rollout.py) collects two trajectories with a scripted model. Two steps earn `0.5` and four earn `1.0`. Compare the assistant token count with the full response length. Only the assistant's sampled tokens contribute to the training loss. This example does no weight updates or checkpoint I/O.
 
-<details>
-<summary>Run SGLang and train against a Kubernetes cluster</summary>
-
-These commands require GPUs, model weights, Slime training dependencies and running simulator instances. Set `INFERENCE_GPU` and `TRAINING_GPU` to two available GPU IDs. Replace the model path, service names and tasks with values from your deployment.
+[parallel_rollouts.py](rl/parallel_rollouts.py) runs six episodes on two local RPC servers by default. `succeeded=6/6` counts completed rollouts. Each line also shows the task score. Supply `--urls ws://pod-0:19100,ws://pod-1:19100` or a StatefulSet to use existing instances.
 
 ```bash
-# Start the SGLang inference worker and router.
-CUDA_VISIBLE_DEVICES="$INFERENCE_GPU" python3 -m sglang.launch_server \
-  --model-path /path/to/Qwen3.5-4B \
-  --host 127.0.0.1 --port 30004 \
-  --dtype bfloat16 --mem-fraction-static 0.72 --trust-remote-code &
-
-python3 -m sglang_router.launch_router \
-  --host 127.0.0.1 --port 30100 \
-  --worker-urls http://127.0.0.1:30004 --policy cache_aware &
-
-# Train against an existing StatefulSet.
-# If /dev/shm is too small for weight updates, pass a shared directory with --ckpt-dir.
-CUDA_VISIBLE_DEVICES="$TRAINING_GPU" python demos/consumer/rl/train_slime.py \
-  --provider rpc \
-  --statefulset-name wondersim-server \
-  --headless-service wondersim-headless \
-  --k8s-namespace default \
-  --replicas 4 \
-  --token-file /run/secrets/sim_auth_token \
-  --tasks manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170@pi_x5_mobile,manual_03f405cc_b3e0_4f9d_b831_7a20183cff28@dual_yam \
-  --sglang-router http://127.0.0.1:30100 \
-  --sglang-workers http://127.0.0.1:30004 \
-  --model-dir /path/to/Qwen3.5-4B \
-  --rl-steps 10 --group-size 4 --max-turns 4
+python demos/consumer/rl/parallel_rollouts.py \
+  --statefulset-name wondersim-server --headless-service wondersim-headless \
+  --namespace default --replicas 4 --token-file "$TOKEN_FILE" \
+  --task manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170 --env-cfg pi_x5_mobile
 ```
 
-</details>
+### Connect Slime
+
+Use [slime_recipe.yaml](rl/slime_recipe.yaml) with Slime's `train.py` via `--custom-config-path`. Keep your usual Slime model, data, SGLang and training settings. Run with the repository root on `PYTHONPATH` and the SDK with RPC extras installed on each rollout worker.
+
+- Set `SANDBOX_URL` and `TOKEN_FILE` on the worker. Give each worker a dedicated RPC service. The example runs one episode at a time per worker.
+- Edit `task_name` and `env_cfg_type` to match that service. Include an integer `seed` in each sample's metadata, for example `{"prompt":"align_blocks","metadata":{"seed":42}}`. The environment provides the actual robot instruction.
+- [generate_rollout](rl/slime_hooks.py) uses Slime's router address, checkpoint and sampling parameters. It returns the sample with tokens, log probabilities, loss mask and image inputs. `compute_rm` returns the official episode score. Slime handles optimization and weight updates.
 
 ## Expert replay
 
-For a first run on a shared service, use [wondersim.py](wondersim.py). The advanced script below adds custom recordings, saved frames and a baseline check.
-
-The [replay script](expert_replay/replay.py) includes an [end-effector trace for `pi_x5_mobile`](expert_replay/assets/sample_211_pi_x5_ee_trace.json). Use a simulator that supports task `manual_88f3f176_8bf3_4c28_8dca_786b9fa5e170`. The built-in Source demo does not provide this task.
-
-`--verify-nop` first checks the score when the robot holds its pose. The script then replays the recorded actions and checks the official score.
-
-Set `SANDBOX_URL` and `TOKEN_FILE` to the WebSocket address and control credential file of an idle service. Replay can replace an existing session.
+[WonderSim](wondersim.py) uses the [bundled recording](expert_replay/assets/sample_211_pi_x5_ee_trace.json) by default. To use a custom recording, pass a JSON file with `task_name`, `env_cfg_type`, `seed` and a list of `actions`. The script reads the same robot configuration for container startup and session creation.
 
 ```bash
-python demos/consumer/expert_replay/replay.py \
-  --provider rpc --url "$SANDBOX_URL" --token-file "$TOKEN_FILE" \
-  --env-cfg-type pi_x5_mobile --verify-nop
+python demos/consumer/wondersim.py --hold
+python demos/consumer/wondersim.py --run
+python demos/consumer/wondersim.py --run --trace /path/to/trace.json
 ```
+
+`--hold` keeps the current pose. `--run` replays the actions. Both use the recording's seed and step budget and stop on success. Compare `Score` and `Goal reached` across the two runs. See the [WonderSim guide](../../docs/wondersim.md) for service credentials and Docker options.

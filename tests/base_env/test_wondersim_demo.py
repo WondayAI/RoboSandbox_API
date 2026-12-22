@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from demos.common.robot_harness.actions import make_action
+from demos.consumer.expert_replay.actions import make_action
 from demos.consumer import wondersim
 from demos.consumer.deployment import docker_rollouts
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -138,8 +138,9 @@ def test_managed_docker_launch_and_cleanup(monkeypatch, tmp_path, capsys):
     pose = [0.3, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]
     actions = [{"left_arm": {"ee_pose": pose}, "right_arm": {"ee_pose": pose}}] * 2
     trace.write_text(json.dumps({**TRACE, "task_name": "align_blocks", "actions": actions}))
-    monkeypatch.setattr(wondersim, "TRACE", trace)
-    monkeypatch.setattr(sys, "argv", ["wondersim.py", "--image", "wondersim:sample", "--run", "--startup-timeout", "15"])
+    monkeypatch.setattr(sys, "argv", [
+        "wondersim.py", "--image", "wondersim:sample", "--run", "--trace", str(trace), "--startup-timeout", "15",
+    ])
     wondersim.main()
     output = capsys.readouterr().out
     assert "WonderSim ready" in output and "Steps 2" in output
@@ -167,9 +168,8 @@ def test_docker_uses_the_recorded_robot_and_stops_on_done(monkeypatch, tmp_path,
         env = launch.return_value.__enter__.return_value
         env.health.return_value = {"ready": True}
         env.capabilities.return_value = {"task_ids": [TRACE["task_name"]]}
-        env.create_session.return_value = {"task_specs": [SAMPLE_SPEC]}
         env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
-        env.get_obs.return_value = {"observations": [{"state": HOLD_STATE}]}
+        env.get_obs.return_value = {"observations": [{"state": HOLD_STATE, "instruction": "test", "vision": {}}]}
         env.take_action.return_value = {"observations": [{}], "dones": [True], "rewards": [1.0]}
         env.finish.return_value = {"scores": [0.25], "goal_success": [False], "step_counts": [1]}
         with pytest.raises(SystemExit) as result:
@@ -195,13 +195,65 @@ def test_cleanup_only_after_session_creation():
     env.close_session.assert_not_called()
 
     env.create_session.side_effect = None
-    env.create_session.return_value = {"task_specs": [SAMPLE_SPEC]}
-    env.get_obs.return_value = {"observations": [{"state": "initial"}]}
+    env.action_spec = SAMPLE_SPEC["metadata"]["action_spec"]
+    env.get_obs.return_value = {"observations": [{"state": "initial", "instruction": "test", "vision": {}}]}
     env.take_action.side_effect = SandboxError(ErrorCode.ENV_TIMEOUT, "simulation timeout")
     policy = Mock(return_value={"right_ee": {"joint_state": [1.0]}})
     with pytest.raises(SandboxError, match="simulation timeout"):
         wondersim.run_episode(env, TRACE, policy=policy)
-    policy.assert_called_once_with({"state": "initial"})
+    policy.assert_called_once_with(env.get_obs.return_value["observations"][0])
     env.take_action.assert_called_once_with([policy.return_value])
     env.finish.assert_not_called()
     env.close_session.assert_called_once()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_docker_rollout_controls_both_slots(monkeypatch, capsys, persistent):
+    from robosandbox_api import connect_rpc
+
+    with DemoSourceRobotEnv() as env:
+        server = RpcEnvServer(env, ServerConfig(port=0, auth_token="test-token"))
+        await server.start()
+        try:
+            argv = ["docker_rollouts.py", "--image", "wondersim:sample"]
+            with patch.object(docker_rollouts, "open_docker") as managed, patch.object(
+                docker_rollouts, "start_docker"
+            ) as start:
+                client = connect_rpc(server.url, auth_token="test-token")
+                if persistent:
+                    argv.append("--persistent")
+                    start.return_value.__enter__.return_value.connect.return_value = client
+                else:
+                    managed.return_value = client
+                monkeypatch.setattr(sys, "argv", argv)
+                await asyncio.to_thread(docker_rollouts.main)
+            assert env.health()["active_session_id"] is None
+            assert "Executed [True, True]" in capsys.readouterr().out
+        finally:
+            await server.stop()
+
+
+async def test_hold_uses_custom_recording_seed_and_budget(tmp_path, monkeypatch, capsys):
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps({**TRACE, "seed": 63, "actions": TRACE["actions"][:2]}))
+    monkeypatch.delenv("TOKEN_FILE", raising=False)
+    with SampleServer() as env:
+        server = RpcEnvServer(env, ServerConfig(port=0))
+        await server.start()
+        try:
+            monkeypatch.setattr(sys, "argv", ["wondersim.py", "--url", server.url, "--trace", str(trace), "--hold"])
+            with (
+                patch.object(env, "_on_reset", wraps=env._on_reset) as reset,
+                patch.object(env, "_on_take_action", wraps=env._on_take_action) as take_action,
+            ):
+                await asyncio.to_thread(wondersim.main)
+                assert reset.call_args.args[1]["seeds"] == [63]
+                assert take_action.call_count == 2
+                for call in take_action.call_args_list:
+                    action = call.args[1][0]
+                    for arm in ("left_arm", "right_arm"):
+                        np.testing.assert_array_equal(action[arm]["joint_state"], np.zeros(6))
+            assert "Steps 2" in capsys.readouterr().out
+            assert env.health()["active_session_id"] is None
+        finally:
+            await server.stop()

@@ -17,7 +17,7 @@ def add_docker_args(group):
     group.add_argument("--startup-timeout", type=float, default=180.0, help="Seconds to wait for /readyz")
 
 
-def build_wondersim_config(args, *, env_cfg_type, **options) -> DockerConfig:
+def build_wondersim_config(args, *, env_cfg_type) -> DockerConfig:
     volumes = {}
     if args.robots_dir:
         volumes[args.robots_dir] = "/opt/wondersim/builtin_shared_assets/Robots:ro"
@@ -32,7 +32,6 @@ def build_wondersim_config(args, *, env_cfg_type, **options) -> DockerConfig:
         renderer=args.renderer,
         tmpfs_size="8g",
         startup_timeout_s=args.startup_timeout,
-        **options,
     )
 
 

@@ -6,18 +6,18 @@ import os
 import sys
 from pathlib import Path
 
-from robosandbox_api import SandboxError, connect_rpc, iter_fields, open_docker
+from robosandbox_api import connect_rpc, hold_action, iter_fields, open_docker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from adapters.wondersim import WonderSimRpcEnv
 from demos.common.docker_launch import (
     add_docker_args,
     build_wondersim_config,
     preview_command,
 )
-from demos.common.robot_harness.actions import make_action
+from demos.consumer.expert_replay.actions import make_action
 
 TRACE = Path(__file__).parent / "expert_replay" / "assets" / "sample_211_pi_x5_ee_trace.json"
-REQUEST_TIMEOUT_S = 1200  # The first simulation call may need to load a large scene.
 
 
 def run_episode(env, trace, policy=None):
@@ -26,7 +26,7 @@ def run_episode(env, trace, policy=None):
     A recorded step moves one arm. The other fields hold their current readings.
     """
     print("Creating a session and loading the scene...", flush=True)
-    session = env.create_session(
+    env.create_session(
         tasks=trace["task_name"],
         env_cfg_type=trace["env_cfg_type"],
         num_envs=1,
@@ -37,15 +37,14 @@ def run_episode(env, trace, policy=None):
         force=False,
     )
     try:
-        spec = (session.get("task_specs") or [{}])[0] if isinstance(session, dict) else {}
-        metadata = spec.get("metadata") or {}
-        print("Instruction", spec.get("instruction") or trace["task_name"])
-        print("Cameras", list(metadata.get("camera_spec") or {}))
-        print("Action fields", [f"{p}/{f}" for p, f, _ in iter_fields(metadata.get("action_spec"))])
         env.reset(seeds=[trace["seed"]])
         print("Running up to", len(trace["actions"]), "steps.", flush=True)
         for step, recorded_action in enumerate(trace["actions"], start=1):
             obs = env.get_obs()["observations"][0]
+            if step == 1:
+                print("Instruction", obs["instruction"])
+                print("Cameras", list(obs["vision"]))
+                print("Action fields", [f"{p}/{f}" for p, f, _ in iter_fields(env.action_spec)])
             action = make_action(obs, env.action_spec, action=recorded_action) if policy is None else policy(obs)
             result = env.take_action([action])
             if result["dones"][0]:
@@ -79,20 +78,6 @@ def check_sandbox(env, trace):
         raise RuntimeError("This sample needs JPEG camera support.")
 
 
-def connect_to_service(args):
-    from adapters.wondersim import WonderSimRpcEnv
-
-    token = args.token_file.read_text(encoding="utf-8").strip() if args.token_file else None
-    if token == "":
-        raise ValueError("The control credential file is empty.")
-    return connect_rpc(
-        args.url,
-        auth_token=token,
-        request_timeout_s=REQUEST_TIMEOUT_S,
-        env_cls=WonderSimRpcEnv,
-    )
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group()
@@ -101,7 +86,9 @@ def main():
     parser.add_argument(
         "--token-file", type=Path, default=os.getenv("TOKEN_FILE"), help="RPC credential file (TOKEN_FILE)"
     )
+    parser.add_argument("--trace", type=Path, default=TRACE, help="JSON recording with task, robot, seed and actions")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hold", action="store_true", help="Hold the current pose for the same step budget")
     mode.add_argument("--run", action="store_true", help="Replay one episode after the service check")
     mode.add_argument("--dry-run", action="store_true", help="Preview --image and its mounts without starting Docker")
     add_docker_args(parser.add_argument_group("Docker"))
@@ -111,41 +98,37 @@ def main():
     if not args.url and not args.image:
         parser.error("Set SANDBOX_URL, pass --url or start a container with --image.")
 
-    trace = json.loads(TRACE.read_text(encoding="utf-8"))
+    trace = json.loads(args.trace.read_text(encoding="utf-8"))
     if args.image is not None:
         config = build_wondersim_config(args, env_cfg_type=trace["env_cfg_type"])
         if args.dry_run:
             print(preview_command(config))
             return
         print("Starting WonderSim with Docker...", flush=True)
-        from adapters.wondersim import WonderSimRpcEnv
-
-        sandbox = open_docker(
-            config,
-            request_timeout_s=REQUEST_TIMEOUT_S,
-            env_cls=WonderSimRpcEnv,
-        )
+        sandbox = open_docker(config, env_cls=WonderSimRpcEnv)
     else:
-        sandbox = connect_to_service(args)
+        token = args.token_file.read_text().strip() if args.token_file else None
+        if token == "":
+            raise ValueError("The control credential file is empty.")
+        sandbox = connect_rpc(args.url, auth_token=token, env_cls=WonderSimRpcEnv)
 
     print("Task", trace["task_name"], "Robot", trace["env_cfg_type"], "Seed", trace["seed"], flush=True)
     with sandbox as env:
         check_sandbox(env, trace)
-        if not args.run:
+        if not (args.run or args.hold):
             print("Check passed. Add --run to replay the episode.")
             return
-        report = run_episode(env, trace)
+
+        def hold(obs):
+            return hold_action(obs, env.action_spec)
+
+        report = run_episode(env, trace, policy=hold if args.hold else None)
         print("Steps", report["step_counts"][0])
         print("Score", report["scores"][0])
         print("Goal reached", report["goal_success"][0])
-        if not report["goal_success"][0]:
+        if args.run and not report["goal_success"][0]:
             raise SystemExit(2)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SandboxError as exc:
-        raise SystemExit(f"{exc.code.value} (retryable={exc.retryable}): {exc}") from exc
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise SystemExit(str(exc)) from exc
+    main()
