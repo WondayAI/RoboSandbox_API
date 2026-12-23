@@ -2,18 +2,28 @@
 
 # Session Access & Isolation
 
-The **examiner** creates a session with full access to the environment and calls `reset()`. The **candidate** joins the current episode with `link_session` or its evaluation helper, `exam_view`. Joining reads the latest snapshot without resetting the task or taking an action.
+The **examiner** owns the full environment (`create_session`, `reset`, `score`, `finish`, `abort`, `close_session`). The **candidate** joins an already-reset, fixed-length episode through `exam_view` (same process) or `link_session` (separate process / remote) with read/act access only — never seeing seeds, scores, success flags, `privileged_info`, or `extensions`.
 
-[Same-process view](#run-a-trusted-policy-in-the-same-process) · [Separate-process candidate](#run-the-candidate-in-a-separate-process) · [Link reference](#session-link-reference) · [Public visibility](#what-the-candidate-can-see) · [Revocation](#when-access-ends)
+**Jump to:** [Same-process view](#run-a-trusted-policy-in-the-same-process) · [Separate-process candidate](#run-the-candidate-in-a-separate-process) · [Link reference](#session-link-reference) · [Public visibility](#what-the-candidate-can-see) · [Revocation](#when-access-ends)
 
-Both entry points accept `(*, env=None, auth=None, sensors=None)`. Pass exactly one of `env` or `auth`. An `env` can come from Source, RPC or Docker. To use `auth`, host the environment on an [RPC server with authentication enabled](../demos/README.md#local-rpc-walkthrough). Only the `env` form accepts a sensor selection. The credential already fixes the visible sensors.
+```text
+Examiner (control token)                     Candidate (scoped SessionAuth)
+  create_session(terminate_on_success=False)
+  reset(seeds=[...])
+  issue_token(env, ttl_s=900) ─────────────► link_session(auth=auth)
+                                               loop: get_obs() -> take_action()
+  revoke_token(env, auth.grant_id) ◄────────── (stops or reaches max_steps)
+  finish() -> official scores & verdict
+```
 
-| Where the policy runs | How it joins | How access is limited |
+| Where the policy runs | Entry point | How access is enforced |
 | --- | --- | --- |
-| Trusted code in the examiner's process | `exam_view(env=env)` | The view exposes a limited set of methods to prevent accidental misuse. |
-| A separate candidate process | `link_session(auth=auth)` | The server checks the credential, episode and permitted operation on every request. |
+| Trusted code in examiner process | `exam_view(env=env)` | Exposes only public read/act methods to prevent accidental leakage. |
+| Separate / untrusted process | `link_session(auth=auth)` | RPC server enforces credential, episode binding, and public-field policy on every call. |
 
-Use a fixed step limit and leave `terminate_on_success=False` and `auto_reset=False` when creating the session. A link requires both flags to be false. The candidate can stop its policy early. Only the examiner can reset, score, finish or abort the batch and release the session.
+> **Required session flags:** Create the session with a fixed `max_steps`, `terminate_on_success=False`, and `auto_reset=False`. Both `exam_view` and `link_session` accept `(*, env=None, auth=None, sensors=None)` (pass exactly one of `env` or `auth`; `sensors` applies only to the `env` form because `auth` already fixes visible sensors).
+
+---
 
 ## Run a trusted policy in the same process
 
@@ -31,15 +41,15 @@ with open_source(DemoSourceRobotEnv) as env:
     print(env.finish()["scores"])
 ```
 
-Python code in the same process can read process memory. Use this approach only with trusted code, even when the simulator runs remotely or in Docker.
+Use same-process views only for trusted code (Python code in the same process can inspect process memory).
+
+---
 
 ## Run the candidate in a separate process
 
-The examiner opens the full environment with `connect_rpc` or `open_docker`. The server needs a control credential to issue a `SessionAuth`. For a local Source environment, first host the same instance with `RpcEnvServer`, as shown in the [examiner demo](../demos/consumer/evaluation/examiner.py).
+Host the environment on an authenticated RPC server (via `connect_rpc`, `open_docker`, or `RpcEnvServer`). Run `python demos/consumer/evaluation/examiner.py` (with `.[rpc]`) to see a complete runnable two-process example.
 
 ### Examiner
-
-Your evaluation platform provides `launch_and_wait`. It starts an isolated candidate process, delivers the credential and waits for the policy to exit.
 
 ```python
 from robosandbox_api import connect_rpc
@@ -51,7 +61,7 @@ with connect_rpc(url, auth_token=control_secret) as env:
         env.reset(seeds=[42])
         auth = issue_token(env, ttl_s=900)
         try:
-            launch_and_wait(auth)
+            launch_and_wait(auth)  # pass SessionAuth via stdin/IPC, never CLI args or logs
         finally:
             revoke_token(env, auth.grant_id)
         print(env.finish()["scores"])
@@ -59,7 +69,7 @@ with connect_rpc(url, auth_token=control_secret) as env:
         env.close_session()
 ```
 
-`issue_token(env, *, ttl_s=900, sensors=None, endpoint=None)` returns a `SessionAuth` with `endpoint`, `token`, `grant_id` and `expires_at`. Send only this credential to the candidate. For example, send `dataclasses.asdict(auth)` over a secure interprocess channel and reconstruct it with `SessionAuth(**data)`. Keep credentials out of logs, URLs and command-line arguments. Isolate the candidate from the examiner's memory, container management interfaces, service credentials and simulator files.
+`issue_token(env, *, ttl_s=900, sensors=None, endpoint=None)` returns a `SessionAuth` (`endpoint`, `token`, `grant_id`, `expires_at`). Serialize with `dataclasses.asdict(auth)` over a secure channel (e.g. stdin/IPC) and reconstruct with `SessionAuth(**data)`.
 
 ### Candidate
 
@@ -75,56 +85,63 @@ def candidate(auth, policy):
             print("Steps per slot", result["step_counts"])
 ```
 
-The policy returns one action per observation in the requested order. For `ids = [2, 0]` its first action goes to slot 2. Read that slot's status at `result["dones"][2]` in the [action result](base-env-api.md#take_action). To send one action for every slot, omit `env_ids`.
-
-Run [`python demos/consumer/evaluation/demo_policy.py --stagger`](../demos/consumer/evaluation/demo_policy.py) to see one slot finish before the others and drop out of the next action request.
+---
 
 ## Session link reference
 
-| Call on `view` | Result |
+| Call / Property on `view` | Behavior |
 | --- | --- |
-| `initial_obs(env_ids=None)` | A list of frames copied from the moment the candidate joined, in requested order. No simulator call. |
-| `get_obs(env_ids=None)` | Fresh `observations`, `step_counts` and `dones` in requested order. |
-| `take_action(actions, env_ids=None)` | One action per requested ID. Returns `step_counts`, `dones` and `executed` for **all slots in session order**. |
-| `take_action_chunk(action_chunks, env_ids=None)` | If supported, runs one sequence per selected slot in request order. Returns `step_counts`, `dones`, `executed_steps` and one `cancelled` flag. |
-| `recover_action(request_id)` | Query a pending RPC action issued through this link. |
-| `cancel_chunk(env_ids=None)` | Requests cancellation at the next step boundary if supported. Check the chunk result for actual progress. |
-| `get_doc()`, `get_meta_info(env_ids=None)`, `get_robot_description(env_ids=None)` | Local documentation and metadata or robot descriptions built from the public specs. |
-| `close()` | Disconnects this link and leaves the session open. A context manager does this on exit. |
+| `initial_obs(env_ids=None)` | Cached join-time snapshot in requested order (no simulator call). |
+| `get_obs(env_ids=None)` | Fresh `observations`, `step_counts`, and `dones` in requested order. |
+| `take_action(actions, env_ids=None)` | One action per requested ID; returns `step_counts`, `dones`, `executed` (and filtered `info`) in **full session order**. |
+| `take_action_chunk(action_chunks, env_ids=None)` | Executes chunk per selected slot if supported; returns full-session progress + `cancelled`. |
+| `recover_action(request_id)` | Queries a `pending` RPC action issued on this same link without re-dispatching. |
+| `cancel_chunk(env_ids=None)` | Requests cooperative cancellation at the next step boundary. |
+| `get_doc()`, `get_meta_info(env_ids=None)`, `get_robot_description(env_ids=None)` | Public-spec documentation, metadata, and robot layout (URDF host paths stripped). |
+| `close()` | Disconnects the link while leaving the examiner's session open. |
+| **Properties** | `num_envs`, `task_names`, `instructions`, `task_specs`, `action_spec` (slot 0), `step_counts`, `active_env_ids`, `is_done`. |
 
-`view.num_envs`, `view.task_names`, `view.instructions` and `view.task_specs` describe the session at join time. `view.step_counts`, `view.active_env_ids` and `view.is_done` start from that snapshot and update after this link's action calls. `is_done` means every slot has stopped. If another client moves the robots, read the counts and flags returned by `get_obs()` directly.
+<details>
+<summary><strong>Async equivalents &amp; filtered diagnostics</strong></summary>
 
-Both action methods can include `info`. The link exposes only approved diagnostics, including public action dimensions and the affected slot, step and declared parts for `TargetNotApplied`. Private diagnostic entries are omitted. Hidden failures raise `OperationFailed` with a fixed message and the write state. Provider text, scores, fault attribution and retry advice stay private.
+- **Async API:** Use `async with await link_session_async(auth=auth) as view` or `exam_view_async(...)`, and `issue_token_async` / `revoke_token_async` on the examiner side. `get_obs`, `take_action`, `take_action_chunk`, `recover_action`, `cancel_chunk`, and `close` are `async`; properties and `initial_obs` / `get_doc` / `get_meta_info` / `get_robot_description` stay synchronous.
+- **Error & diagnostic filtering:** Links expose only approved public diagnostics (`TargetNotApplied` with slot, step, declared parts, and public reason; `InvalidAction` with public field path and dimensions). Private/internal failures raise `OperationFailed` with fixed messaging and `write_state`, hiding provider stack traces, scores, fault attribution, and retry advice. See [Error Handling](error-handling.md#4-sessionlink-visibility-policy).
 
-If an action is `pending` and the error includes `details["request_id"]`, call `view.recover_action(request_id)` on that same link. A query checks the original authorization and returns the same filtered result without sending another action. See [error handling](error-handling.md).
+</details>
 
-For portability, use every ID in `view.active_env_ids` and stop when the list is empty. Only providers with `supports_independent_step` allow omitting an unfinished slot. The link has no `capabilities()` method. RoboTwin has only slot 0. Use distinct integer IDs for actions. Over RPC, explicit IDs require a [compatible server](base-env-api.md#take_action).
-
-For an asynchronous client, use `async with await link_session_async(auth=auth) as view` or `exam_view_async`. Await `get_obs`, `take_action`, `take_action_chunk`, `recover_action`, `cancel_chunk` and an explicit `close`. Properties, `initial_obs`, `get_doc`, `get_meta_info` and `get_robot_description` remain synchronous. Asynchronous RPC and Docker examiners can use `issue_token_async` and `revoke_token_async`.
+---
 
 ## What the candidate can see
 
-By default, the candidate can read available RGB images, declared public robot state, task instructions and action specs. The link withholds seeds, rewards, scores, success flags, termination reasons, `privileged_info`, `extensions`, provider URDF files and undeclared state.
+- **Visible by default:** RGB camera images, declared public robot `state`, `instruction`, `time`, `action_spec`, `bench_name`, `task_name`, `env_cfg_type`, and robot part dimensions (`joint_dim` / `control_dim`).
+- **Always withheld:** `privileged_info`, `extensions`, seeds, rewards, scores, `goal_success`, `terminal_reason`, undeclared state fields, and provider URDF file paths.
+- **Independent sensor permissions:** Collect depth & calibration on the session (`create_session(sensors=SensorConfig(depth=True, calibration=True))`) and selectively grant only what the candidate should see (`issue_token(env, sensors=SensorConfig(calibration=True))` or `exam_view(env=env, sensors=...)`).
 
-For slot `i`, read the task from `view.task_specs[i]`. The [simulator adapters](../adapters/README.md#read-the-policy-configuration) also expose `bench_name` and the resolved `env_cfg_type`. Use `view.task_specs[i]["metadata"]["action_spec"]` for that slot's command fields. `view.action_spec` describes only slot 0. Under `view.get_robot_description(env_ids=[i])[0]["parts"]`, `joint_dim` counts arm joints and `control_dim` counts independent end-effector commands when known.
+<details>
+<summary><strong>Full public-field &amp; mobile-robot filtering rules</strong></summary>
 
-A state field reaches the candidate only when the slot's `state_spec` declares it with a standard [part and field name](base-env-api.md#parts-and-fields), it is not marked `privileged` and its `source` is not `ground_truth`. On a mobile robot, a reading measured from the scene-fixed `env` frame reveals where the robot is, so it is withheld. So is camera `extrinsics`, because a scene camera's pose relative to the moving base reveals the base's motion. Readings in `odom`, `base`, `heading`, `ee`, `tcp` or `camera` pass unless they are measured from `env`. See [candidate access](base-env-api.md#candidate-access) for the full rules.
+A `state/{part}/{field}` reading passes to the candidate only when:
+1. `state_spec` declares it with a standard [Robot Data Format v2.0 part and field name](base-env-api.md#parts-and-fields).
+2. `privileged` is not `True` and `source != "ground_truth"`.
+3. On **mobile robots** (`robot_spec.is_mobile=True` or any `base` part present): only frames in `odom`, `base`, `heading`, `ee`, `tcp`, or `camera` pass; fields measured from `env` (or `base` when `robot_spec.base_link == "env"`) and camera `extrinsics` are withheld so scene-fixed poses cannot reveal chassis location/motion.
 
-The examiner controls sensor collection and visibility separately. For example, create the session with `SensorConfig(depth=True, calibration=True)` to collect both types of data. Use `issue_token(env, sensors=SensorConfig(calibration=True))` to share only calibration data from those two sensors. For a local view, set the same permissions with `exam_view(env=env, sensors=...)`.
+See [Candidate access](base-env-api.md#candidate-access) in the API reference.
+
+</details>
+
+---
 
 ## When access ends
 
-- Expired or revoked credentials prevent further server reads and actions, including on an open connection. The candidate retains any data already delivered.
-- A full or partial reset, `finish()`, `abort()`, session closure, instance reclamation or a server restart invalidates the episode's credentials. Disconnecting the candidate leaves the examiner's environment open.
-- The server checks the session binding and permissions on each request. After an interruption, the SDK reconnects with the same credential. If the server cannot issue or verify it, the operation fails without granting full access.
-- Docker runs the RPC server inside the container. A loopback address works only on the same host. For remote candidates, provide a reachable, encrypted endpoint and pass `endpoint="wss://..."` when issuing the credential.
-
-Run `python demos/consumer/evaluation/examiner.py` to see how the [examiner](../demos/consumer/evaluation/examiner.py) starts a [separate candidate](../demos/consumer/evaluation/candidate.py), delivers the credential and revokes it.
+- Expired or revoked credentials immediately block further reads and actions even on open WebSockets.
+- Any full or partial `reset()`, `finish()`, `abort()`, `close_session()`, session replacement, or server restart invalidates all existing episode credentials.
+- Disconnecting a candidate link never closes the examiner's session.
+- For remote candidates against Docker containers (which bind `127.0.0.1` by default), expose a reachable TLS endpoint and pass `endpoint="wss://..."` to `issue_token(...)`.
 
 ---
 
 ## Next steps
 
 - [Consumer Guide](consumer-guide.md#drive-a-batch-policy) — Drive a multi-slot batch policy over a session link
-- [BaseEnv API Reference](base-env-api.md#candidate-access) — Full public-field filtering rules
-- [Evaluation Demos](../demos/consumer/README.md#evaluate-a-candidate) — Runnable local and isolated examples
+- [Error Handling](error-handling.md#4-sessionlink-visibility-policy) — Exact redaction rules for errors and `info`
+- [Evaluation Demos](../demos/consumer/README.md#evaluate-a-candidate) — Runnable `local_exam.py` and `examiner.py`

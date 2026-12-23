@@ -2,24 +2,24 @@
 
 # Environments & Transports
 
-Quick reference for connecting to an environment across **Source**, **RPC**, and **Docker**, inspecting its specs at runtime, and configuring transport limits.
+Switch seamlessly between **Source** (in-process), **WebSocket RPC (`3.0`)**, **Docker**, and **Kubernetes `AsyncPodPool`** without changing your policy loop.
 
-For a step-by-step policy tutorial, start with the [Consumer Guide](consumer-guide.md). For full signatures, see the [BaseEnv API Reference](base-env-api.md).
+For a policy walkthrough, start with the [Consumer Guide](consumer-guide.md). For full config fields and method contracts, see the [Complete API & Data Format Reference](base-env-api.md).
 
 ---
 
 ## 1. Choose a transport
 
-Install `python -m pip install -e .` for Source environments, or `python -m pip install -e '.[rpc]'` for RPC and Docker.
+Install `python -m pip install -e .` for Source environments, or `python -m pip install -e '.[rpc]'` for RPC, Docker, and `AsyncPodPool`.
 
-| Transport | Sync entry point | Async entry point | Cleanup on context exit |
+| Transport | Sync Entry Point | Async Entry Point | Context Exit Cleanup |
 | --- | --- | --- | --- |
 | **Source** (in-process) | `open_source(EnvClass)` | — | Closes session and environment |
 | **RPC** (remote server) | `connect_rpc(url, auth_token=...)` | `connect_rpc_async(url, auth_token=...)` | Disconnects client (call `close_session()` explicitly) |
-| **Docker** (local container) | `open_docker(config)` | `open_docker_async(config)` | Stops and removes container |
-| **Multi-Pod pool** (K8s) | — | `AsyncPodPool(urls, auth_token=...)` | Releases leases and closes sessions |
+| **Docker** (local container) | `open_docker(config)` | `open_docker_async(config)` | Disconnects client, stops and removes container |
+| **Multi-Pod Pool** (K8s) | — | `AsyncPodPool(urls, auth_token=...)` | Releases Pod leases and closes sessions |
 
-All four expose the same episode loop:
+All four share the identical episode loop:
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -39,13 +39,13 @@ with open_source(DemoSourceRobotEnv) as env:
         env.close_session()
 ```
 
-Replace `open_source(...)` with `connect_rpc(...)` or `open_docker(...)` without changing the loop. Pass `env_cls` / `async_env_cls` when a benchmark provides a specialized client subclass (for example `WonderSimRpcEnv`).
+Replace `open_source(...)` with `connect_rpc(...)` or `open_docker(...)` without changing anything inside the `with` block. Pass `env_cls` / `async_env_cls` for benchmark-specific clients (e.g. `WonderSimRpcEnv` / `AsyncWonderSimRpcEnv`).
 
 ---
 
 ## 2. Inspect specs at runtime
 
-Before reserving slots, call `env.capabilities()` (or `env.get_doc()`) to list available tasks. After `create_session()`, inspect metadata, robot descriptions, or human-readable docs:
+Call `env.capabilities()` (or `env.get_doc()`) before reserving slots. After `create_session()`, inspect structured specs or robot kinematics:
 
 ```python
 from demos.provider.mock_robot import DemoSourceRobotEnv
@@ -55,34 +55,44 @@ with open_source(DemoSourceRobotEnv) as env:
     env.create_session(tasks="align_blocks")
     try:
         meta = env.get_meta_info()[0]
-        print(meta["action_spec"]["left_arm"]["ee_pose"])    # shape [7], unit m, frame base
-        print(meta["state_spec"]["left_arm"]["joint_state"]) # shape [6], unit rad, measured
+        print(meta["action_spec"]["left_arm"]["ee_pose"])     # shape [7], unit m, frame base
+        print(meta["state_spec"]["left_arm"]["joint_state"])  # shape [6], unit rad, measured
 
         robot = env.get_robot_description()[0]
-        print(robot["control_mapping"][0]["path"])           # left_arm/ee_pose
-        print(robot["parts"]["left_arm"]["joint_dim"])       # 6
+        print(robot["control_mapping"][0]["path"])            # left_arm/ee_pose
+        print(robot["parts"]["left_arm"]["joint_dim"])        # 6
     finally:
         env.close_session()
 ```
 
-- `get_meta_info(env_ids=None)` and `get_robot_description(env_ids=None)` return lists in the requested slot order (or all slots when omitted), on both control connections and [session links](session-access.md).
-- `state_spec` describes `obs["state"][part][field]`, `action_spec` describes valid actions per part, and `camera_spec` describes `obs["vision"][camera]`. See [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20).
+- `get_meta_info(env_ids=None)` and `get_robot_description(env_ids=None)` return lists in requested slot order on both control connections and [session links](session-access.md).
+- `state_spec`, `action_spec`, and `camera_spec` follow [Robot Data Format v2.0](base-env-api.md#robot-data-format-v20).
 
 ---
 
 ## 3. Runtime & transport controls
 
-- **Episode termination**: `create_session(..., terminate_on_success=False)` records success and runs to `max_steps` (required for candidate links). Set `True` to stop early on success.
-- **Sensors & encoding**: Request `sensors=SensorConfig(depth=True, calibration=True)` and `image_encoding="jpeg"` (check `capabilities()` first). RPC decodes JPEG frames to RGB `uint8` arrays by default (`decode_images=True`).
-- **Message size limits**: RPC and Docker clients accept responses up to **1 GiB** by default (`max_message_bytes`); servers limit requests to **64 MiB**. Oversized responses raise `SandboxError(ErrorCode.CAPACITY_EXCEEDED)` without retrying.
-- **Concurrent reads & cancellation**: Call `get_obs()` during a long action to read the latest committed snapshot, and `cancel_chunk(env_ids=None)` to stop a chunk at the next step boundary.
-- **Batch lifecycle**: `score()` checks progress without ending the episode; `finish()` finalizes and scores it; `abort()` discards it. Call `reset()` to start a fresh episode in the same session.
+| Control | Behavior & Defaults |
+| --- | --- |
+| **Episode termination** | `terminate_on_success=False` (default) records success and runs to `max_steps` (required for candidate links). Set `True` to stop early on success. |
+| **Sensors & JPEG** | Request `sensors=SensorConfig(depth=True, calibration=True)` and `image_encoding="jpeg"` (check `capabilities()` first). RPC decodes JPEG frames to RGB `uint8` by default (`decode_images=True`). |
+| **Message size limits** | Clients accept responses up to **1 GiB** (`max_message_bytes`); servers cap requests at **64 MiB**. Oversized frames raise `CAPACITY_EXCEEDED` without retrying. |
+| **Concurrent reads & cancel** | Call `get_obs()` during a long action/chunk for the latest committed snapshot; call `cancel_chunk(env_ids=None)` to stop a chunk at the next step boundary. |
+| **Action recovery** | On a `pending` RPC timeout/disconnect, the client auto-queries once; call `env.recover_action(exc.details["request_id"])` if still pending. See [Error Handling](error-handling.md). |
+| **Batch lifecycle** | `score()` inspects without ending; `finish()` finalizes & scores; `abort()` discards. Call `reset()` to start another episode in the same session. |
+
+<details>
+<summary><strong>Docker hardened defaults &amp; environment variable contract</strong></summary>
+
+`open_docker(DockerConfig(...))` / `start_docker(...)` launches containers with read-only rootfs, dropped Linux capabilities, `no-new-privileges`, `127.0.0.1` loopback binding, auto-generated auth token, and waits for HTTP `/healthz` and `/readyz` before connecting. Canonical injected keys (`STANDARD_CONTAINER_ENV_KEYS`): `ROBOSANDBOX_HOST`, `ROBOSANDBOX_PORT`, `ROBOSANDBOX_REQUIRE_AUTH`, `ROBOSANDBOX_AUTH_TOKEN`, `ROBOSANDBOX_AUTH_TOKEN_FILE`, `ROBOSANDBOX_OUTPUT_DIR`.
+
+</details>
 
 ---
 
 ## Next steps
 
 - [Consumer Guide](consumer-guide.md) — Write policies and drive multi-slot batches
-- [Session Access & Isolation](session-access.md) — Delegate an episode to an untrusted candidate
-- [WonderSim Guide](wondersim.md) — Run WonderSim over RPC, Docker, or Kubernetes
-- [BaseEnv API Reference](base-env-api.md) — Exact method contracts and error codes
+- [Session Access & Isolation](session-access.md) — Delegate episodes to isolated candidates
+- [WonderSim Guide](wondersim.md) — Run WonderSim over RPC, Docker/OVRTX, or Kubernetes
+- [Complete API & Data Format Reference](base-env-api.md) — All config fields, signatures, and error codes
