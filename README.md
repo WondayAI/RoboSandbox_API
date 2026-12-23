@@ -1,9 +1,5 @@
-<div align="center">
-
-<h1>RoboSandbox_API</h1>
-
+<div align="center"><h1>RoboSandbox_API</h1>
 <p><strong>One Standard Protocol and Data Format for Robot Environments</strong></p>
-
 <p>
   <code>Protocol v3.0</code> · <code>Robot Data Format v2.0</code> · <code>Python 3.10+</code> ·
   Built by <a href="https://wondayai.com/"><strong>WondayAI</strong></a>
